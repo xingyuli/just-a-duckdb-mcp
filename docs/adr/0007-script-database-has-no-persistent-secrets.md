@@ -1,0 +1,3 @@
+# The script database does not load persistent secrets
+
+Each run opens its memory DuckDB with persistent secrets disabled and an empty secret directory. The MySQL attach is a temporary secret in the memory storage. A connection-string `ATTACH` fails in this configuration because it looks up the `local_file` secret storage, which is not registered. Agent SQL that names `duckdb_secrets` is a tool error and stores nothing. A memory database on this machine otherwise lists secrets from `~/.duckdb/stored_secrets`, including hosts and a cloud-storage key id, with passwords redacted. Disabling the store removes that path. Rejecting the function covers a statement that still reaches the catalog.

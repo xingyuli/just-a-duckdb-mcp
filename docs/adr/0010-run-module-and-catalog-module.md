@@ -1,0 +1,3 @@
+# A run and the catalog are two modules
+
+One module owns a run: open a memory DuckDB with persistent secrets off, reject admin statements and any use of `mysql_query` or `mysql_execute`, attach only the named connections, run, stop the fetch at 1001 rows, and close. `query` calls it immediately. An approved `execute` calls it with the stored text and does not wrap that text. A second module owns the catalog file on the long-lived `duckdb_mcp` connection: connections, scripts, and token hashes. The MCP tools and the browser UI call these two modules after they check the bearer token or the cookie. They do not open DuckDB, attach MySQL, or decide statement types. Putting that logic in the handlers would copy it into `query`, `execute`, and the approval path.

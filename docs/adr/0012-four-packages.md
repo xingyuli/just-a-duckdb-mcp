@@ -1,0 +1,3 @@
+# Catalog, run, api, and tools are four packages
+
+`src/duckdb_mcp/catalog/` owns the catalog file. `src/duckdb_mcp/run/` owns a memory run. `src/duckdb_mcp/api/` is the JSON adapter and checks the cookie. `src/duckdb_mcp/tools/` holds `list_connections`, `query`, and `execute`, and checks the bearer token. `src/duckdb_mcp/app.py` builds the host and mounts the tools. `tests/` calls `catalog` and `run` for the gate, the attach, and the catalog rows, and calls `api` and `tools` for the cookie, the bearer token, and the tool names. The tools package is not named `mcp`, because that name is the SDK. One directory would put the adapters beside the two modules they must not reimplement.

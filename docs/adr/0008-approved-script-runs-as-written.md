@@ -1,0 +1,3 @@
+# An approved script runs as written
+
+The service does not add `BEGIN`, `COMMIT`, or a row cap into a stored script. `CREATE TABLE` commits on MySQL even when DuckDB rolls back. `TRUNCATE` is sent as `DELETE` and rolls back with the DuckDB transaction. A wrapper would still describe a rollback `CREATE TABLE` will not do. One DuckDB transaction cannot write two attached databases. Statements run in order. Rows in the result, capped at 1000 by stopping the fetch, come only from the last statement, and only when that statement produces rows. A later failure does not roll back earlier statements. `query` still wraps a read, because that SQL is not a stored script.

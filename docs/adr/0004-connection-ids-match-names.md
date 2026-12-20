@@ -1,0 +1,3 @@
+# Connection ids match the names in the SQL
+
+The connection names in qualified names and the ids in the call are the same set, and the set is never empty. A mismatch is a tool error and, for `execute`, inserts no script row. A read takes those names from `catalog_name` on `BASE_TABLE` and `SHOW_REF` in `json_serialize_sql`. A write, and `EXPLAIN`, take them from `duckdb.tokenize`: the first identifier of a three- or four-identifier chain. A write target that is not `connection.database.table` is a tool error. The spelling is the parser's spelling, so `Billing` is not the saved name `billing`. Attaching a connection the SQL does not name would widen the attach, and running with a name that was not passed would fail later inside DuckDB.

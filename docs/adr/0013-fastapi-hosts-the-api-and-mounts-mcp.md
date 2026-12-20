@@ -1,0 +1,3 @@
+# FastAPI hosts the JSON API and mounts MCP
+
+The pages live in a separate Vite codebase, so each JSON shape is part of the interface those pages learn. FastAPI is the host. Each `/api` route declares its body, and a body that fails that declaration never reaches `catalog`. This app is the one process from ADR-0011: it serves the Vite build, serves `/api`, and mounts FastMCP's Starlette app at `/mcp`. The host lifespan enters `mcp.session_manager.run()`. Calling `mcp.run()` would start a second server. A Starlette host was the alternative. It would leave each JSON shape inside a handler, which is a poor interface for a second codebase. The `mcp` package already depends on Starlette, and the mounted MCP app stays that Starlette app.

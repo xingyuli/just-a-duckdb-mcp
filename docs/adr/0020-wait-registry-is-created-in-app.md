@@ -1,0 +1,3 @@
+# `app.py` creates the wait registry and passes it in
+
+The approval wait is an in-memory `asyncio.Event` per open `execute` call. `app.py` creates that registry and passes it to `api` and to `tools`. `tools` registers the Event when it stores `WAIT_FOR_APPROVAL` and awaits it. `api` sets the Event after approve, reject, or ignore. The two packages do not import each other. A restart drops the registry. The process is one uvicorn worker, because another worker would have its own registry and would not see the Event. Startup already marks a leftover `WAIT_FOR_APPROVAL` row `EXPIRED`. Putting the map inside `tools` would make the JSON adapter import the MCP adapter.

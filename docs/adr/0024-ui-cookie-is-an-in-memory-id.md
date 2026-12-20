@@ -1,0 +1,3 @@
+# The UI cookie is an in-memory id
+
+Login sets an httpOnly cookie whose value is a random id. `api` keeps those ids in process memory and the tools never see the map. The cookie dies when the process exits. That includes a restart where `UI_PASSWORD` is still set, the password is unchanged, and nothing is printed. The person logs in again and receives a new cookie. A signed cookie would still be accepted after that restart. The password rules are unchanged: a set `UI_PASSWORD` is the password and is not printed, and an unset one is a new password printed once to stdout at each start. The process is one uvicorn worker, because this map and the wait registry live in that process's memory.
