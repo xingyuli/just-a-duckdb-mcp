@@ -46,6 +46,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # --- Catalog ---------------------------------------------------------------
     catalog.init(str(args.catalog))
+    catalog.ensure_tokens_table()
 
     # --- In-memory state -------------------------------------------------------
     # The wait registry maps script ids -> asyncio.Event for approval flow.

@@ -45,3 +45,86 @@ def execute(sql: str, params: list | None = None) -> duckdb.DuckDBPyRelation:
     """Run SQL on the catalog connection under the shared lock."""
     with _lock:
         return _conn.execute(sql, params or [])
+
+
+def ensure_tokens_table() -> None:
+    """Create the tokens table if it does not exist."""
+    execute(
+        "CREATE TABLE IF NOT EXISTS duckdb_mcp.tokens ("
+        "  id TEXT PRIMARY KEY,"
+        "  name TEXT NOT NULL,"
+        "  hash TEXT NOT NULL,"
+        "  created_at TIMESTAMP NOT NULL DEFAULT now(),"
+        "  last_used_at TIMESTAMP,"
+        "  revoked_at TIMESTAMP"
+        ")"
+    )
+
+
+def create_token(name: str) -> dict:
+    """Create a token row and return id, name, secret, created_at."""
+    import hashlib
+    import secrets
+    import uuid
+
+    token_id = str(uuid.uuid4())
+    secret = secrets.token_urlsafe(32)
+    hash_value = hashlib.sha256(secret.encode()).hexdigest()
+
+    execute(
+        "INSERT INTO duckdb_mcp.tokens (id, name, hash) VALUES (?, ?, ?)",
+        [token_id, name, hash_value],
+    )
+
+    row = execute(
+        "SELECT created_at FROM duckdb_mcp.tokens WHERE id = ?",
+        [token_id],
+    ).fetchone()
+
+    return {
+        "id": token_id,
+        "name": name,
+        "secret": secret,
+        "created_at": row[0],
+    }
+
+
+def list_tokens() -> list[dict]:
+    """Return all token rows without hash or secret."""
+    rows = execute(
+        "SELECT id, name, created_at, last_used_at, revoked_at "
+        "FROM duckdb_mcp.tokens ORDER BY created_at DESC"
+    ).fetchall()
+
+    return [
+        {
+            "id": row[0],
+            "name": row[1],
+            "created_at": row[2],
+            "last_used_at": row[3],
+            "revoked_at": row[4],
+        }
+        for row in rows
+    ]
+
+
+def revoke_token(token_id: str) -> dict | None:
+    """Set revoked_at = now() and return the token row, or None if not found."""
+    row = execute(
+        "UPDATE duckdb_mcp.tokens "
+        "SET revoked_at = now() "
+        "WHERE id = ? "
+        "RETURNING id, name, created_at, last_used_at, revoked_at",
+        [token_id],
+    ).fetchone()
+
+    if row is None:
+        return None
+
+    return {
+        "id": row[0],
+        "name": row[1],
+        "created_at": row[2],
+        "last_used_at": row[3],
+        "revoked_at": row[4],
+    }

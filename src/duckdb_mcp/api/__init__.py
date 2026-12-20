@@ -5,6 +5,8 @@ import secrets
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from duckdb_mcp import catalog
+
 
 class LoginRequest(BaseModel):
     password: str
@@ -12,6 +14,10 @@ class LoginRequest(BaseModel):
 
 class LoginResponse(BaseModel):
     ok: bool
+
+
+class CreateTokenRequest(BaseModel):
+    name: str
 
 
 def create_api_router(
@@ -67,14 +73,35 @@ def create_api_router(
         _check_cookie(request)
         return {"ok": True}
 
-    # Stub routes for later tickets — protected by cookie check.
-    @router.get("/connections")
-    async def list_connections(request: Request):
-        _check_cookie(request)
-        return []
+    # ------------------------------------------------------------------
+    # Token routes — all cookie-protected
+    # ------------------------------------------------------------------
 
     @router.get("/tokens")
     async def list_tokens(request: Request):
+        """List all tokens. Does not expose the secret or hash."""
+        _check_cookie(request)
+        return catalog.list_tokens()
+
+    @router.post("/tokens")
+    async def create_token(body: CreateTokenRequest, request: Request):
+        """Create a new MCP token. The secret is shown only in this response."""
+        _check_cookie(request)
+        return catalog.create_token(body.name)
+
+    @router.post("/tokens/{token_id}/revoke")
+    async def revoke_token(token_id: str, request: Request):
+        """Revoke a token, keeping the row and setting ``revoked_at``."""
+        _check_cookie(request)
+
+        row = catalog.revoke_token(token_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Token not found")
+        return row
+
+    # Stub routes for later tickets — protected by cookie check.
+    @router.get("/connections")
+    async def list_connections(request: Request):
         _check_cookie(request)
         return []
 
