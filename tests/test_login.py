@@ -206,6 +206,28 @@ class TestCatalogOpening:
             catalog.execute("SELECT 1")
             catalog.execute("SELECT 2")
 
+    def test_catalog_connection_name_is_duckdb_mcp(self):
+        """The catalog file is attached under the internal name ``duckdb_mcp``."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test.duckdb"
+            conn = catalog.init(str(db_path))
+
+            rows = conn.execute("PRAGMA database_list").fetchall()
+            # (seq, name, path)
+            names = {row[1] for row in rows}
+            assert catalog.CATALOG_DB_NAME in names
+
+            for row in rows:
+                if row[1] == catalog.CATALOG_DB_NAME:
+                    assert Path(row[2]).resolve() == db_path.resolve(), (
+                        f"Expected path {db_path}, got {row[2]}"
+                    )
+                    break
+            else:
+                raise AssertionError(
+                    f"{catalog.CATALOG_DB_NAME} not found in database_list"
+                )
+
 
 # ---------------------------------------------------------------------------
 # Login page served
