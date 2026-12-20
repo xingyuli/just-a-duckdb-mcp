@@ -12,10 +12,6 @@ class LoginRequest(BaseModel):
     password: str
 
 
-class LoginResponse(BaseModel):
-    ok: bool
-
-
 class CreateTokenRequest(BaseModel):
     name: str
 
@@ -34,7 +30,7 @@ def create_api_router(
         if session_id is None or session_id not in active_sessions:
             raise HTTPException(status_code=401, detail="Not authenticated")
 
-    @router.post("/login", response_model=LoginResponse)
+    @router.post("/login")
     async def login(body: LoginRequest):
         """Validate the UI password and issue a session cookie."""
         from fastapi.responses import JSONResponse
