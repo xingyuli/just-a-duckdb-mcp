@@ -56,6 +56,7 @@ def _login(client: TestClient, password: str) -> str:
 
 _VALID_CONN = {
     "name": "my_conn",
+    "username": "root",
     "host": "db.example.com",
     "port": 3306,
     "password_env": "DB_PASSWORD",
@@ -93,6 +94,7 @@ class TestCreateConnection:
             data = resp.json()
 
             assert data["name"] == "my_conn"
+            assert data["username"] == "root"
             assert data["host"] == "db.example.com"
             assert data["port"] == 3306
             assert data["password_env"] == "DB_PASSWORD"
@@ -153,6 +155,7 @@ class TestCreateConnection:
             connections = list_resp.json()
             assert len(connections) == 1
             assert connections[0]["name"] == "my_conn"
+            assert connections[0]["username"] == "root"
             assert connections[0]["password_env"] == "DB_PASSWORD"
             assert connections[0]["default_schema"] == connections[0]["allowed_databases"][0]
             assert "password" not in connections[0]
@@ -301,6 +304,31 @@ class TestRejectedSave:
 
             assert self._count_connections() == before
 
+    def test_rejects_empty_username(self):
+        """An empty username returns 400."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            payload = dict(_VALID_CONN)
+            payload["username"] = "   "
+
+            before = self._count_connections()
+
+            resp = client.post(
+                "/api/connections",
+                json=payload,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 400
+
+            assert self._count_connections() == before
+
 
 # ---------------------------------------------------------------------------
 # Rename (keeps id)
@@ -350,6 +378,41 @@ class TestRenameKeepsId:
             assert updated["password_env"] == original["password_env"]
             assert updated["allowed_databases"] == original["allowed_databases"]
             assert updated["default_schema"] == original["default_schema"]
+            assert updated["username"] == original["username"]
+
+    def test_update_username(self):
+        """PATCH /api/connections/{id} can change the username."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            # Create a connection with an initial username.
+            create_resp = client.post(
+                "/api/connections",
+                json=_VALID_CONN,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert create_resp.status_code == 200
+            original = create_resp.json()
+            assert original["username"] == "root"
+
+            # Update the username.
+            patch_resp = client.patch(
+                f"/api/connections/{original['id']}",
+                json={"username": "admin"},
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert patch_resp.status_code == 200, patch_resp.text
+            updated = patch_resp.json()
+            assert updated["username"] == "admin"
+
+            # The id must be unchanged.
+            assert updated["id"] == original["id"]
 
     def test_patch_nonexistent_returns_404(self):
         """PATCHing a non-existent connection returns 404."""

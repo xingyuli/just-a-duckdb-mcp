@@ -18,6 +18,7 @@ class CreateTokenRequest(BaseModel):
 
 class CreateConnectionRequest(BaseModel):
     name: str
+    username: str = ""
     host: str
     port: int | None = None
     password_env: str
@@ -28,6 +29,7 @@ class CreateConnectionRequest(BaseModel):
 
 class UpdateConnectionRequest(BaseModel):
     name: str | None = None
+    username: str | None = None
     host: str | None = None
     port: int | None = None
     password_env: str | None = None
@@ -150,6 +152,9 @@ def create_api_router(
         if not body.password_env.strip():
             raise HTTPException(status_code=400, detail="password_env is required.")
 
+        if not body.username.strip():
+            raise HTTPException(status_code=400, detail="username is required.")
+
         if not body.allowed_databases:
             raise HTTPException(
                 status_code=400, detail="At least one allowed database is required."
@@ -173,6 +178,7 @@ def create_api_router(
                 port=port,
                 password_env=body.password_env.strip(),
                 allowed_databases=body.allowed_databases,
+                username=body.username,
                 readonly=body.readonly,
                 prod=body.prod,
             )
@@ -227,6 +233,7 @@ def create_api_router(
             updated = catalog.update_connection(
                 conn_id=conn_id,
                 name=body.name,
+                username=body.username,
                 host=body.host.strip() if body.host is not None else None,
                 port=body.port,
                 password_env=(
