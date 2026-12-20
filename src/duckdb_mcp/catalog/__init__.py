@@ -128,3 +128,175 @@ def revoke_token(token_id: str) -> dict | None:
         "last_used_at": row[3],
         "revoked_at": row[4],
     }
+
+
+# ---------------------------------------------------------------------------
+# Plain-identifier validation
+# ---------------------------------------------------------------------------
+
+
+def is_plain_identifier(s: str) -> bool:
+    """Return True when *s* matches ``[a-zA-Z_][a-zA-Z0-9_]*``."""
+    if not s:
+        return False
+    if not (s[0].isalpha() or s[0] == "_"):
+        return False
+    return all(c.isalnum() or c == "_" for c in s)
+
+
+# ---------------------------------------------------------------------------
+# Connections CRUD
+# ---------------------------------------------------------------------------
+
+
+def ensure_connections_table() -> None:
+    """Create the connections table if it does not exist."""
+    execute(
+        "CREATE TABLE IF NOT EXISTS duckdb_mcp.connections ("
+        "  id TEXT PRIMARY KEY,"
+        "  name TEXT NOT NULL UNIQUE,"
+        "  host TEXT NOT NULL,"
+        "  port INTEGER NOT NULL DEFAULT 3306,"
+        "  password_env TEXT NOT NULL,"
+        "  allowed_databases TEXT NOT NULL,"
+        "  readonly BOOLEAN NOT NULL DEFAULT false,"
+        "  prod BOOLEAN NOT NULL DEFAULT false,"
+        "  connection_type TEXT NOT NULL DEFAULT 'mysql',"
+        "  created_at TIMESTAMP NOT NULL DEFAULT now()"
+        ")"
+    )
+
+
+def _row_to_connection(row) -> dict:
+    """Convert a DuckDB row tuple into a connection dict."""
+    import json
+
+    allowed = json.loads(row[5])
+    return {
+        "id": row[0],
+        "name": row[1],
+        "host": row[2],
+        "port": row[3],
+        "password_env": row[4],
+        "allowed_databases": allowed,
+        "default_schema": allowed[0],
+        "readonly": row[6],
+        "prod": row[7],
+        "connection_type": row[8],
+        "created_at": row[9],
+    }
+
+
+def create_connection(
+    name: str,
+    host: str,
+    port: int,
+    password_env: str,
+    allowed_databases: list[str],
+    readonly: bool = False,
+    prod: bool = False,
+) -> dict:
+    """Insert a new connection row and return it."""
+    import json
+    import uuid
+
+    conn_id = str(uuid.uuid4())
+    allowed_json = json.dumps(allowed_databases)
+
+    execute(
+        "INSERT INTO duckdb_mcp.connections "
+        "(id, name, host, port, password_env, allowed_databases, readonly, prod) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [conn_id, name, host, port, password_env, allowed_json, readonly, prod],
+    )
+
+    row = execute(
+        "SELECT id, name, host, port, password_env, allowed_databases, "
+        "readonly, prod, connection_type, created_at "
+        "FROM duckdb_mcp.connections WHERE id = ?",
+        [conn_id],
+    ).fetchone()
+
+    return _row_to_connection(row)
+
+
+def list_connections() -> list[dict]:
+    """Return all connection rows ordered by created_at DESC."""
+    rows = execute(
+        "SELECT id, name, host, port, password_env, allowed_databases, "
+        "readonly, prod, connection_type, created_at "
+        "FROM duckdb_mcp.connections ORDER BY created_at DESC"
+    ).fetchall()
+
+    return [_row_to_connection(row) for row in rows]
+
+
+def get_connection_by_id(conn_id: str) -> dict | None:
+    """Return a single connection by id, or None."""
+    row = execute(
+        "SELECT id, name, host, port, password_env, allowed_databases, "
+        "readonly, prod, connection_type, created_at "
+        "FROM duckdb_mcp.connections WHERE id = ?",
+        [conn_id],
+    ).fetchone()
+
+    if row is None:
+        return None
+
+    return _row_to_connection(row)
+
+
+def update_connection(
+    conn_id: str,
+    name: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    password_env: str | None = None,
+    allowed_databases: list[str] | None = None,
+    readonly: bool | None = None,
+    prod: bool | None = None,
+) -> dict | None:
+    """Update fields on an existing connection. Returns the updated row or None."""
+    import json
+
+    sets: list[str] = []
+    params: list = []
+
+    if name is not None:
+        sets.append("name = ?")
+        params.append(name)
+    if host is not None:
+        sets.append("host = ?")
+        params.append(host)
+    if port is not None:
+        sets.append("port = ?")
+        params.append(port)
+    if password_env is not None:
+        sets.append("password_env = ?")
+        params.append(password_env)
+    if allowed_databases is not None:
+        sets.append("allowed_databases = ?")
+        params.append(json.dumps(allowed_databases))
+    if readonly is not None:
+        sets.append("readonly = ?")
+        params.append(readonly)
+    if prod is not None:
+        sets.append("prod = ?")
+        params.append(prod)
+
+    if not sets:
+        return get_connection_by_id(conn_id)
+
+    params.append(conn_id)
+
+    row = execute(
+        f"UPDATE duckdb_mcp.connections SET {', '.join(sets)} WHERE id = ? "
+        "RETURNING id, name, host, port, password_env, allowed_databases, "
+        "readonly, prod, connection_type, created_at",
+        params,
+    ).fetchone()
+
+    if row is None:
+        return None
+
+    return _row_to_connection(row)

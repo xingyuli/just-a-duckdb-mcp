@@ -1,0 +1,509 @@
+"""Tests for ticket #3 — Person saves a connection."""
+
+import secrets
+import tempfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from duckdb_mcp import catalog
+from duckdb_mcp.api import create_api_router
+from duckdb_mcp.tools import mcp_app
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _build_app(
+    ui_password: str,
+    active_sessions: set[str] | None = None,
+    catalog_path: str | None = None,
+):
+    """Build a FastAPI test app with catalog initialised and all tables."""
+    if active_sessions is None:
+        active_sessions = set()
+
+    if catalog_path is not None:
+        catalog.init(catalog_path)
+        catalog.ensure_tokens_table()
+        catalog.ensure_connections_table()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async with mcp_app.session_manager.run():
+            yield
+
+    app = FastAPI(lifespan=lifespan)
+    app.mount("/mcp", mcp_app.streamable_http_app())
+    api_router = create_api_router(ui_password, active_sessions)
+    app.include_router(api_router, prefix="/api")
+    return app
+
+
+def _login(client: TestClient, password: str) -> str:
+    """Log in and return the session cookie value."""
+    resp = client.post("/api/login", json={"password": password})
+    assert resp.status_code == 200
+    for header in resp.headers.get_list("set-cookie"):
+        if header.startswith("duckdb_mcp_session="):
+            return header.split(";")[0].split("=", 1)[1]
+    raise AssertionError("No session cookie in login response")
+
+
+_VALID_CONN = {
+    "name": "my_conn",
+    "host": "db.example.com",
+    "port": 3306,
+    "password_env": "DB_PASSWORD",
+    "allowed_databases": ["mydb"],
+    "readonly": False,
+    "prod": False,
+}
+
+
+# ---------------------------------------------------------------------------
+# Valid save
+# ---------------------------------------------------------------------------
+
+
+class TestCreateConnection:
+    """Creating a connection stores it and returns the full row."""
+
+    def test_create_connection_stores_and_returns(self):
+        """POST /api/connections returns the connection with all fields."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            resp = client.post(
+                "/api/connections",
+                json=_VALID_CONN,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 200, resp.text
+            data = resp.json()
+
+            assert data["name"] == "my_conn"
+            assert data["host"] == "db.example.com"
+            assert data["port"] == 3306
+            assert data["password_env"] == "DB_PASSWORD"
+            assert data["allowed_databases"] == ["mydb"]
+            assert data["default_schema"] == data["allowed_databases"][0]
+            assert data["readonly"] is False
+            assert data["prod"] is False
+            assert data["connection_type"] == "mysql"
+            assert "id" in data
+            assert "created_at" in data
+            # Password value is never present.
+            assert "password" not in data
+
+    def test_create_connection_empty_port_defaults_to_3306(self):
+        """An omitted port is stored as 3306."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            payload = dict(_VALID_CONN)
+            del payload["port"]
+
+            resp = client.post(
+                "/api/connections",
+                json=payload,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["port"] == 3306
+
+    def test_connection_appears_in_list(self):
+        """After creation, the connection shows up in GET /api/connections."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            client.post(
+                "/api/connections",
+                json=_VALID_CONN,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+
+            list_resp = client.get(
+                "/api/connections",
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert list_resp.status_code == 200
+            connections = list_resp.json()
+            assert len(connections) == 1
+            assert connections[0]["name"] == "my_conn"
+            assert connections[0]["password_env"] == "DB_PASSWORD"
+            assert connections[0]["default_schema"] == connections[0]["allowed_databases"][0]
+            assert "password" not in connections[0]
+
+
+# ---------------------------------------------------------------------------
+# Rejected save (writes nothing)
+# ---------------------------------------------------------------------------
+
+
+class TestRejectedSave:
+    """Invalid connection data returns 400 and writes nothing to the catalog."""
+
+    def _count_connections(self) -> int:
+        return len(catalog.list_connections())
+
+    def test_rejects_invalid_name(self):
+        """A connection name that is not a plain identifier returns 400."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            payload = dict(_VALID_CONN)
+            payload["name"] = "1invalid"
+
+            before = self._count_connections()
+
+            resp = client.post(
+                "/api/connections",
+                json=payload,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 400, resp.text
+
+            # Nothing was written.
+            assert self._count_connections() == before
+
+    def test_rejects_invalid_database_name(self):
+        """An allowed database name that is not a plain identifier returns 400."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            payload = dict(_VALID_CONN)
+            payload["allowed_databases"] = ["valid", "123bad"]
+
+            before = self._count_connections()
+
+            resp = client.post(
+                "/api/connections",
+                json=payload,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 400, resp.text
+
+            assert self._count_connections() == before
+
+    def test_rejects_duplicate_name(self):
+        """Creating a second connection with the same name returns 400."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            # Create first connection.
+            resp = client.post(
+                "/api/connections",
+                json=_VALID_CONN,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 200
+
+            # Duplicate name should be rejected.
+            before = self._count_connections()
+
+            resp = client.post(
+                "/api/connections",
+                json=_VALID_CONN,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 400
+
+            assert self._count_connections() == before
+
+    def test_rejects_missing_allowed_databases(self):
+        """An empty allowed_databases list returns 400."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            payload = dict(_VALID_CONN)
+            payload["allowed_databases"] = []
+
+            before = self._count_connections()
+
+            resp = client.post(
+                "/api/connections",
+                json=payload,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 400
+
+            assert self._count_connections() == before
+
+    def test_rejects_missing_host(self):
+        """An empty host returns 400."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            payload = dict(_VALID_CONN)
+            payload["host"] = "   "
+
+            before = self._count_connections()
+
+            resp = client.post(
+                "/api/connections",
+                json=payload,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 400
+
+            assert self._count_connections() == before
+
+
+# ---------------------------------------------------------------------------
+# Rename (keeps id)
+# ---------------------------------------------------------------------------
+
+
+class TestRenameKeepsId:
+    """Updating a connection via PATCH keeps the original id."""
+
+    def test_rename_keeps_id(self):
+        """PATCH /api/connections/{id} with a new name keeps the same id."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            # Create a connection.
+            create_resp = client.post(
+                "/api/connections",
+                json=_VALID_CONN,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert create_resp.status_code == 200
+            original = create_resp.json()
+            original_id = original["id"]
+
+            # Rename it.
+            patch_resp = client.patch(
+                f"/api/connections/{original_id}",
+                json={"name": "renamed_conn"},
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert patch_resp.status_code == 200, patch_resp.text
+            updated = patch_resp.json()
+
+            # The id must be unchanged.
+            assert updated["id"] == original_id
+            assert updated["name"] == "renamed_conn"
+
+            # All other fields are preserved.
+            assert updated["host"] == original["host"]
+            assert updated["port"] == original["port"]
+            assert updated["password_env"] == original["password_env"]
+            assert updated["allowed_databases"] == original["allowed_databases"]
+            assert updated["default_schema"] == original["default_schema"]
+
+    def test_patch_nonexistent_returns_404(self):
+        """PATCHing a non-existent connection returns 404."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            resp = client.patch(
+                "/api/connections/nonexistent-id",
+                json={"name": "anything"},
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 404
+
+    def test_rename_to_duplicate_is_rejected(self):
+        """Renaming to an already-taken name returns 400."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            # Create two connections.
+            r1 = client.post(
+                "/api/connections",
+                json=_VALID_CONN,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert r1.status_code == 200
+
+            r2 = client.post(
+                "/api/connections",
+                json={**_VALID_CONN, "name": "second_conn"},
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert r2.status_code == 200
+            r2_id = r2.json()["id"]
+
+            # Try to rename second to first's name.
+            resp = client.patch(
+                f"/api/connections/{r2_id}",
+                json={"name": _VALID_CONN["name"]},
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 400
+
+            # Verify the second connection still has its original name.
+            second = catalog.get_connection_by_id(r2_id)
+            assert second["name"] == "second_conn"
+
+
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+
+
+class TestConnectionAuth:
+    """All connection routes reject requests without the login cookie."""
+
+    def test_list_connections_rejects_unauth(self):
+        """GET /api/connections without a cookie returns 401."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            app = _build_app(pw, catalog_path=db_path)
+            client = TestClient(app)
+
+            resp = client.get("/api/connections")
+            assert resp.status_code == 401
+
+    def test_create_connection_rejects_unauth(self):
+        """POST /api/connections without a cookie returns 401."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            app = _build_app(pw, catalog_path=db_path)
+            client = TestClient(app)
+
+            resp = client.post("/api/connections", json=_VALID_CONN)
+            assert resp.status_code == 401
+
+    def test_patch_connection_rejects_unauth(self):
+        """PATCH /api/connections/{id} without a cookie returns 401."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            app = _build_app(pw, catalog_path=db_path)
+            client = TestClient(app)
+
+            resp = client.patch(
+                "/api/connections/some-id", json={"name": "x"}
+            )
+            assert resp.status_code == 401
+
+    def test_connection_routes_reject_wrong_cookie(self):
+        """Connection routes reject a made-up cookie value with 401."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            app = _build_app(pw, catalog_path=db_path)
+            client = TestClient(app)
+
+            fake_cookie = {"duckdb_mcp_session": "not-a-real-session"}
+
+            assert (
+                client.get(
+                    "/api/connections", cookies=fake_cookie
+                ).status_code
+                == 401
+            )
+            assert (
+                client.post(
+                    "/api/connections",
+                    json=_VALID_CONN,
+                    cookies=fake_cookie,
+                ).status_code
+                == 401
+            )
+            assert (
+                client.patch(
+                    "/api/connections/some-id",
+                    json={"name": "x"},
+                    cookies=fake_cookie,
+                ).status_code
+                == 401
+            )
+
+
+# ---------------------------------------------------------------------------
+# Plain identifier helper
+# ---------------------------------------------------------------------------
+
+
+class TestPlainIdentifier:
+    """Unit tests for the is_plain_identifier helper."""
+
+    def test_valid_identifiers(self):
+        assert catalog.is_plain_identifier("a")
+        assert catalog.is_plain_identifier("_leading")
+        assert catalog.is_plain_identifier("A1_b2_C3")
+        assert catalog.is_plain_identifier("my_conn")
+        assert catalog.is_plain_identifier("Z")
+
+    def test_invalid_identifiers(self):
+        assert not catalog.is_plain_identifier("")
+        assert not catalog.is_plain_identifier("1leading")
+        assert not catalog.is_plain_identifier("has-dash")
+        assert not catalog.is_plain_identifier("has.dot")
+        assert not catalog.is_plain_identifier("has space")
