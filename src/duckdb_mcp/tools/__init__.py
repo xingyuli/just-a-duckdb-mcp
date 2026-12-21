@@ -1,7 +1,4 @@
-"""MCP tools package — holds `list_connections`, `query`, and `execute`.
-
-Ticket #1 mounts the MCP server with no tools. Tools come in later tickets.
-"""
+"""MCP tools package — holds ``list_connections`` and ``query``."""
 
 from mcp.server.mcpserver import MCPServer
 
@@ -34,3 +31,38 @@ async def list_connections(token: str) -> list[dict]:
         for c in connections
         if c["name"] != "duckdb_mcp"
     ]
+
+
+@mcp_app.tool()
+async def query(sql: str, connection_ids: list[str], token: str) -> dict:
+    """Run a read-only SQL query against named connections.
+
+    Opens a fresh in-memory DuckDB, attaches the requested connections,
+    runs *sql* with a 1001-row cap, and closes the database.
+
+    Requires a valid MCP bearer token.  The login cookie is rejected.
+    Only read statements (SELECT, EXPLAIN, SHOW, DESCRIBE, FROM) are
+    supported — enforcement is added in a later ticket (#7).
+
+    Returns ``{rows, truncated, sql}`` with at most 1000 rows.
+    """
+    from duckdb_mcp.run import _extract_connection_names, run_query
+
+    if not catalog.validate_bearer_token(token):
+        raise ValueError("Invalid or revoked token")
+
+    # Load every requested connection from the catalog.
+    connections: list[dict] = []
+    for cid in connection_ids:
+        conn = catalog.get_connection_by_id(cid)
+        if conn is None:
+            raise ValueError(f"Connection {cid} not found")
+        connections.append(conn)
+
+    # Extract connection names from the SQL AST.
+    # For now, print them; strict name-vs-id verification lands in #7.
+    names = _extract_connection_names(sql)
+    if names:
+        print(f"Extracted connection names from SQL: {names}")
+
+    return run_query(sql, connections)
