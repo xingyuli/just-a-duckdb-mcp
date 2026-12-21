@@ -146,7 +146,7 @@ class TestStatementClassification:
 
     def test_insert_is_write(self):
         from duckdb_mcp.tools import _classify_statement
-        assert _classify_statement("INSERT INTO t VALUES (1)") == "write"
+        assert _classify_statement("INSERT INTO test_conn.testdb.t VALUES (1)") == "write"
 
     def test_update_is_write(self):
         from duckdb_mcp.tools import _classify_statement
@@ -220,7 +220,7 @@ class TestExecuteValidation:
 
             with pytest.raises(ValueError, match="Invalid or revoked token"):
                 _call_execute_tool(
-                    "INSERT INTO t VALUES (1)", [], "bad-token", wait_reg, wait_res
+                    "INSERT INTO test_conn.testdb.t VALUES (1)", [], "bad-token", wait_reg, wait_res
                 )
 
     def test_pure_read_rejected(self):
@@ -287,7 +287,7 @@ class TestExecuteValidation:
 
             with pytest.raises(ValueError, match="not found"):
                 _call_execute_tool(
-                    "INSERT INTO t VALUES (1)",
+                    "INSERT INTO test_conn.testdb.t VALUES (1)",
                     ["nonexistent-id"],
                     secret,
                     wait_reg,
@@ -327,7 +327,7 @@ class TestExecuteApprove:
 
             def do_execute():
                 result_holder["result"] = _call_execute_tool(
-                    "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (42); SELECT * FROM t",
+                    "CREATE TABLE test_conn.testdb.t (a INTEGER); INSERT INTO test_conn.testdb.t VALUES (42); SELECT * FROM test_conn.testdb.t",
                     conn_ids,
                     secret,
                     wait_reg,
@@ -344,7 +344,7 @@ class TestExecuteApprove:
             assert len(scripts) == 1
             script_id = scripts[0]["id"]
             assert scripts[0]["state"] == "WAIT_FOR_APPROVAL"
-            assert scripts[0]["sql"] == "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (42); SELECT * FROM t"
+            assert scripts[0]["sql"] == "CREATE TABLE test_conn.testdb.t (a INTEGER); INSERT INTO test_conn.testdb.t VALUES (42); SELECT * FROM test_conn.testdb.t"
 
             # Approve the script — mock run_execute to avoid needing real MySQL.
             with patch("duckdb_mcp.api.run_execute") as mock_run:
@@ -397,7 +397,7 @@ class TestExecuteApprove:
 
             def do_execute():
                 result_holder["result"] = _call_execute_tool(
-                    "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (99)",
+                    "CREATE TABLE test_conn.testdb.t (a INTEGER); INSERT INTO test_conn.testdb.t VALUES (99)",
                     conn_ids,
                     secret,
                     wait_reg,
@@ -450,7 +450,7 @@ class TestExecuteApprove:
 
             os.environ["TEST_DB_PASSWORD"] = "test"
 
-            original_sql = "CREATE TABLE my_write (x INTEGER); INSERT INTO my_write VALUES (7); SELECT x FROM my_write"
+            original_sql = "CREATE TABLE test_conn.testdb.my_write (x INTEGER); INSERT INTO test_conn.testdb.my_write VALUES (7); SELECT x FROM test_conn.testdb.my_write"
 
             result_holder: dict = {}
 
@@ -509,7 +509,7 @@ class TestExecuteApprove:
 
             def do_execute():
                 result_holder["result"] = _call_execute_tool(
-                    "INSERT INTO t VALUES (1)",
+                    "INSERT INTO prod_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
                     wait_reg,
@@ -571,7 +571,7 @@ class TestExecuteReject:
 
             def do_execute():
                 result_holder["result"] = _call_execute_tool(
-                    "INSERT INTO t VALUES (1)",
+                    "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
                     wait_reg,
@@ -642,7 +642,7 @@ class TestExecuteIgnore:
 
             def do_execute():
                 result_holder["result"] = _call_execute_tool(
-                    "INSERT INTO t VALUES (1)",
+                    "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
                     wait_reg,
@@ -698,7 +698,7 @@ class TestExecuteIgnore:
 
             def do_execute():
                 _call_execute_tool(
-                    "INSERT INTO t VALUES (1)",
+                    "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
                     wait_reg,
@@ -760,7 +760,7 @@ class TestExecuteFail:
 
             def do_execute():
                 result_holder["result"] = _call_execute_tool(
-                    "INSERT INTO t VALUES (1)",
+                    "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
                     wait_reg,
@@ -822,7 +822,7 @@ class TestExecuteFail:
 
             def do_execute():
                 result_holder["result"] = _call_execute_tool(
-                    "INSERT INTO t VALUES (1)",
+                    "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
                     wait_reg,
@@ -881,7 +881,7 @@ class TestConcurrentQueryAndExecute:
 
             def do_execute():
                 result_holder["result"] = _call_execute_tool(
-                    "INSERT INTO t VALUES (1)",
+                    "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
                     wait_reg,
@@ -1079,7 +1079,7 @@ class TestScriptsList:
             catalog.ensure_scripts_table()
 
             # Create scripts directly in the catalog.
-            catalog.create_script(["conn1"], "INSERT INTO t VALUES (1)", False)
+            catalog.create_script(["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False)
             catalog.create_script(["conn2"], "UPDATE t SET x=1", True)
 
             active_sessions: set[str] = set()

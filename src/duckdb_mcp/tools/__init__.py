@@ -186,6 +186,39 @@ async def execute(sql: str, connection_ids: list[str], token: str) -> dict:
             "Script contains admin statements which are not supported in execute."
         )
 
+    # --- Validation (ticket #8) ---
+
+    # 1. mysql_query / mysql_execute check.
+    import re
+
+    for forbidden in ("mysql_query", "mysql_execute"):
+        if re.search(r"\b" + forbidden + r"\b", sql, re.IGNORECASE):
+            raise ValueError(f"Use of {forbidden} is not allowed in execute")
+
+    # 2. Connection name verification.
+    from duckdb_mcp.run import _extract_connection_names
+
+    all_names: set[str] = set()
+    for stmt in statements:
+        all_names.update(_extract_connection_names(stmt))
+
+    connection_names = {c["name"] for c in connections}
+
+    if all_names:
+        if all_names != connection_names:
+            raise ValueError(
+                "Connection names in SQL must match the connection ids provided"
+            )
+
+    # 3. All read-only check — all connections are readonly but the script
+    #    contains at least one non-read statement (pure reads are already
+    #    rejected above).
+    if all(c.get("readonly", False) for c in connections):
+        raise ValueError(
+            "All connections are read-only. "
+            "Writes cannot be sent to read-only connections."
+        )
+
     # Create script row in catalog.
     script = catalog.create_script(connection_ids, sql, prod_involved)
     script_id = script["id"]
