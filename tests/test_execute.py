@@ -889,10 +889,8 @@ class TestConcurrentQueryAndExecute:
                 )
 
             def do_query():
-                from duckdb_mcp.tools import query as query_tool
-                query_result_holder["result"] = asyncio.run(
-                    query_tool(sql="SELECT 42 AS n", connection_ids=[], token=secret)
-                )
+                from duckdb_mcp.run import run_query
+                query_result_holder["result"] = run_query("SELECT 42 AS n", [])
 
             t_exec = threading.Thread(target=do_execute)
             t_exec.start()

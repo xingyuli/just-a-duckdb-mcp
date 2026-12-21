@@ -15,7 +15,8 @@ wait_results: dict[str, dict] = {}
 
 # Statement types for execute analysis (#6).
 _ADMIN_TYPES = frozenset({
-    "ATTACH", "DETACH", "COPY", "PRAGMA", "SET", "CALL",
+    "ATTACH", "DETACH", "COPY", "COPY_DATABASE", "IMPORT_DATABASE",
+    "CONNECT", "PRAGMA", "SET", "CALL",
     "INSTALL", "LOAD", "EXPORT",
 })
 
@@ -28,6 +29,8 @@ def _classify_statement(sql: str) -> str:
     if upper.startswith("CREATE SECRET"):
         return "admin"
     if upper.startswith("COPY_DATABASE"):
+        return "admin"
+    if upper.startswith("IMPORT_DATABASE"):
         return "admin"
 
     first_word = stripped.split()[0].upper() if stripped else ""
@@ -78,6 +81,9 @@ async def query(sql: str, connection_ids: list[str], token: str) -> dict:
 
     Returns ``{rows, truncated, sql}`` with at most 1000 rows.
     """
+    import duckdb as duckdb_module
+    import re
+
     from duckdb_mcp.run import _extract_connection_names, run_query
 
     if not catalog.validate_bearer_token(token):
@@ -91,11 +97,37 @@ async def query(sql: str, connection_ids: list[str], token: str) -> dict:
             raise ValueError(f"Connection {cid} not found")
         connections.append(conn)
 
-    # Extract connection names from the SQL AST.
-    # For now, print them; strict name-vs-id verification lands in #7.
+    # --- Validation (ticket #7) ---
+
+    # 1. Multi-statement check.
+    raw_statements = duckdb_module.extract_statements(sql)
+    statements = [s.query for s in raw_statements]
+    if len(statements) > 1:
+        raise ValueError("Only a single SQL statement is allowed in query")
+
+    # 2. Admin statement check.
+    for stmt in statements:
+        if _classify_statement(stmt) == "admin":
+            raise ValueError("Admin statements are not allowed in query")
+
+    # 3. mysql_query / mysql_execute check.
+    for forbidden in ("mysql_query", "mysql_execute"):
+        if re.search(r"\b" + forbidden + r"\b", sql, re.IGNORECASE):
+            raise ValueError(f"Use of {forbidden} is not allowed in query")
+
+    # 4. Connection name verification.
+    if not connection_ids:
+        raise ValueError("At least one connection_id is required")
+
     names = _extract_connection_names(sql)
-    if names:
-        print(f"Extracted connection names from SQL: {names}")
+    connection_names = {c["name"] for c in connections}
+
+    if names or connection_names:
+        sql_names = set(names)
+        if sql_names != connection_names:
+            raise ValueError(
+                "Connection names in SQL must match the connection ids provided"
+            )
 
     return run_query(sql, connections)
 

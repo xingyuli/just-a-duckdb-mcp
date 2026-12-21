@@ -233,9 +233,9 @@ class TestMCPQueryTokenValidation:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog(db_path)
 
-            result = _call_query_tool("SELECT 42 AS n", [], secret)
-            assert result["rows"] == [[42]]
-            assert result["truncated"] is False
+            # #7 — empty connection_ids is now rejected.
+            with pytest.raises(ValueError, match="At least one connection_id"):
+                _call_query_tool("SELECT 42 AS n", [], secret)
 
 
 # ---------------------------------------------------------------------------
