@@ -30,6 +30,7 @@ def _build_app(
     if catalog_path is not None:
         catalog.init(catalog_path)
         catalog.ensure_tokens_table()
+        catalog.ensure_scripts_table()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

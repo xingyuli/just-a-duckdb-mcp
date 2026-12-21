@@ -119,12 +119,24 @@ def create_api_router(
 
     @router.post("/tokens/{token_id}/revoke")
     async def revoke_token(token_id: str, request: Request):
-        """Revoke a token, keeping the row and setting ``revoked_at``."""
+        """Revoke a token, keeping the row and setting ``revoked_at``.
+
+        Also expires every ``WAIT_FOR_APPROVAL`` script parked on this token
+        and pops their events so any open execute calls unblock.
+        """
         _check_cookie(request)
 
         row = catalog.revoke_token(token_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Token not found")
+
+        # Expire all waiting scripts for this token and unblock their events.
+        expired_ids = catalog.expire_scripts_for_token(token_id)
+        for sid in expired_ids:
+            event = wait_registry.pop(sid, None)
+            if event:
+                event.set()
+
         return row
 
     # Stub routes for later tickets — protected by cookie check.

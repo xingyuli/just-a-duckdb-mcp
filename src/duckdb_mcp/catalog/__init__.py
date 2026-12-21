@@ -130,8 +130,8 @@ def revoke_token(token_id: str) -> dict | None:
     }
 
 
-def validate_bearer_token(token: str) -> bool:
-    """Return True when *token* matches a non-revoked token in the catalog.
+def validate_bearer_token(token: str) -> str | None:
+    """Return the token id when *token* matches a non-revoked token, or None.
 
     Hashes the token with SHA-256, looks up the hash in ``duckdb_mcp.tokens``
     where ``revoked_at IS NULL``, and updates ``last_used_at`` on success.
@@ -146,13 +146,13 @@ def validate_bearer_token(token: str) -> bool:
     ).fetchone()
 
     if row is None:
-        return False
+        return None
 
     execute(
         "UPDATE duckdb_mcp.tokens SET last_used_at = now() WHERE id = ?",
         [row[0]],
     )
-    return True
+    return row[0]
 
 
 # ---------------------------------------------------------------------------
@@ -362,12 +362,25 @@ def ensure_scripts_table() -> None:
         "  reason TEXT,"
         "  executed_sql TEXT,"
         "  prod_involved BOOLEAN NOT NULL DEFAULT false,"
+        "  token_id TEXT,"
         "  created_at TIMESTAMP NOT NULL DEFAULT now()"
         ")"
     )
+    # Migration for existing tables from #9 that lack the token_id column.
+    col_exists = execute(
+        "SELECT COUNT(*) FROM information_schema.columns "
+        "WHERE table_catalog = 'duckdb_mcp' AND table_name = 'scripts' "
+        "AND column_name = 'token_id'"
+    ).fetchone()[0] > 0
+
+    if not col_exists:
+        execute(
+            "ALTER TABLE duckdb_mcp.scripts "
+            "ADD COLUMN token_id TEXT"
+        )
 
 
-def create_script(connection_ids: list[str], sql: str, prod_involved: bool) -> dict:
+def create_script(connection_ids: list[str], sql: str, prod_involved: bool, token_id: str | None = None) -> dict:
     """Insert a new script row and return id, state, created_at."""
     import json
     import uuid
@@ -376,9 +389,9 @@ def create_script(connection_ids: list[str], sql: str, prod_involved: bool) -> d
     conn_ids_json = json.dumps(connection_ids)
 
     execute(
-        "INSERT INTO duckdb_mcp.scripts (id, connection_ids, sql, prod_involved) "
-        "VALUES (?, ?, ?, ?)",
-        [script_id, conn_ids_json, sql, prod_involved],
+        "INSERT INTO duckdb_mcp.scripts (id, connection_ids, sql, prod_involved, token_id) "
+        "VALUES (?, ?, ?, ?, ?)",
+        [script_id, conn_ids_json, sql, prod_involved, token_id],
     )
 
     row = execute(
@@ -478,3 +491,25 @@ def update_script_state(script_id: str, state: str, **kwargs) -> dict | None:
         "prod_involved": row[6],
         "created_at": row[7],
     }
+
+
+def expire_scripts_for_token(token_id: str) -> list[str]:
+    """Set all WAIT_FOR_APPROVAL scripts for *token_id* to EXPIRED.
+
+    Returns the list of script ids that were expired.
+    """
+    rows = execute(
+        "UPDATE duckdb_mcp.scripts SET state = 'EXPIRED' "
+        "WHERE state = 'WAIT_FOR_APPROVAL' AND token_id = ? "
+        "RETURNING id",
+        [token_id],
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def expire_all_waiting_scripts() -> None:
+    """Set all WAIT_FOR_APPROVAL scripts to EXPIRED (for startup)."""
+    execute(
+        "UPDATE duckdb_mcp.scripts SET state = 'EXPIRED' "
+        "WHERE state = 'WAIT_FOR_APPROVAL'"
+    )

@@ -49,7 +49,8 @@ async def list_connections(token: str) -> list[dict]:
     Requires a valid MCP bearer token. The login cookie is not accepted.
     Password fields and the internal duckdb_mcp connection are omitted.
     """
-    if not catalog.validate_bearer_token(token):
+    token_id = catalog.validate_bearer_token(token)
+    if token_id is None:
         raise ValueError("Invalid or revoked token")
 
     connections = catalog.list_connections()
@@ -86,7 +87,8 @@ async def query(sql: str, connection_ids: list[str], token: str) -> dict:
 
     from duckdb_mcp.run import _extract_connection_names, run_query
 
-    if not catalog.validate_bearer_token(token):
+    token_id = catalog.validate_bearer_token(token)
+    if token_id is None:
         raise ValueError("Invalid or revoked token")
 
     # Load every requested connection from the catalog.
@@ -143,7 +145,8 @@ async def execute(sql: str, connection_ids: list[str], token: str) -> dict:
     """
     import duckdb as duckdb_module
 
-    if not catalog.validate_bearer_token(token):
+    token_id = catalog.validate_bearer_token(token)
+    if token_id is None:
         raise ValueError("Invalid or revoked token")
 
     if not connection_ids:
@@ -220,7 +223,7 @@ async def execute(sql: str, connection_ids: list[str], token: str) -> dict:
         )
 
     # Create script row in catalog.
-    script = catalog.create_script(connection_ids, sql, prod_involved)
+    script = catalog.create_script(connection_ids, sql, prod_involved, token_id=token_id)
     script_id = script["id"]
 
     # Create asyncio.Event and wait.
@@ -229,7 +232,7 @@ async def execute(sql: str, connection_ids: list[str], token: str) -> dict:
 
     try:
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, event.wait)
+        await loop.run_in_executor(None, event.wait, 900)
 
         # Read the final state from the catalog.
         script_row = catalog.get_script(script_id)
@@ -237,6 +240,9 @@ async def execute(sql: str, connection_ids: list[str], token: str) -> dict:
             return {"state": "FAILED", "error": "Script not found"}
 
         state = script_row["state"]
+
+        if state == "EXPIRED":
+            return {"state": "EXPIRED"}
 
         if state == "APPROVED":
             result = wait_results.pop(script_id, {})
@@ -257,7 +263,19 @@ async def execute(sql: str, connection_ids: list[str], token: str) -> dict:
         if state == "FAILED":
             return {"state": "FAILED", "error": script_row.get("reason", "Unknown error")}
 
+        # If we got here and event was not set, it was a timeout.
+        if not event.is_set():
+            catalog.update_script_state(script_id, "EXPIRED")
+            return {"state": "EXPIRED"}
+
         return {"state": state}
     finally:
         wait_registry.pop(script_id, None)
+
+        # If the script is still WAIT_FOR_APPROVAL after the call ends
+        # (e.g. a dropped call), mark it EXPIRED.
+        script_row = catalog.get_script(script_id)
+        if script_row is not None and script_row["state"] == "WAIT_FOR_APPROVAL":
+            catalog.update_script_state(script_id, "EXPIRED")
+
         wait_results.pop(script_id, None)

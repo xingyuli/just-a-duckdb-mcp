@@ -50,6 +50,7 @@ def main(argv: list[str] | None = None) -> None:
     catalog.ensure_tokens_table()
     catalog.ensure_connections_table()
     catalog.ensure_scripts_table()
+    catalog.expire_all_waiting_scripts()
 
     # --- In-memory state -------------------------------------------------------
     # The wait registry maps script ids -> threading.Event for approval flow.
