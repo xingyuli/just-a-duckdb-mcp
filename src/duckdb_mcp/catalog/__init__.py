@@ -344,3 +344,137 @@ def update_connection(
         return None
 
     return _row_to_connection(row)
+
+
+# ---------------------------------------------------------------------------
+# Scripts CRUD
+# ---------------------------------------------------------------------------
+
+
+def ensure_scripts_table() -> None:
+    """Create the scripts table if it does not exist."""
+    execute(
+        "CREATE TABLE IF NOT EXISTS duckdb_mcp.scripts ("
+        "  id TEXT PRIMARY KEY,"
+        "  connection_ids TEXT NOT NULL,"
+        "  sql TEXT NOT NULL,"
+        "  state TEXT NOT NULL DEFAULT 'WAIT_FOR_APPROVAL',"
+        "  reason TEXT,"
+        "  executed_sql TEXT,"
+        "  prod_involved BOOLEAN NOT NULL DEFAULT false,"
+        "  created_at TIMESTAMP NOT NULL DEFAULT now()"
+        ")"
+    )
+
+
+def create_script(connection_ids: list[str], sql: str, prod_involved: bool) -> dict:
+    """Insert a new script row and return id, state, created_at."""
+    import json
+    import uuid
+
+    script_id = str(uuid.uuid4())
+    conn_ids_json = json.dumps(connection_ids)
+
+    execute(
+        "INSERT INTO duckdb_mcp.scripts (id, connection_ids, sql, prod_involved) "
+        "VALUES (?, ?, ?, ?)",
+        [script_id, conn_ids_json, sql, prod_involved],
+    )
+
+    row = execute(
+        "SELECT id, state, created_at FROM duckdb_mcp.scripts WHERE id = ?",
+        [script_id],
+    ).fetchone()
+
+    return {
+        "id": row[0],
+        "state": row[1],
+        "created_at": row[2],
+    }
+
+
+def list_scripts() -> list[dict]:
+    """Return all script rows ordered by created_at DESC."""
+    rows = execute(
+        "SELECT id, connection_ids, sql, state, reason, executed_sql, "
+        "prod_involved, created_at "
+        "FROM duckdb_mcp.scripts ORDER BY created_at DESC"
+    ).fetchall()
+
+    import json
+
+    return [
+        {
+            "id": row[0],
+            "connection_ids": json.loads(row[1]),
+            "sql": row[2],
+            "state": row[3],
+            "reason": row[4],
+            "executed_sql": row[5],
+            "prod_involved": row[6],
+            "created_at": row[7],
+        }
+        for row in rows
+    ]
+
+
+def get_script(script_id: str) -> dict | None:
+    """Return a single script by id, or None."""
+    import json
+
+    row = execute(
+        "SELECT id, connection_ids, sql, state, reason, executed_sql, "
+        "prod_involved, created_at "
+        "FROM duckdb_mcp.scripts WHERE id = ?",
+        [script_id],
+    ).fetchone()
+
+    if row is None:
+        return None
+
+    return {
+        "id": row[0],
+        "connection_ids": json.loads(row[1]),
+        "sql": row[2],
+        "state": row[3],
+        "reason": row[4],
+        "executed_sql": row[5],
+        "prod_involved": row[6],
+        "created_at": row[7],
+    }
+
+
+def update_script_state(script_id: str, state: str, **kwargs) -> dict | None:
+    """Update a script's state and optional fields. Returns the updated row or None."""
+    import json
+
+    sets = ["state = ?"]
+    params = [state]
+
+    for key in ("reason", "executed_sql"):
+        if key in kwargs and kwargs[key] is not None:
+            sets.append(f"{key} = ?")
+            params.append(kwargs[key])
+
+    params.append(script_id)
+
+    row = execute(
+        f"UPDATE duckdb_mcp.scripts SET {', '.join(sets)} WHERE id = ? "
+        "RETURNING id, connection_ids, sql, state, reason, executed_sql, "
+        "prod_involved, created_at",
+        params,
+    ).fetchone()
+
+    if row is None:
+        return None
+
+    return {
+        "id": row[0],
+        "connection_ids": json.loads(row[1]),
+        "sql": row[2],
+        "state": row[3],
+        "reason": row[4],
+        "executed_sql": row[5],
+        "prod_involved": row[6],
+        "created_at": row[7],
+    }

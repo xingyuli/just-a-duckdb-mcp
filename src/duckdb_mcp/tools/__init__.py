@@ -1,10 +1,42 @@
-"""MCP tools package — holds ``list_connections`` and ``query``."""
+"""MCP tools package — holds ``list_connections``, ``query``, and ``execute``."""
+
+import asyncio
+import threading
 
 from mcp.server.mcpserver import MCPServer
 
 from duckdb_mcp import catalog
 
 mcp_app = MCPServer("duckdb-mcp")
+
+# Set at startup by app.py before any tool is called.
+wait_registry: dict[str, threading.Event] = {}
+wait_results: dict[str, dict] = {}
+
+# Statement types for execute analysis (#6).
+_ADMIN_TYPES = frozenset({
+    "ATTACH", "DETACH", "COPY", "PRAGMA", "SET", "CALL",
+    "INSTALL", "LOAD", "EXPORT",
+})
+
+
+def _classify_statement(sql: str) -> str:
+    """Classify a single SQL statement as 'read', 'admin', or 'write'."""
+    stripped = sql.strip()
+    upper = stripped.upper()
+
+    if upper.startswith("CREATE SECRET"):
+        return "admin"
+    if upper.startswith("COPY_DATABASE"):
+        return "admin"
+
+    first_word = stripped.split()[0].upper() if stripped else ""
+
+    if first_word in ("SELECT", "EXPLAIN", "SHOW", "DESCRIBE", "FROM"):
+        return "read"
+    if first_word in _ADMIN_TYPES:
+        return "admin"
+    return "write"
 
 
 @mcp_app.tool()
@@ -66,3 +98,101 @@ async def query(sql: str, connection_ids: list[str], token: str) -> dict:
         print(f"Extracted connection names from SQL: {names}")
 
     return run_query(sql, connections)
+
+
+@mcp_app.tool()
+async def execute(sql: str, connection_ids: list[str], token: str) -> dict:
+    """Submit a write script for approval.
+
+    The script is stored as WAIT_FOR_APPROVAL and the call blocks until a
+    human approves, rejects, or ignores it via the web UI.
+
+    Requires a valid MCP bearer token.  The login cookie is rejected.
+    """
+    import duckdb as duckdb_module
+
+    if not catalog.validate_bearer_token(token):
+        raise ValueError("Invalid or revoked token")
+
+    if not connection_ids:
+        raise ValueError("At least one connection_id is required")
+
+    # Load every requested connection from the catalog.
+    connections: list[dict] = []
+    for cid in connection_ids:
+        conn = catalog.get_connection_by_id(cid)
+        if conn is None:
+            raise ValueError(f"Connection {cid} not found")
+        connections.append(conn)
+
+    # Determine prod_involved.
+    prod_involved = any(c.get("prod", False) for c in connections)
+
+    # Analyze statements.
+    raw_statements = duckdb_module.extract_statements(sql)
+    statements = [s.query for s in raw_statements]
+    if not statements:
+        raise ValueError("No SQL statements found")
+
+    has_read = True
+    has_admin = False
+    for stmt in statements:
+        kind = _classify_statement(stmt)
+        if kind != "read":
+            has_read = False
+        if kind == "admin":
+            has_admin = True
+            break
+
+    if has_read:
+        raise ValueError(
+            "Script contains only read statements. "
+            "Use the query tool for reads."
+        )
+    if has_admin:
+        raise ValueError(
+            "Script contains admin statements which are not supported in execute."
+        )
+
+    # Create script row in catalog.
+    script = catalog.create_script(connection_ids, sql, prod_involved)
+    script_id = script["id"]
+
+    # Create asyncio.Event and wait.
+    event = threading.Event()
+    wait_registry[script_id] = event
+
+    try:
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, event.wait)
+
+        # Read the final state from the catalog.
+        script_row = catalog.get_script(script_id)
+        if script_row is None:
+            return {"state": "FAILED", "error": "Script not found"}
+
+        state = script_row["state"]
+
+        if state == "APPROVED":
+            result = wait_results.pop(script_id, {})
+            if result.get("rows") is not None:
+                return {
+                    "state": "APPROVED",
+                    "rows": result["rows"],
+                    "truncated": result.get("truncated", False),
+                }
+            return {"state": "APPROVED"}
+
+        if state == "REJECTED":
+            return {"state": "REJECTED", "reason": script_row.get("reason", "")}
+
+        if state == "IGNORED":
+            return {"state": "IGNORED"}
+
+        if state == "FAILED":
+            return {"state": "FAILED", "error": script_row.get("reason", "Unknown error")}
+
+        return {"state": state}
+    finally:
+        wait_registry.pop(script_id, None)
+        wait_results.pop(script_id, None)

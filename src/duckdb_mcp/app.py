@@ -3,6 +3,7 @@
 import argparse
 import os
 import secrets
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -48,16 +49,26 @@ def main(argv: list[str] | None = None) -> None:
     catalog.init(str(args.catalog))
     catalog.ensure_tokens_table()
     catalog.ensure_connections_table()
+    catalog.ensure_scripts_table()
 
     # --- In-memory state -------------------------------------------------------
-    # The wait registry maps script ids -> asyncio.Event for approval flow.
-    wait_registry: dict[str, asyncio.Event] = {}
+    # The wait registry maps script ids -> threading.Event for approval flow.
+    wait_registry: dict[str, threading.Event] = {}
+
+    # Wait results maps script ids -> result data (rows, truncated) from approve.
+    wait_results: dict[str, dict] = {}
 
     # Active browser sessions (cookie values).
     active_sessions: set[str] = set()
 
+    # --- Wire wait state into modules ------------------------------------------
+    import duckdb_mcp.tools as tools_module
+
+    tools_module.wait_registry = wait_registry
+    tools_module.wait_results = wait_results
+
     # --- API router ------------------------------------------------------------
-    api_router = create_api_router(ui_password, active_sessions)
+    api_router = create_api_router(ui_password, active_sessions, wait_registry, wait_results)
 
     # --- FastAPI app with MCP lifespan -----------------------------------------
     @asynccontextmanager

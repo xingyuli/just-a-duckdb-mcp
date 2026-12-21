@@ -77,6 +77,35 @@ def _run_and_cap(db: duckdb.DuckDBPyConnection, sql: str) -> dict:
         }
 
 
+def _attach_connections(db: duckdb.DuckDBPyConnection, connections: list[dict]) -> None:
+    """Attach each connection to the given DuckDB instance."""
+    db.execute("SET allow_persistent_secrets = false")
+    db.execute("SET secret_directory = ''")
+
+    for conn in connections:
+        password = os.environ[conn["password_env"]]
+        secret_name = f"tmp_{conn['name']}"
+
+        db.execute(
+            f"CREATE SECRET {secret_name} ("
+            f"TYPE mysql, "
+            f"HOST '{_escape_sql_string(conn['host'])}', "
+            f"USER '{_escape_sql_string(conn['username'])}', "
+            f"PASSWORD '{_escape_sql_string(password)}', "
+            f"TEMPORARY, "
+            f"STORAGE memory"
+            f")"
+        )
+
+        schema_str = ",".join(conn["allowed_databases"])
+        flags = [f"TYPE mysql", f"SECRET {secret_name}", f"SCHEMA '{schema_str}'"]
+        if conn.get("readonly", False):
+            flags.append("READ_ONLY")
+
+        attach_sql = f"ATTACH '' AS {conn['name']} ({', '.join(flags)})"
+        db.execute(attach_sql)
+
+
 def run_query(sql: str, connections: list[dict]) -> dict:
     """Open a memory DuckDB, attach *connections*, run *sql*, and close.
 
@@ -89,34 +118,51 @@ def run_query(sql: str, connections: list[dict]) -> dict:
     """
     db = duckdb.connect(":memory:")
     try:
-        # Disable persistent secrets.
-        db.execute("SET allow_persistent_secrets = false")
-        db.execute("SET secret_directory = ''")
-
-        # Attach each connection.
-        for conn in connections:
-            password = os.environ[conn["password_env"]]
-            secret_name = f"tmp_{conn['name']}"
-
-            db.execute(
-                f"CREATE SECRET {secret_name} ("
-                f"TYPE mysql, "
-                f"HOST '{_escape_sql_string(conn['host'])}', "
-                f"USER '{_escape_sql_string(conn['username'])}', "
-                f"PASSWORD '{_escape_sql_string(password)}', "
-                f"TEMPORARY, "
-                f"STORAGE memory"
-                f")"
-            )
-
-            schema_str = ",".join(conn["allowed_databases"])
-            flags = [f"TYPE mysql", f"SECRET {secret_name}", f"SCHEMA '{schema_str}'"]
-            if conn.get("readonly", False):
-                flags.append("READ_ONLY")
-
-            attach_sql = f"ATTACH '' AS {conn['name']} ({', '.join(flags)})"
-            db.execute(attach_sql)
-
+        _attach_connections(db, connections)
         return _run_and_cap(db, sql)
+    finally:
+        db.close()
+
+
+def run_execute(sql: str, connections: list[dict]) -> dict:
+    """Run multi-statement SQL on a memory DuckDB.
+
+    Each statement runs in order via ``db.execute()``.  Later failure does
+    not roll back earlier statements.  Only the last statement's rows are
+    returned, capped at 1000.
+
+    Returns ``{rows, truncated}`` when the last statement produces rows,
+    or an empty dict when it does not.
+    """
+    db = duckdb.connect(":memory:")
+    try:
+        _attach_connections(db, connections)
+
+        statements = duckdb.extract_statements(sql)
+        if not statements:
+            return {}
+
+        last_result = None
+        for i, stmt in enumerate(statements):
+            result = db.execute(stmt.query)
+            if i == len(statements) - 1:
+                last_result = result
+
+        if last_result is not None:
+            try:
+                rows = last_result.fetchmany(1001)
+                if rows:
+                    truncated = len(rows) == 1001
+                    return {
+                        "rows": [list(row) for row in rows[:1000]],
+                        "truncated": truncated,
+                    }
+                # Empty result set — no rows to return.
+                return {}
+            except Exception:
+                # Last statement produced no rows (e.g. INSERT/UPDATE/DELETE).
+                return {}
+
+        return {}
     finally:
         db.close()

@@ -1,11 +1,14 @@
 """JSON API adapter — checks the browser cookie."""
 
+import os
 import secrets
+import threading
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from duckdb_mcp import catalog
+from duckdb_mcp.run import run_execute
 
 
 class LoginRequest(BaseModel):
@@ -41,8 +44,15 @@ class UpdateConnectionRequest(BaseModel):
 def create_api_router(
     ui_password: str,
     active_sessions: set[str],
+    wait_registry: dict[str, threading.Event] | None = None,
+    wait_results: dict[str, dict] | None = None,
 ) -> APIRouter:
     """Create the ``/api`` router wired to the login password and session store."""
+
+    if wait_registry is None:
+        wait_registry = {}
+    if wait_results is None:
+        wait_results = {}
 
     router = APIRouter()
 
@@ -253,9 +263,141 @@ def create_api_router(
 
         return updated
 
+    # ------------------------------------------------------------------
+    # Scripts routes — all cookie-protected, bearer rejected
+    # ------------------------------------------------------------------
+
     @router.get("/scripts")
     async def list_scripts(request: Request):
+        """List all scripts ordered by created_at DESC."""
         _check_cookie(request)
-        return []
+        return catalog.list_scripts()
+
+    @router.post("/scripts/{script_id}/approve")
+    async def approve_script(script_id: str, request: Request):
+        """Approve a waiting script and run its SQL against live connections."""
+        _check_cookie(request)
+
+        script = catalog.get_script(script_id)
+        if script is None:
+            raise HTTPException(status_code=404, detail="Script not found")
+
+        if script["state"] != "WAIT_FOR_APPROVAL":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Script is in state {script['state']}, not WAIT_FOR_APPROVAL",
+            )
+
+        # Reload connection rows from catalog (live values).
+        connections: list[dict] = []
+        for cid in script["connection_ids"]:
+            conn = catalog.get_connection_by_id(cid)
+            if conn is None:
+                reason = f"Connection {cid} not found"
+                catalog.update_script_state(script_id, "FAILED", reason=reason)
+                event = wait_registry.pop(script_id, None)
+                if event:
+                    event.set()
+                return {"state": "FAILED", "error": reason}
+
+            # Check password_env is set in environment.
+            if conn["password_env"] not in os.environ:
+                reason = (
+                    f"Password environment variable {conn['password_env']} "
+                    f"is not set"
+                )
+                catalog.update_script_state(script_id, "FAILED", reason=reason)
+                event = wait_registry.pop(script_id, None)
+                if event:
+                    event.set()
+                return {"state": "FAILED", "error": reason}
+
+            connections.append(conn)
+
+        # Run the stored SQL unchanged.
+        try:
+            result = run_execute(script["sql"], connections)
+        except Exception as exc:
+            reason = str(exc)
+            catalog.update_script_state(script_id, "FAILED", reason=reason)
+            event = wait_registry.pop(script_id, None)
+            if event:
+                event.set()
+            return {"state": "FAILED", "error": reason}
+
+        # Store the result rows for the waiting execute tool.
+        wait_results[script_id] = result
+
+        catalog.update_script_state(
+            script_id, "APPROVED", executed_sql=script["sql"]
+        )
+
+        event = wait_registry.pop(script_id, None)
+        if event:
+            event.set()
+
+        if result.get("rows") is not None:
+            return {
+                "state": "APPROVED",
+                "rows": result["rows"],
+                "truncated": result.get("truncated", False),
+            }
+        return {"state": "APPROVED"}
+
+    @router.post("/scripts/{script_id}/reject")
+    async def reject_script(script_id: str, request: Request):
+        """Reject a waiting script with a reason."""
+        _check_cookie(request)
+
+        body = await request.json()
+        reason = body.get("reason", "")
+
+        script = catalog.get_script(script_id)
+        if script is None:
+            raise HTTPException(status_code=404, detail="Script not found")
+
+        if script["state"] != "WAIT_FOR_APPROVAL":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Script is in state {script['state']}, not WAIT_FOR_APPROVAL",
+            )
+
+        catalog.update_script_state(script_id, "REJECTED", reason=reason)
+
+        event = wait_registry.pop(script_id, None)
+        if event:
+            event.set()
+
+        return {"state": "REJECTED", "reason": reason}
+
+    @router.post("/scripts/{script_id}/ignore")
+    async def ignore_script(script_id: str, request: Request):
+        """Ignore a waiting script. Only available while the execute call is open."""
+        _check_cookie(request)
+
+        # Ignore is only available while the call is open (event still in registry).
+        event = wait_registry.get(script_id)
+        if event is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Script is no longer waiting (event not found in registry)",
+            )
+
+        script = catalog.get_script(script_id)
+        if script is None:
+            raise HTTPException(status_code=404, detail="Script not found")
+
+        if script["state"] != "WAIT_FOR_APPROVAL":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Script is in state {script['state']}, not WAIT_FOR_APPROVAL",
+            )
+
+        catalog.update_script_state(script_id, "IGNORED")
+
+        wait_registry.pop(script_id, None)
+        event.set()
+
+        return {"state": "IGNORED"}
 
     return router
