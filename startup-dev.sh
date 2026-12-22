@@ -24,4 +24,9 @@ echo "UI:      http://127.0.0.1:${PORT}/login"
 echo "MCP:     http://127.0.0.1:${PORT}/mcp"
 echo "---"
 
+dev_env_file="${HOME}/.config/duckdb-mcp/dev.env"
+if [[ -z "${UV_ENV_FILE:-}" && -f "${dev_env_file}" ]]; then
+    export UV_ENV_FILE="${dev_env_file}"
+fi
+
 exec uv run duckdb-mcp --catalog "${CATALOG}" --port "${PORT}"

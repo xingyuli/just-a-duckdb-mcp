@@ -209,6 +209,69 @@ def create_api_router(
 
         return conn
 
+    @router.post("/connections/test")
+    async def test_connection(body: CreateConnectionRequest, request: Request):
+        """Test a connection without saving it."""
+        _check_cookie(request)
+
+        # --- Validate plain identifiers -----------------------------------
+        if not catalog.is_plain_identifier(body.name):
+            raise HTTPException(
+                status_code=400,
+                detail="Connection name must be a plain identifier: "
+                "a letter or underscore, then letters, digits, or underscores.",
+            )
+
+        for db in body.allowed_databases:
+            if not catalog.is_plain_identifier(db):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Database name '{db}' must be a plain identifier: "
+                    "a letter or underscore, then letters, digits, or underscores.",
+                )
+
+        # --- Required fields -----------------------------------------------
+        if not body.host.strip():
+            raise HTTPException(status_code=400, detail="host is required.")
+
+        if not body.password_env.strip():
+            raise HTTPException(status_code=400, detail="password_env is required.")
+
+        if not body.username.strip():
+            raise HTTPException(status_code=400, detail="username is required.")
+
+        if not body.allowed_databases:
+            raise HTTPException(
+                status_code=400, detail="At least one allowed database is required."
+            )
+
+        # --- Normalize port ------------------------------------------------
+        port = body.port if body.port is not None else 3306
+
+        # Build a temporary connection dict
+        temp_conn = {
+            "name": body.name,
+            "host": body.host.strip(),
+            "port": port,
+            "username": body.username.strip(),
+            "password_env": body.password_env.strip(),
+            "allowed_databases": body.allowed_databases,
+            "readonly": body.readonly,
+        }
+
+        # Try to connect
+        from duckdb_mcp.run import _attach_connections
+        import duckdb
+
+        db = duckdb.connect(":memory:")
+        try:
+            _attach_connections(db, [temp_conn])
+            return {"ok": True}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            db.close()
+
     @router.patch("/connections/{conn_id}")
     async def update_connection(
         conn_id: str, body: UpdateConnectionRequest, request: Request

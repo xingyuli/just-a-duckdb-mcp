@@ -43,6 +43,7 @@ const loading = ref(false);
 
 const showModal = ref(false);
 const saving = ref(false);
+const testing = ref(false);
 const editingId = ref<string | null>(null);
 
 const form = ref({
@@ -169,6 +170,51 @@ async function handleSave() {
   }
 }
 
+async function handleTest() {
+  testing.value = true;
+  try {
+    const allowedDatabases = form.value.allowedDatabases
+      .split(",")
+      .map((db) => db.trim())
+      .filter((db) => db.length > 0);
+
+    const payload: Record<string, unknown> = {
+      name: form.value.name || "_test",
+      host: form.value.host,
+      username: form.value.username,
+      password_env: form.value.passwordEnv,
+      allowed_databases:
+        allowedDatabases.length > 0 ? allowedDatabases : ["_test"],
+      readonly: form.value.readonly,
+      prod: form.value.prod,
+    };
+    if (form.value.port !== null) {
+      payload.port = form.value.port;
+    }
+
+    const resp = await fetch("/api/connections/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (resp.status === 401) {
+      goToLogin();
+      return;
+    }
+    const body = await resp.json();
+    if (resp.ok) {
+      message.success("Connection successful");
+    } else {
+      message.error(body?.detail || "Connection failed");
+    }
+  } catch {
+    message.error("Test failed — is the server running?");
+  } finally {
+    testing.value = false;
+  }
+}
+
 const columns: DataTableColumns<Connection> = [
   { title: "Name", key: "name" },
   { title: "Host", key: "host" },
@@ -205,13 +251,51 @@ const columns: DataTableColumns<Connection> = [
     title: "",
     key: "actions",
     render: (row) =>
-      h(
-        NButton,
-        { size: "small", onClick: () => openEdit(row) },
-        { default: () => "Edit" }
-      ),
+      h(NSpace, { size: "small" }, () => [
+        h(NButton, { size: "small", onClick: () => openEdit(row) }, () => "Edit"),
+        h(
+          NButton,
+          {
+            size: "small",
+            onClick: () => handleTestForRow(row),
+          },
+          () => "Test"
+        ),
+      ]),
   },
 ];
+
+async function handleTestForRow(conn: Connection) {
+  const payload: Record<string, unknown> = {
+    name: conn.name,
+    host: conn.host,
+    username: conn.username,
+    password_env: conn.password_env,
+    allowed_databases: conn.allowed_databases,
+    readonly: conn.readonly,
+    prod: conn.prod,
+  };
+  if (conn.port !== null) {
+    payload.port = conn.port;
+  }
+
+  const resp = await fetch("/api/connections/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (resp.status === 401) {
+    goToLogin();
+    return;
+  }
+  const body = await resp.json();
+  if (resp.ok) {
+    message.success("Connection successful");
+  } else {
+    message.error(body?.detail || "Connection failed");
+  }
+}
 </script>
 
 <template>
@@ -294,6 +378,7 @@ const columns: DataTableColumns<Connection> = [
           </NFormItem>
           <NSpace justify="end">
             <NButton :disabled="saving" @click="showModal = false">Cancel</NButton>
+            <NButton :disabled="saving" :loading="testing" @click="handleTest">Test</NButton>
             <NButton type="primary" attr-type="submit" :loading="saving">
               {{ editingId ? "Save changes" : "Create" }}
             </NButton>

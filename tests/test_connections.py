@@ -4,7 +4,9 @@ import secrets
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import patch
 
+import duckdb
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -570,3 +572,121 @@ class TestPlainIdentifier:
         assert not catalog.is_plain_identifier("has-dash")
         assert not catalog.is_plain_identifier("has.dot")
         assert not catalog.is_plain_identifier("has space")
+
+
+# ---------------------------------------------------------------------------
+# Test connection (POST /api/connections/test)
+# ---------------------------------------------------------------------------
+
+
+class TestTestConnection:
+    """POST /api/connections/test tries to connect without saving."""
+
+    def test_test_connection_accepts_valid_payload(self, monkeypatch):
+        """The test route generates parseable MySQL setup SQL."""
+        monkeypatch.setenv(_VALID_CONN["password_env"], "test'password")
+        payload = dict(
+            _VALID_CONN,
+            port=13306,
+            allowed_databases=["mydb", "otherdb"],
+            readonly=True,
+        )
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            with patch("duckdb.connect") as connect:
+                db = connect.return_value
+                db.execute.side_effect = duckdb.extract_statements
+                resp = client.post(
+                    "/api/connections/test",
+                    json=payload,
+                    cookies={"duckdb_mcp_session": cookie},
+                )
+
+            assert resp.status_code == 200, resp.text
+            assert resp.json() == {"ok": True}
+            secret_sql = db.execute.call_args_list[-2].args[0]
+            attach_sql = db.execute.call_args_list[-1].args[0]
+            assert "PORT 13306" in secret_sql
+            assert "SCHEMA ['mydb', 'otherdb']" in attach_sql
+            assert "READ_ONLY" in attach_sql
+
+    def test_test_connection_explains_missing_password_env(self, monkeypatch):
+        password_env = _VALID_CONN["password_env"]
+        monkeypatch.delenv(password_env, raising=False)
+        pw = secrets.token_urlsafe(16)
+        client = TestClient(_build_app(pw))
+        _login(client, pw)
+
+        resp = client.post("/api/connections/test", json=_VALID_CONN)
+
+        assert resp.status_code == 400
+        assert resp.json() == {
+            "detail": (
+                f"Password environment variable {password_env} is not set in the "
+                "service process. Set it before starting the service."
+            )
+        }
+
+    def test_test_connection_rejects_invalid_name(self):
+        """POST /api/connections/test with an invalid name returns 400."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            payload = dict(_VALID_CONN)
+            payload["name"] = "1invalid"
+
+            resp = client.post(
+                "/api/connections/test",
+                json=payload,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 400, resp.text
+            data = resp.json()
+            assert "detail" in data
+
+    def test_test_connection_rejects_empty_allowed_databases(self):
+        """POST /api/connections/test with empty allowed_databases returns 400."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            active_sessions: set[str] = set()
+            app = _build_app(pw, active_sessions, catalog_path=db_path)
+            client = TestClient(app)
+
+            cookie = _login(client, pw)
+
+            payload = dict(_VALID_CONN)
+            payload["allowed_databases"] = []
+
+            resp = client.post(
+                "/api/connections/test",
+                json=payload,
+                cookies={"duckdb_mcp_session": cookie},
+            )
+            assert resp.status_code == 400, resp.text
+            data = resp.json()
+            assert "detail" in data
+
+    def test_test_connection_rejects_unauth(self):
+        """POST /api/connections/test without a cookie returns 401."""
+        pw = secrets.token_urlsafe(16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            app = _build_app(pw, catalog_path=db_path)
+            client = TestClient(app)
+
+            resp = client.post("/api/connections/test", json=_VALID_CONN)
+            assert resp.status_code == 401

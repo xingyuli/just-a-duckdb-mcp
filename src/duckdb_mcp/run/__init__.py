@@ -83,22 +83,27 @@ def _attach_connections(db: duckdb.DuckDBPyConnection, connections: list[dict]) 
     db.execute("SET secret_directory = ''")
 
     for conn in connections:
-        password = os.environ[conn["password_env"]]
+        password_env = conn["password_env"]
+        password = os.environ.get(password_env)
+        if password is None:
+            raise ValueError(
+                f"Password environment variable {password_env} is not set in the "
+                "service process. Set it before starting the service."
+            )
         secret_name = f"tmp_{conn['name']}"
 
         db.execute(
-            f"CREATE SECRET {secret_name} ("
+            f"CREATE TEMPORARY SECRET {secret_name} IN memory ("
             f"TYPE mysql, "
             f"HOST '{_escape_sql_string(conn['host'])}', "
+            f"PORT {conn['port']}, "
             f"USER '{_escape_sql_string(conn['username'])}', "
-            f"PASSWORD '{_escape_sql_string(password)}', "
-            f"TEMPORARY, "
-            f"STORAGE memory"
+            f"PASSWORD '{_escape_sql_string(password)}'"
             f")"
         )
 
-        schema_str = ",".join(conn["allowed_databases"])
-        flags = [f"TYPE mysql", f"SECRET {secret_name}", f"SCHEMA '{schema_str}'"]
+        quoted_dbs = ", ".join(f"'{db}'" for db in conn["allowed_databases"])
+        flags = [f"TYPE mysql", f"SECRET {secret_name}", f"SCHEMA [{quoted_dbs}]"]
         if conn.get("readonly", False):
             flags.append("READ_ONLY")
 
