@@ -1,3 +1,3 @@
-# The catalog lock is short and the approval wait is an event
+# The approval wait leaves the catalog and event loop free
 
-A DuckDB connection is not safe for two threads at once. The catalog connection is one connection, so each catalog call holds a lock and then releases it. Each memory run uses its own connection on a worker thread, so runs overlap. The approval wait is an `asyncio.Event`. It holds neither the lock nor a thread, so a `query` and an approve POST run while an `execute` call is open. One thread for the whole process would leave the approve POST waiting behind that call until 900 seconds expire.
+The catalog uses a shared DuckDB connection and takes a lock around catalog statement execution. Each run uses a separate in-memory DuckDB. `execute` registers a `threading.Event` and calls its blocking `wait` through the event loop's executor. The wait occupies a worker thread, leaving the catalog lock and the event loop free so the Web UI can record a decision. The approval handler runs the SQL synchronously before it signals completion.

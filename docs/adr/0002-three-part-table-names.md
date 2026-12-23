@@ -1,3 +1,3 @@
 # Tables are named connection.database.table
 
-Every table reference the agent writes is `connection.database.table`. The same three slots work for a later connection type. The middle name is checked against that connection's allowed databases, which is the parse the service can do without a general SQL AST. The attach still has a default schema, and a shorter name would have used it, at the cost of that check.
+Every table reference the agent writes is `connection.database.table`. The first part is the saved connection name used as the DuckDB attachment alias. The middle part is one of the databases included in the MySQL attachment's `SCHEMA` option. The first allowed database is the default schema. Explicit qualification identifies the same target even when a connection exposes several databases.

@@ -1,3 +1,3 @@
 # The service is Python on DuckDB 2.0.1
 
-The gate was measured on DuckDB Python 2.0.1: `extract_statements`, `Statement.type`, `json_serialize_sql`, `duckdb.tokenize`, and the `CONNECT` type that binding cannot name. The service is Python, with a floor of 3.12. The DuckDB dependency is the 2.0.1 release the probes ran. Another language would need its own probe of that gate before those rules could be trusted.
+The service requires Python 3.12 or later and pins DuckDB to 2.0.1. SQL handling depends on DuckDB's `extract_statements` and `json_serialize_sql`, and the run module uses DuckDB's MySQL attachment support. The pin keeps those parsing and attachment behaviors consistent across installs.

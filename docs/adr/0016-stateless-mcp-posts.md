@@ -1,3 +1,5 @@
-# MCP calls are stateless JSON posts
+# MCP uses Streamable HTTP sessions and SSE
 
-Each tool call is one POST that returns one JSON object when it finishes. `execute` keeps that POST open. FastMCP is stateless and responds with JSON. There is no MCP session and no session-scoped DuckDB, because each run opens a memory database and closes it. The host lifespan still enters `mcp.session_manager.run()` because a mounted app requires it. A stateful session would be a place for a DuckDB to live across calls.
+The mounted MCP SDK uses its stateful Streamable HTTP defaults. A client initializes at `/mcp`, reuses the returned `Mcp-Session-Id`, and receives tool-call results as JSON-RPC messages in server-sent events. The client keeps the `execute` call open while a person reviews the script.
+
+The SDK session manages transport. SQL helpers open and close their own in-memory DuckDB for each run, and approval state lives in the catalog and the process's wait registry. This replaces the original stateless JSON response design.

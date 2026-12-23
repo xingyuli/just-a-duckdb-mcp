@@ -1,6 +1,6 @@
 # DuckDB MCP
 
-A local service that runs SQL through DuckDB. An agent calls the MCP tools. A person uses the browser UI on the same machine. MySQL is the connection type this version accepts. Later versions add types.
+A local service that runs SQL through DuckDB. An agent calls the MCP tools. A person uses the Web UI on the same machine. MySQL is the supported connection type.
 
 ## Language
 
@@ -33,7 +33,7 @@ A statement that uses more than one allowed database of the same connection.
 _Avoid_: cross-database
 
 **Script**:
-The stored text of one `execute` call, together with the connection ids it named. A `query` call does not create one. A script still waiting when the process starts is expired, and a later approval does not run it.
+The submitted SQL and named connections from one `execute` call, together with its outcome once decided.
 _Avoid_: job, read
 
 **Read script**:
@@ -41,9 +41,12 @@ The text of one `query` call: a single read statement. It runs immediately and i
 _Avoid_: select, script
 
 **Read**:
-A statement DuckDB types as `SELECT` or `EXPLAIN`. `SHOW`, `DESCRIBE`, and `FROM` are reads.
+A statement that reads data, metadata, or a query plan. `SELECT`, `SHOW`, `DESCRIBE`, `FROM`, and `EXPLAIN` are reads.
 _Avoid_: query
 
 **Write script**:
-The stored text of one `execute` call that contains at least one statement that is not a read, and no admin statement. The service keeps it until a person approves it, then runs that text unchanged. `TRUNCATE` and `INSERT … RETURNING` are write scripts.
+An `execute` submission containing at least one write statement and no admin statements. `TRUNCATE` and `INSERT … RETURNING` can be part of a write script.
 _Avoid_: migration
+
+**Approval**:
+A person's decision in the Web UI to run a pending write script as submitted.

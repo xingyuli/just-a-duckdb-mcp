@@ -1,3 +1,5 @@
-# `app.py` creates the wait registry and passes it in
+# app.py owns the in-memory approval registries
 
-The approval wait is an in-memory `asyncio.Event` per open `execute` call. `app.py` creates that registry and passes it to `api` and to `tools`. `tools` registers the Event when it stores `WAIT_FOR_APPROVAL` and awaits it. `api` sets the Event after approve, reject, or ignore. The two packages do not import each other. A restart drops the registry. The process is one uvicorn worker, because another worker would have its own registry and would not see the Event. Startup already marks a leftover `WAIT_FOR_APPROVAL` row `EXPIRED`. Putting the map inside `tools` would make the JSON adapter import the MCP adapter.
+`app.py` gives the MCP and browser adapters access to per-script `threading.Event` objects and a result map. `execute` records `WAIT_FOR_APPROVAL`, registers its event, and waits up to 900 seconds. The browser adapter records the decision, stores any execution result for the waiting call, and signals the event. This lets the adapters share the approval lifecycle without importing each other.
+
+Timeout and call cleanup expire scripts that are still waiting. Revoking a token expires and wakes its waiting calls. Startup expires any leftover pending scripts. The single uvicorn worker keeps these registries and browser sessions in the same process as both adapters.

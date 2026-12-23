@@ -1,3 +1,13 @@
-# The pages use cookie routes, and the MCP tools stay bearer-only
+# Browser routes use the session cookie and MCP tools use bearer auth
 
-The browser calls `POST /api/login`, `GET` and `POST /api/connections`, `PATCH /api/connections/{id}`, `GET` and `POST /api/tokens`, `POST /api/tokens/{id}/revoke`, `GET /api/scripts`, and `POST /api/scripts/{id}/approve`, `reject`, and `ignore`. The pages are `/login`, `/connections`, `/tokens`, and `/scripts`. `GET /api/connections` includes `password_env` and omits the password value. `GET /api/scripts` returns rows in `WAIT_FOR_APPROVAL`. A body that fails the FastAPI model returns 422 and never reaches `catalog`. A save that breaks the catalog rules writes nothing and returns 400. `list_connections`, `query`, and `execute` stay bearer-only. The other choice was for the pages to call those tools with the cookie.
+The browser obtains a cookie through `POST /api/login`. The JSON routes for connections, tokens, scripts, and route discovery require that cookie. Each MCP tool reads its token from the HTTP `Authorization: Bearer <token>` header.
+
+| Page | JSON routes |
+| --- | --- |
+| Sign-in | `POST /api/login`, `POST /api/logout`, `GET /api/check` |
+| Connections | `GET` and `POST /api/connections`, `PATCH /api/connections/{id}`, `POST /api/connections/test` |
+| Tokens | `GET` and `POST /api/tokens`, `POST /api/tokens/{id}/revoke`, `DELETE /api/tokens/{id}` for revoked tokens |
+| Scripts | `GET /api/scripts`, `POST /api/scripts/{id}/approve`, `POST /api/scripts/{id}/reject`, `POST /api/scripts/{id}/ignore` |
+| Routes | `GET /api/routes` for registered paths and methods, plus `GET /openapi.json` for descriptions where available |
+
+The Connections page receives the password environment variable name. The Tokens page receives the token secret on creation and displays it once. The Scripts decision routes require a pending script, and Ignore also requires an open `execute` call.
