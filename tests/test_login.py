@@ -155,6 +155,20 @@ class TestCookieRestart:
         assert resp.status_code == 200
 
 
+def test_route_inventory_requires_login_and_includes_registered_paths():
+    client = TestClient(_build_app("fixture"))
+    assert client.get("/api/routes").status_code == 401
+
+    client.post("/api/login", json={"password": "fixture"}).raise_for_status()
+    response = client.get("/api/routes")
+    response.raise_for_status()
+    routes = {entry["path"]: entry for entry in response.json()}
+    assert routes["/api/connections"]["methods"] == ["GET", "POST"]
+    assert routes["/api/routes"]["methods"] == ["GET"]
+    assert routes["/openapi.json"]["methods"] == ["GET", "HEAD"]
+    assert routes["/mcp/{path:path}"]["kind"] == "Mount"
+
+
 # ---------------------------------------------------------------------------
 # Catalog opening
 # ---------------------------------------------------------------------------

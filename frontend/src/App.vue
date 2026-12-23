@@ -19,6 +19,7 @@ const menuOptions: MenuOption[] = [
   { label: "Connections", key: "connections" },
   { label: "Tokens", key: "tokens" },
   { label: "Scripts", key: "scripts" },
+  { label: "Routes", key: "routes" },
 ];
 
 function handleMenuUpdate(key: string) {

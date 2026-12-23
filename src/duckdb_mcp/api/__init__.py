@@ -5,7 +5,9 @@ import secrets
 import threading
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.routing import iter_route_contexts
 from pydantic import BaseModel
+from starlette.routing import Mount
 
 from duckdb_mcp import catalog
 from duckdb_mcp.run import run_execute
@@ -100,6 +102,26 @@ def create_api_router(
         """Return whether the current session is valid."""
         _check_cookie(request)
         return {"ok": True}
+
+    @router.get("/routes")
+    async def list_routes(request: Request):
+        """Return the registered server paths and their HTTP methods."""
+        _check_cookie(request)
+        routes: dict[tuple[str, str], set[str]] = {}
+        for route in iter_route_contexts(request.app.routes):
+            if route.path is None:
+                continue
+            path = route.path
+            kind = "HTTP"
+            if isinstance(route.original_route, Mount):
+                path += "/{path:path}"
+                kind = "Mount"
+            routes.setdefault((path, kind), set()).update(route.methods or ())
+
+        return [
+            {"path": path, "methods": sorted(methods), "kind": kind}
+            for (path, kind), methods in sorted(routes.items())
+        ]
 
     # ------------------------------------------------------------------
     # Token routes — all cookie-protected
