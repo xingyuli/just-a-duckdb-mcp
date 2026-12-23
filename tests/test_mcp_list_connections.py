@@ -1,11 +1,17 @@
 """Tests for ticket #4 — Agent lists connections via MCP tool."""
 
 import asyncio
+import json
 import secrets
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
+from duckdb_mcp.app import main
+from mcp_test_support import bearer_context
 
 
 def _setup_catalog(db_path: str) -> str:
@@ -34,7 +40,7 @@ def _call_tool(token: str) -> list[dict]:
     """Run the async ``list_connections`` MCP tool synchronously."""
     from duckdb_mcp.tools import list_connections as list_connections_tool
 
-    return asyncio.run(list_connections_tool(token=token))
+    return asyncio.run(list_connections_tool(ctx=bearer_context(token)))
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +136,71 @@ class TestMCPListConnections:
 class TestMCPListConnectionsAuth:
     """The MCP tool rejects invalid or revoked tokens and the login cookie."""
 
+    def test_http_tools_require_bearer_header(self, tmp_path, monkeypatch):
+        catalog_path = tmp_path / "test.duckdb"
+        monkeypatch.setenv("UI_PASSWORD", "fixture")
+
+        def verify(app, **kwargs):
+            secret = catalog.create_token("test-token")["secret"]
+            _create_connection()
+            with TestClient(app, base_url="http://127.0.0.1:8000", follow_redirects=False) as client:
+                headers = {
+                    "Accept": "application/json, text/event-stream",
+                    "Authorization": f"Bearer {secret}",
+                }
+                url = "/mcp"
+                initialized = client.post(url, headers=headers, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18", "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1"},
+                    },
+                })
+                assert initialized.status_code == 200
+                headers["Mcp-Session-Id"] = initialized.headers["Mcp-Session-Id"]
+                headers["Mcp-Protocol-Version"] = "2025-06-18"
+                client.post(url, headers=headers, json={
+                    "jsonrpc": "2.0", "method": "notifications/initialized",
+                }).raise_for_status()
+
+                def rpc(request_id, method, params):
+                    response = client.post(url, headers=headers, json={
+                        "jsonrpc": "2.0", "id": request_id, "method": method,
+                        "params": params,
+                    })
+                    assert response.status_code == 200
+                    data = next(line[6:] for line in response.text.splitlines() if line.startswith("data: "))
+                    return json.loads(data)["result"]
+
+                result = rpc(2, "tools/call", {"name": "list_connections", "arguments": {}})
+                assert not result.get("isError"), result
+                assert "my_conn" in json.dumps(result)
+
+                headers["Authorization"] = "Bearer invalid-token"
+                assert rpc(3, "tools/call", {"name": "list_connections", "arguments": {}})["isError"]
+
+                del headers["Authorization"]
+                calls = [
+                    ("list_connections", {}),
+                    ("query", {"sql": "SELECT 1", "connection_ids": []}),
+                    ("execute", {"sql": "UPDATE example SET value = 1", "connection_ids": []}),
+                ]
+                with patch.object(catalog, "validate_bearer_token", wraps=catalog.validate_bearer_token) as validate:
+                    for request_id, (name, arguments) in enumerate(calls, start=4):
+                        result = rpc(request_id, "tools/call", {
+                            "name": name,
+                            "arguments": {**arguments, "token": secret},
+                        })
+                        assert result["isError"]
+                    validate.assert_not_called()
+
+                tools = rpc(7, "tools/list", {})["tools"]
+                assert {tool["name"] for tool in tools} == {name for name, _ in calls}
+                assert all("token" not in tool["inputSchema"]["properties"] for tool in tools)
+
+        monkeypatch.setattr("uvicorn.run", verify)
+        main(["--catalog", str(catalog_path)])
+
     def test_invalid_token_raises(self):
         """A made-up bearer token raises ValueError."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -165,8 +236,6 @@ class TestMCPListConnectionsAuth:
 
     def test_cookie_not_accepted(self):
         """The MCP tool does not accept a cookie-based auth path — only bearer tokens."""
-        # The tool signature only takes `token`, so a cookie value cannot be
-        # passed as a substitute — the token validation will fail.
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             _setup_catalog(db_path)

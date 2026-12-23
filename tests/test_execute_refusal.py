@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from duckdb_mcp import catalog
+from mcp_test_support import bearer_context
 
 
 # ---------------------------------------------------------------------------
@@ -104,7 +105,7 @@ def _call_execute_tool(
     from duckdb_mcp.tools import execute as execute_tool
 
     return asyncio.run(
-        execute_tool(sql=sql, connection_ids=connection_ids, token=token)
+        execute_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token))
     )
 
 

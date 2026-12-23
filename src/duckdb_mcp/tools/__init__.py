@@ -3,7 +3,7 @@
 import asyncio
 import threading
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 
 from duckdb_mcp import catalog
 
@@ -42,16 +42,25 @@ def _classify_statement(sql: str) -> str:
     return "write"
 
 
-@mcp_app.tool()
-async def list_connections(token: str) -> list[dict]:
-    """List every saved connection (id, name, allowed_databases, readonly, prod, username, host).
+def _require_token(ctx: Context) -> str:
+    headers = ctx.headers or {}
+    scheme, _, credential = headers.get("authorization", "").partition(" ")
+    token = credential.strip() if scheme.lower() == "bearer" else ""
 
-    Requires a valid MCP bearer token. The login cookie is not accepted.
-    Password fields and the internal duckdb_mcp connection are omitted.
-    """
-    token_id = catalog.validate_bearer_token(token)
+    token_id = catalog.validate_bearer_token(token) if token else None
     if token_id is None:
         raise ValueError("Invalid or revoked token")
+    return token_id
+
+
+@mcp_app.tool()
+async def list_connections(ctx: Context) -> list[dict]:
+    """List every saved connection (id, name, allowed_databases, readonly, prod, username, host).
+
+    Requires a valid MCP bearer token in the HTTP Authorization header.
+    Password fields and the internal duckdb_mcp connection are omitted.
+    """
+    _require_token(ctx)
 
     connections = catalog.list_connections()
     return [
@@ -70,13 +79,13 @@ async def list_connections(token: str) -> list[dict]:
 
 
 @mcp_app.tool()
-async def query(sql: str, connection_ids: list[str], token: str) -> dict:
+async def query(sql: str, connection_ids: list[str], ctx: Context) -> dict:
     """Run a read-only SQL query against named connections.
 
     Opens a fresh in-memory DuckDB, attaches the requested connections,
     runs *sql* with a 1001-row cap, and closes the database.
 
-    Requires a valid MCP bearer token.  The login cookie is rejected.
+    Requires a valid MCP bearer token in the HTTP Authorization header.
     Only read statements (SELECT, EXPLAIN, SHOW, DESCRIBE, FROM) are
     supported — enforcement is added in a later ticket (#7).
 
@@ -87,9 +96,7 @@ async def query(sql: str, connection_ids: list[str], token: str) -> dict:
 
     from duckdb_mcp.run import _extract_connection_names, run_query
 
-    token_id = catalog.validate_bearer_token(token)
-    if token_id is None:
-        raise ValueError("Invalid or revoked token")
+    _require_token(ctx)
 
     # Load every requested connection from the catalog.
     connections: list[dict] = []
@@ -135,19 +142,17 @@ async def query(sql: str, connection_ids: list[str], token: str) -> dict:
 
 
 @mcp_app.tool()
-async def execute(sql: str, connection_ids: list[str], token: str) -> dict:
+async def execute(sql: str, connection_ids: list[str], ctx: Context) -> dict:
     """Submit a write script for approval.
 
     The script is stored as WAIT_FOR_APPROVAL and the call blocks until a
     human approves, rejects, or ignores it via the web UI.
 
-    Requires a valid MCP bearer token.  The login cookie is rejected.
+    Requires a valid MCP bearer token in the HTTP Authorization header.
     """
     import duckdb as duckdb_module
 
-    token_id = catalog.validate_bearer_token(token)
-    if token_id is None:
-        raise ValueError("Invalid or revoked token")
+    token_id = _require_token(ctx)
 
     if not connection_ids:
         raise ValueError("At least one connection_id is required")

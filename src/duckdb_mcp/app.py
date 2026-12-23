@@ -81,7 +81,12 @@ def main(argv: list[str] | None = None) -> None:
 
     # /mcp and /api must be registered BEFORE the frontend fallback so that
     # the SPA catch-all does not swallow them.
-    app.mount("/mcp", mcp_app.streamable_http_app())
+    app.add_route(
+        "/mcp",
+        mcp_app.streamable_http_app(streamable_http_path="/mcp"),
+        methods=["GET", "POST", "DELETE"],
+        name="mcp",
+    )
     app.include_router(api_router, prefix="/api")
 
     # --- Frontend (Vite build) -------------------------------------------------

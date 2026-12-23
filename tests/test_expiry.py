@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from duckdb_mcp import catalog
 from duckdb_mcp.api import create_api_router
 from duckdb_mcp.tools import mcp_app
+from mcp_test_support import bearer_context
 
 
 # ---------------------------------------------------------------------------
@@ -111,7 +112,7 @@ def _call_execute_tool(
 
     from duckdb_mcp.tools import execute as execute_tool
 
-    return asyncio.run(execute_tool(sql=sql, connection_ids=connection_ids, token=token))
+    return asyncio.run(execute_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token)))
 
 
 # ---------------------------------------------------------------------------
