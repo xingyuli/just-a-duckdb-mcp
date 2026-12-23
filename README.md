@@ -2,11 +2,11 @@
 
 DuckDB MCP runs SQL against saved MySQL connections through DuckDB. An MCP client can list connections, run read scripts, and submit write scripts. A person reviews pending scripts in the local Web UI and decides whether to run them.
 
-## Start the service
+## Quick Start
 
 You need [uv](https://docs.astral.sh/uv/), Python 3.12, Node.js with npm, and access to a MySQL database. The project pins DuckDB 2.0.1.
 
-Create a private `~/.config/duckdb-mcp/dev.env` with the environment variables for the service. Use your own values in place of these placeholders.
+Create a private `~/.duckdb_mcp/dev.env` with the environment variables for the dev service. Use your own values in place of these placeholders.
 
 ```dotenv
 UI_PASSWORD='replace-with-a-ui-password'
@@ -17,10 +17,31 @@ MYSQL_DEV_PASSWORD='replace-with-your-mysql-password'
 
 ```sh
 npm ci --prefix frontend
-./startup-dev.sh
+./start-dev.sh
 ```
 
-The launcher builds the frontend, loads the private env file if present, and starts the service on `127.0.0.1:8000`. It uses `/tmp/duckdb-mcp-catalog.duckdb` for the catalog. Set `CATALOG` to choose a persistent location, `PORT` to change the port, or `UV_ENV_FILE` to load a different env file.
+`start-dev.sh` builds the frontend, loads `dev.env` if present, and starts the service on `127.0.0.1:8000`. Its catalog persists across restarts at `~/.duckdb_mcp/duckdb_mcp_dev.duckdb`.
+
+For a fresh catalog, run `./start-dev.sh --temp`. This takes precedence over `CATALOG` and removes the temporary catalog when the launcher exits normally.
+
+## Stable run
+
+Create a private `~/.duckdb_mcp/live.env` with the Web UI password and the MySQL password variables for your stable connections. Use the same format as `dev.env`.
+
+Build the frontend once from the checkout and rebuild it after frontend changes.
+
+```sh
+npm ci --prefix frontend
+npm run build --prefix frontend
+```
+
+```sh
+./start.sh
+```
+
+`start.sh` serves the existing frontend build, loads `live.env` if present, and keeps the catalog at `~/.duckdb_mcp/duckdb_mcp_live.duckdb`. The catalog keeps saved connections, tokens, and script history across restarts.
+
+Both launchers accept `CATALOG`, `PORT`, and `UV_ENV_FILE` to override their defaults. If you run both at once, give them different ports.
 
 ## Set up the Web UI and MCP client
 
