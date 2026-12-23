@@ -49,7 +49,7 @@ Both launchers accept `CATALOG`, `PORT`, and `UV_ENV_FILE` to override their def
 2. In **Connections**, create a MySQL connection with a name, host, username, and allowed databases. The port defaults to 3306. Set **Password env var** to `MYSQL_DEV_PASSWORD`, then use **Test** and **Create**. Set **Readonly** for connections you intend to use for reads only. Mark a production connection with **Prod**.
 3. In **Tokens**, choose **New token** and copy the secret when it appears. The UI displays it once. Export it as `DUCKDB_MCP_TOKEN` in the environment that launches your MCP client.
 
-In a trusted Codex project, add this entry to the project's `.codex/config.toml`, then open a new Codex session in the project. The tool timeout gives a waiting `execute` call time for Web UI review. See [Codex project configuration](https://learn.chatgpt.com/docs/config-file/config-basic) and [MCP settings](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
+In Codex, add this entry to your user-level `~/.codex/config.toml`, then open a new Codex session. The tool timeout gives a waiting `execute` call time for Web UI review. See [Codex configuration](https://learn.chatgpt.com/docs/config-file/config-basic) and [MCP settings](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
 
 ```toml
 [mcp_servers.duckdb-mcp]
