@@ -338,6 +338,80 @@ class TestTokenRevoke:
             assert revoked_at_2 is not None
 
 
+def test_rename_keeps_id_and_secret(tmp_path):
+    """PATCH /api/tokens/{id} changes the name and leaves the secret usable."""
+    client = TestClient(_build_app("fixture", catalog_path=str(tmp_path / "test.duckdb")))
+    created = catalog.create_token("cli")
+    token_id = created["id"]
+    url = f"/api/tokens/{token_id}"
+
+    assert client.patch(url, json={"name": "renamed"}).status_code == 401
+    _login(client, "fixture")
+
+    response = client.patch(url, json={"name": "  laptop cli  "})
+    assert response.status_code == 200, response.text
+    renamed = response.json()
+    assert renamed["id"] == token_id
+    assert renamed["name"] == "laptop cli"
+    assert renamed["revoked_at"] is None
+    assert "secret" not in renamed
+    assert "hash" not in renamed
+
+    listed = client.get("/api/tokens").json()
+    assert listed[0]["id"] == token_id
+    assert listed[0]["name"] == "laptop cli"
+    assert catalog.validate_bearer_token(created["secret"]) == token_id
+
+
+def test_rename_allows_the_same_name_on_another_token(tmp_path):
+    client = TestClient(_build_app("fixture", catalog_path=str(tmp_path / "test.duckdb")))
+    _login(client, "fixture")
+    first = catalog.create_token("shared")
+    second = catalog.create_token("other")
+
+    response = client.patch(f"/api/tokens/{second['id']}", json={"name": first["name"]})
+    assert response.status_code == 200, response.text
+    assert response.json()["name"] == "shared"
+    names = [token["name"] for token in client.get("/api/tokens").json()]
+    assert names.count("shared") == 2
+
+
+def test_rename_keeps_a_revoked_token_revoked(tmp_path):
+    client = TestClient(_build_app("fixture", catalog_path=str(tmp_path / "test.duckdb")))
+    _login(client, "fixture")
+    created = catalog.create_token("old-cli")
+    token_id = created["id"]
+    client.post(f"/api/tokens/{token_id}/revoke").raise_for_status()
+
+    response = client.patch(f"/api/tokens/{token_id}", json={"name": "retired cli"})
+    assert response.status_code == 200, response.text
+    renamed = response.json()
+    assert renamed["name"] == "retired cli"
+    assert renamed["revoked_at"] is not None
+    assert catalog.validate_bearer_token(created["secret"]) is None
+
+
+def test_rename_rejects_a_blank_name(tmp_path):
+    client = TestClient(_build_app("fixture", catalog_path=str(tmp_path / "test.duckdb")))
+    _login(client, "fixture")
+    created = catalog.create_token("keep-me")
+
+    for name in ("", "   "):
+        response = client.patch(f"/api/tokens/{created['id']}", json={"name": name})
+        assert response.status_code == 400, response.text
+        assert response.json()["detail"] == "Token name is required."
+
+    assert client.get("/api/tokens").json()[0]["name"] == "keep-me"
+
+
+def test_rename_missing_token_returns_404(tmp_path):
+    client = TestClient(_build_app("fixture", catalog_path=str(tmp_path / "test.duckdb")))
+    _login(client, "fixture")
+    response = client.patch("/api/tokens/missing-id", json={"name": "anywhere"})
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Token not found"
+
+
 def test_delete_only_removes_revoked_token(tmp_path):
     client = TestClient(_build_app("fixture", catalog_path=str(tmp_path / "test.duckdb")))
     token = catalog.create_token("delete-me")
@@ -425,6 +499,14 @@ class TestTokenAuth:
             assert (
                 client.post(
                     "/api/tokens/some-id/revoke", cookies=fake_cookie
+                ).status_code
+                == 401
+            )
+            assert (
+                client.patch(
+                    "/api/tokens/some-id",
+                    json={"name": "renamed"},
+                    cookies=fake_cookie,
                 ).status_code
                 == 401
             )

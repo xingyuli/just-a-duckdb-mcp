@@ -40,6 +40,11 @@ const saving = ref(false);
 const newTokenName = ref("");
 const createdSecret = ref("");
 
+const showRenameModal = ref(false);
+const renaming = ref(false);
+const renameTokenId = ref("");
+const renameTokenName = ref("");
+
 function goToLogin() {
   router.push("/login");
 }
@@ -113,6 +118,47 @@ async function copyCreatedSecret() {
     message.success("Token copied");
   } catch {
     message.error("Could not copy the token. Select the secret and copy it manually.");
+  }
+}
+
+function openRename(token: Token) {
+  renameTokenId.value = token.id;
+  renameTokenName.value = token.name;
+  showRenameModal.value = true;
+}
+
+async function handleRename() {
+  const name = renameTokenName.value.trim();
+  if (!name || !renameTokenId.value) return;
+  renaming.value = true;
+  try {
+    const resp = await fetch(`/api/tokens/${renameTokenId.value}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    if (resp.status === 401) {
+      goToLogin();
+      return;
+    }
+    if (!resp.ok) {
+      let detail = "Rename failed";
+      try {
+        const body = await resp.json();
+        if (typeof body?.detail === "string") detail = body.detail;
+      } catch {
+        // keep the fallback message
+      }
+      message.error(detail);
+      return;
+    }
+    message.success("Token renamed");
+    showRenameModal.value = false;
+    await loadTokens();
+  } catch {
+    message.error("Rename failed — is the server running?");
+  } finally {
+    renaming.value = false;
   }
 }
 
@@ -192,30 +238,41 @@ const columns: DataTableColumns<Token> = [
     title: "",
     key: "actions",
     render: (row) => {
+      const renameButton = h(
+        NButton,
+        { size: "small", onClick: () => openRename(row) },
+        { default: () => "Rename" },
+      );
       if (!row.revoked_at) {
-        return h(
-          NButton,
-          { size: "small", type: "error", onClick: () => handleRevoke(row.id) },
-          { default: () => "Revoke" },
-        );
+        return h(NSpace, { size: "small", wrap: false }, () => [
+          renameButton,
+          h(
+            NButton,
+            { size: "small", type: "error", onClick: () => handleRevoke(row.id) },
+            { default: () => "Revoke" },
+          ),
+        ]);
       }
       const pending = deleting.value.has(row.id);
-      return h(
-        NPopconfirm,
-        {
-          negativeText: "Cancel",
-          positiveText: "Delete",
-          positiveButtonProps: { type: "error", loading: pending },
-          onPositiveClick: () => handleDelete(row.id),
-        },
-        {
-          trigger: () => h(
-            NButton, { size: "small", type: "error", loading: pending },
-            { default: () => "Delete" },
-          ),
-          default: () => `Permanently delete “${row.name}”?`,
-        },
-      );
+      return h(NSpace, { size: "small", wrap: false }, () => [
+        renameButton,
+        h(
+          NPopconfirm,
+          {
+            negativeText: "Cancel",
+            positiveText: "Delete",
+            positiveButtonProps: { type: "error", loading: pending },
+            onPositiveClick: () => handleDelete(row.id),
+          },
+          {
+            trigger: () => h(
+              NButton, { size: "small", type: "error", loading: pending },
+              { default: () => "Delete" },
+            ),
+            default: () => `Permanently delete “${row.name}”?`,
+          },
+        ),
+      ]);
     },
   },
 ];
@@ -236,7 +293,7 @@ const columns: DataTableColumns<Token> = [
           :data="tokens"
           :loading="loading"
           :row-key="(row: Token) => row.id"
-          :scroll-x="900"
+          :scroll-x="1040"
         />
       </NCard>
 
@@ -290,6 +347,35 @@ const columns: DataTableColumns<Token> = [
             <NButton type="primary" @click="closeModal">Done</NButton>
           </NSpace>
         </div>
+      </NModal>
+
+      <NModal
+        v-model:show="showRenameModal"
+        preset="card"
+        title="Rename token"
+        style="width: 520px"
+        :mask-closable="!renaming"
+      >
+        <NForm @submit.prevent="handleRename">
+          <NFormItem label="Token name">
+            <NInput
+              v-model:value="renameTokenName"
+              placeholder="e.g. my-cli-token"
+              :disabled="renaming"
+            />
+          </NFormItem>
+          <NSpace justify="end">
+            <NButton :disabled="renaming" @click="showRenameModal = false">Cancel</NButton>
+            <NButton
+              type="primary"
+              attr-type="submit"
+              :loading="renaming"
+              :disabled="!renameTokenName.trim()"
+            >
+              Rename
+            </NButton>
+          </NSpace>
+        </NForm>
       </NModal>
     </NLayoutContent>
   </NLayout>

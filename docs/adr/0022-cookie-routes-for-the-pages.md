@@ -6,7 +6,7 @@ The browser obtains a cookie through `POST /api/login`. The JSON routes for conn
 | --- | --- |
 | Sign-in | `POST /api/login`, `POST /api/logout`, `GET /api/check` |
 | Connections | `GET` and `POST /api/connections`, `PATCH /api/connections/{id}`, `POST /api/connections/test` |
-| Tokens | `GET` and `POST /api/tokens`, `POST /api/tokens/{id}/revoke`, `DELETE /api/tokens/{id}` for revoked tokens |
+| Tokens | `GET` and `POST /api/tokens`, `PATCH /api/tokens/{id}` to rename, `POST /api/tokens/{id}/revoke`, `DELETE /api/tokens/{id}` for revoked tokens |
 | Scripts | `GET /api/scripts`, `POST /api/scripts/{id}/approve`, `POST /api/scripts/{id}/reject`, `POST /api/scripts/{id}/ignore` |
 | Routes | `GET /api/routes` for registered paths and methods, plus `GET /openapi.json` for descriptions where available |
 

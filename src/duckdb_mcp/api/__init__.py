@@ -21,6 +21,10 @@ class CreateTokenRequest(BaseModel):
     name: str
 
 
+class RenameTokenRequest(BaseModel):
+    name: str
+
+
 class CreateConnectionRequest(BaseModel):
     name: str
     username: str = ""
@@ -159,6 +163,19 @@ def create_api_router(
             if event:
                 event.set()
 
+        return row
+
+    @router.patch("/tokens/{token_id}")
+    async def rename_token(token_id: str, body: RenameTokenRequest, request: Request):
+        """Rename a token. The id and secret stay the same."""
+        _check_cookie(request)
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Token name is required.")
+
+        row = catalog.rename_token(token_id, name)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Token not found")
         return row
 
     @router.delete("/tokens/{token_id}", status_code=204)

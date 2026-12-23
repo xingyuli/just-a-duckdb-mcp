@@ -19,7 +19,7 @@ const router = createRouter({
     },
     {
       path: "/tokens", name: "tokens", component: TokensView,
-      meta: { description: "Create and revoke MCP tokens." },
+      meta: { description: "Create, rename, and revoke MCP tokens." },
     },
     {
       path: "/scripts", name: "scripts", component: ScriptsView,

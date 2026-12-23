@@ -109,6 +109,31 @@ def list_tokens() -> list[dict]:
     ]
 
 
+def rename_token(token_id: str, name: str) -> dict | None:
+    """Set the token name and return the row, or None if not found.
+
+    The id, hash, and revocation timestamp stay as they are.
+    """
+    row = execute(
+        "UPDATE duckdb_mcp.tokens "
+        "SET name = ? "
+        "WHERE id = ? "
+        "RETURNING id, name, created_at, last_used_at, revoked_at",
+        [name, token_id],
+    ).fetchone()
+
+    if row is None:
+        return None
+
+    return {
+        "id": row[0],
+        "name": row[1],
+        "created_at": row[2],
+        "last_used_at": row[3],
+        "revoked_at": row[4],
+    }
+
+
 def revoke_token(token_id: str) -> dict | None:
     """Set revoked_at = now() and return the token row, or None if not found."""
     row = execute(
