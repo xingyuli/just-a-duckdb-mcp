@@ -161,6 +161,16 @@ def create_api_router(
 
         return row
 
+    @router.delete("/tokens/{token_id}", status_code=204)
+    async def delete_token(token_id: str, request: Request) -> None:
+        """Permanently delete a revoked MCP token."""
+        _check_cookie(request)
+        outcome = catalog.delete_revoked_token(token_id)
+        if outcome == "active":
+            raise HTTPException(status_code=409, detail="Revoke this token before deleting it.")
+        if outcome == "missing":
+            raise HTTPException(status_code=404, detail="Token not found")
+
     # Stub routes for later tickets — protected by cookie check.
     @router.get("/connections")
     async def list_connections(request: Request):

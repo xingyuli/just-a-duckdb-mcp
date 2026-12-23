@@ -1,6 +1,7 @@
 """Catalog module — owns the .duckdb file on the `duckdb_mcp` connection."""
 
 import threading
+from typing import Literal
 
 import duckdb
 
@@ -128,6 +129,22 @@ def revoke_token(token_id: str) -> dict | None:
         "last_used_at": row[3],
         "revoked_at": row[4],
     }
+
+
+def delete_revoked_token(token_id: str) -> Literal["deleted", "active", "missing"]:
+    """Permanently delete a revoked token and report the outcome."""
+    with _lock:
+        db = get_connection()
+        deleted = db.execute(
+            "DELETE FROM duckdb_mcp.tokens WHERE id = ? AND revoked_at IS NOT NULL RETURNING id",
+            [token_id],
+        ).fetchone()
+        if deleted is not None:
+            return "deleted"
+        remaining = db.execute(
+            "SELECT 1 FROM duckdb_mcp.tokens WHERE id = ?", [token_id]
+        ).fetchone()
+        return "active" if remaining is not None else "missing"
 
 
 def validate_bearer_token(token: str) -> str | None:

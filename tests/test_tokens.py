@@ -338,6 +338,27 @@ class TestTokenRevoke:
             assert revoked_at_2 is not None
 
 
+def test_delete_only_removes_revoked_token(tmp_path):
+    client = TestClient(_build_app("fixture", catalog_path=str(tmp_path / "test.duckdb")))
+    token = catalog.create_token("delete-me")
+    token_id = token["id"]
+    script = catalog.create_script([], "UPDATE example SET value = 1", False, token_id=token_id)
+    url = f"/api/tokens/{token_id}"
+
+    assert client.delete(url).status_code == 401
+    _login(client, "fixture")
+    assert client.delete(url).status_code == 409
+
+    client.post(f"{url}/revoke").raise_for_status()
+    response = client.delete(url)
+    assert response.status_code == 204
+    assert response.content == b""
+    assert client.get("/api/tokens").json() == []
+    assert catalog.validate_bearer_token(token["secret"]) is None
+    assert catalog.get_script(script["id"])["state"] == "EXPIRED"
+    assert client.delete(url).status_code == 404
+
+
 # ---------------------------------------------------------------------------
 # Authentication
 # ---------------------------------------------------------------------------

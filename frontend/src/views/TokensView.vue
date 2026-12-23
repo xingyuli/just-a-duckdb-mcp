@@ -8,10 +8,12 @@ import {
   NForm,
   NFormItem,
   NInput,
+  NInputGroup,
   NLayout,
   NLayoutContent,
   NLayoutHeader,
   NModal,
+  NPopconfirm,
   NSpace,
   NTag,
   useMessage,
@@ -31,6 +33,7 @@ const message = useMessage();
 
 const tokens = ref<Token[]>([]);
 const loading = ref(false);
+const deleting = ref(new Set<string>());
 
 const showModal = ref(false);
 const saving = ref(false);
@@ -104,6 +107,15 @@ async function handleCreate() {
   }
 }
 
+async function copyCreatedSecret() {
+  try {
+    await navigator.clipboard.writeText(createdSecret.value);
+    message.success("Token copied");
+  } catch {
+    message.error("Could not copy the token. Select the secret and copy it manually.");
+  }
+}
+
 async function handleRevoke(id: string) {
   try {
     const resp = await fetch(`/api/tokens/${id}/revoke`, {
@@ -121,6 +133,31 @@ async function handleRevoke(id: string) {
     await loadTokens();
   } catch {
     message.error("Revoke failed — is the server running?");
+  }
+}
+
+async function handleDelete(id: string) {
+  if (deleting.value.has(id)) return false;
+  deleting.value.add(id);
+  try {
+    const resp = await fetch(`/api/tokens/${id}`, { method: "DELETE" });
+    if (resp.status === 401) {
+      goToLogin();
+      return false;
+    }
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => null);
+      message.error(typeof body?.detail === "string" ? body.detail : "Could not delete the token.");
+      return false;
+    }
+    tokens.value = tokens.value.filter((token) => token.id !== id);
+    message.success("Token deleted");
+    return true;
+  } catch {
+    message.error("Could not delete the token. Try again.");
+    return false;
+  } finally {
+    deleting.value.delete(id);
   }
 }
 
@@ -154,18 +191,32 @@ const columns: DataTableColumns<Token> = [
   {
     title: "",
     key: "actions",
-    render: (row) =>
-      !row.revoked_at
-        ? h(
-            NButton,
-            {
-              size: "small",
-              type: "error",
-              onClick: () => handleRevoke(row.id),
-            },
-            { default: () => "Revoke" }
-          )
-        : null,
+    render: (row) => {
+      if (!row.revoked_at) {
+        return h(
+          NButton,
+          { size: "small", type: "error", onClick: () => handleRevoke(row.id) },
+          { default: () => "Revoke" },
+        );
+      }
+      const pending = deleting.value.has(row.id);
+      return h(
+        NPopconfirm,
+        {
+          negativeText: "Cancel",
+          positiveText: "Delete",
+          positiveButtonProps: { type: "error", loading: pending },
+          onPositiveClick: () => handleDelete(row.id),
+        },
+        {
+          trigger: () => h(
+            NButton, { size: "small", type: "error", loading: pending },
+            { default: () => "Delete" },
+          ),
+          default: () => `Permanently delete “${row.name}”?`,
+        },
+      );
+    },
   },
 ];
 </script>
@@ -227,11 +278,14 @@ const columns: DataTableColumns<Token> = [
           <p style="margin-bottom: 12px; font-weight: 500">
             Token created. Copy this secret now — <strong>it will not be shown again.</strong>
           </p>
-          <NInput
-            :value="createdSecret"
-            readonly
-            style="font-family: monospace; font-size: 14px"
-          />
+          <NInputGroup>
+            <NInput
+              :value="createdSecret"
+              readonly
+              style="font-family: monospace; font-size: 14px"
+            />
+            <NButton @click="copyCreatedSecret">Copy</NButton>
+          </NInputGroup>
           <NSpace justify="end" style="margin-top: 16px">
             <NButton type="primary" @click="closeModal">Done</NButton>
           </NSpace>
