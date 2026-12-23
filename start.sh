@@ -26,4 +26,4 @@ if [[ -z "${UV_ENV_FILE:-}" && -f "${live_env_file}" ]]; then
     export UV_ENV_FILE="${live_env_file}"
 fi
 
-exec uv run duckdb-mcp --catalog "${CATALOG}" --port "${PORT}"
+exec uv run duckdb-mcp --catalog "${CATALOG}" --port "${PORT}" --ui-environment live

@@ -2,51 +2,53 @@
 
 DuckDB MCP runs SQL against saved MySQL connections through DuckDB. An MCP client can list connections, run read scripts, and submit write scripts. A person reviews pending scripts in the local Web UI and decides whether to run them.
 
-## Quick Start
+Both run modes require [uv](https://docs.astral.sh/uv/), Python 3.12, Node.js with npm, and access to a MySQL database. The project pins DuckDB 2.0.1.
 
-You need [uv](https://docs.astral.sh/uv/), Python 3.12, Node.js with npm, and access to a MySQL database. The project pins DuckDB 2.0.1.
+Both launchers listen on `127.0.0.1:8000` by default. Set `CATALOG`, `PORT`, or `UV_ENV_FILE` to override the defaults. Give the launchers different ports to run both at once.
 
-Create a private `~/.duckdb_mcp/dev.env` with the environment variables for the dev service. Use your own values in place of these placeholders.
+Set `UI_PASSWORD` in the environment file to use the same Web UI password across restarts. If it is unset, the service generates a password and prints it at startup. Each saved connection specifies the environment variable that holds its MySQL password.
+
+## Dev Run
+
+Use Dev with your development connections. Create a private `~/.duckdb_mcp/dev.env` with your own values for the variables below.
 
 ```dotenv
 UI_PASSWORD='replace-with-a-ui-password'
 MYSQL_DEV_PASSWORD='replace-with-your-mysql-password'
 ```
 
-`UI_PASSWORD` makes the Web UI password persist across restarts. If the variable is unset, the service generates a password and prints it once at startup. Each saved connection names the environment variable that holds its MySQL password. `MYSQL_DEV_PASSWORD` is the name used in this example.
-
 ```sh
 npm ci --prefix frontend
 ./start-dev.sh
 ```
 
-`start-dev.sh` builds the frontend, loads `dev.env` if present, and starts the service on `127.0.0.1:8000`. Its catalog persists across restarts at `~/.duckdb_mcp/duckdb_mcp_dev.duckdb`.
+`start-dev.sh` builds the frontend on each launch and loads `dev.env` if present. The default catalog at `~/.duckdb_mcp/duckdb_mcp_dev.duckdb` keeps saved connections, tokens, and script history across restarts. The Web UI uses a lavender theme and displays **Development environment**.
 
 For a fresh catalog, run `./start-dev.sh --temp`. This takes precedence over `CATALOG` and removes the temporary catalog when the launcher exits normally.
 
-## Stable run
+## Live (Production) Run
 
-Create a private `~/.duckdb_mcp/live.env` with the Web UI password and the MySQL password variables for your stable connections. Use the same format as `dev.env`.
+Use Live with your production connections. Create a private `~/.duckdb_mcp/live.env` with your own values for the variables below.
 
-Build the frontend once from the checkout and rebuild it after frontend changes.
+```dotenv
+UI_PASSWORD='replace-with-a-ui-password'
+MYSQL_LIVE_PASSWORD='replace-with-your-mysql-password'
+```
+
+Build the frontend from the checkout. If `start-dev.sh` already built it from the current frontend sources, run `./start.sh` directly.
 
 ```sh
 npm ci --prefix frontend
 npm run build --prefix frontend
-```
-
-```sh
 ./start.sh
 ```
 
-`start.sh` serves the existing frontend build, loads `live.env` if present, and keeps the catalog at `~/.duckdb_mcp/duckdb_mcp_live.duckdb`. The catalog keeps saved connections, tokens, and script history across restarts.
-
-Both launchers accept `CATALOG`, `PORT`, and `UV_ENV_FILE` to override their defaults. If you run both at once, give them different ports.
+`start.sh` serves the existing frontend build and loads `live.env` if present. The default catalog at `~/.duckdb_mcp/duckdb_mcp_live.duckdb` keeps saved connections, tokens, and script history across restarts. The Web UI uses a navy theme and displays **Live environment**.
 
 ## Set up the Web UI and MCP client
 
 1. Open the [Web UI](http://127.0.0.1:8000/login) and sign in with the startup password.
-2. In **Connections**, create a MySQL connection with a name, host, username, and allowed databases. The port defaults to 3306. Set **Password env var** to `MYSQL_DEV_PASSWORD`, then use **Test** and **Create**. Set **Readonly** for connections you intend to use for reads only. Mark a production connection with **Prod**.
+2. In **Connections**, create a MySQL connection with a name, host, username, and allowed databases. The port defaults to 3306. Set **Password env var** to the variable you configured for the connection, such as `MYSQL_DEV_PASSWORD` or `MYSQL_LIVE_PASSWORD`, then use **Test** and **Create**. Set **Readonly** for connections you intend to use for reads only. Mark a production connection with **Prod**.
 3. In **Tokens**, choose **New token** and copy the secret when it appears. The UI displays it once. Export it as `DUCKDB_MCP_TOKEN` in the environment that launches your MCP client.
 
 In Codex, add this entry to your user-level `~/.codex/config.toml`, then open a new Codex session. The tool timeout gives a waiting `execute` call time for Web UI review. See [Codex configuration](https://learn.chatgpt.com/docs/config-file/config-basic) and [MCP settings](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).

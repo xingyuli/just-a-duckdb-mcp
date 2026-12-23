@@ -8,9 +8,6 @@ import {
   NInput,
   NButton,
   NSpace,
-  NLayout,
-  NLayoutContent,
-  NLayoutHeader,
   useMessage,
 } from "naive-ui";
 
@@ -42,36 +39,36 @@ async function handleLogin() {
 </script>
 
 <template>
-  <NLayout>
-    <NLayoutHeader bordered style="padding: 16px 24px">
-      <span style="font-size: 18px; font-weight: 600">DuckDB MCP</span>
-    </NLayoutHeader>
-    <NLayoutContent
-      style="
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        min-height: calc(100vh - 60px);
-      "
-    >
-      <NCard title="Log in" style="width: 400px">
-        <NForm @submit.prevent="handleLogin">
-          <NFormItem label="Password">
-            <NInput
-              v-model:value="password"
-              type="password"
-              placeholder="Enter the UI password"
-              :disabled="loading"
-              @keyup.enter="handleLogin"
-            />
-          </NFormItem>
-          <NSpace justify="end">
-            <NButton type="primary" attr-type="submit" :loading="loading">
-              Log in
-            </NButton>
-          </NSpace>
-        </NForm>
-      </NCard>
-    </NLayoutContent>
-  </NLayout>
+  <main class="login-content">
+    <NCard title="Log in" class="login-card">
+      <NForm @submit.prevent="handleLogin">
+        <NFormItem label="Password">
+          <NInput
+            v-model:value="password"
+            type="password"
+            placeholder="Enter the UI password"
+            :disabled="loading"
+            @keyup.enter="handleLogin"
+          />
+        </NFormItem>
+        <NSpace justify="end">
+          <NButton type="primary" attr-type="submit" :loading="loading">
+            Log in
+          </NButton>
+        </NSpace>
+      </NForm>
+    </NCard>
+  </main>
 </template>
+
+<style scoped>
+.login-content {
+  display: grid;
+  place-items: center;
+  min-height: calc(100dvh - 60px);
+}
+
+.login-card {
+  width: min(400px, calc(100vw - 32px));
+}
+</style>

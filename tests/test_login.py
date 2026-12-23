@@ -5,10 +5,12 @@ import secrets
 import tempfile
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
 from duckdb_mcp.api import create_api_router
+from duckdb_mcp.app import main
 from duckdb_mcp.tools import mcp_app
 
 
@@ -273,6 +275,26 @@ class TestLoginPage:
         resp = client.post("/api/login", json={"password": "nope"})
         assert resp.status_code == 401
         assert "set-cookie" not in {k.lower() for k in resp.headers}
+
+
+@pytest.mark.parametrize(
+    ("environment_args", "expected"),
+    [
+        ([], "local"),
+        (["--ui-environment", "development"], "development"),
+        (["--ui-environment", "live"], "live"),
+    ],
+)
+def test_ui_environment_is_available_before_login(monkeypatch, tmp_path, environment_args, expected):
+    def check_app(app, **_):
+        response = TestClient(app).get("/api/ui-environment")
+        assert response.status_code == 200
+        assert response.json() == {"environment": expected}
+        assert response.headers["cache-control"] == "no-store"
+
+    monkeypatch.setattr("uvicorn.run", check_app)
+    monkeypatch.setenv("UI_PASSWORD", "fixture")
+    main(["--catalog", str(tmp_path / "test.duckdb"), *environment_args])
 
 
 # ---------------------------------------------------------------------------

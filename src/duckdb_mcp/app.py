@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from duckdb_mcp import catalog
@@ -33,6 +33,12 @@ def main(argv: list[str] | None = None) -> None:
         type=int,
         default=8000,
         help="Listen port (default: 8000)",
+    )
+    parser.add_argument(
+        "--ui-environment",
+        choices=("development", "live", "local"),
+        default="local",
+        help="Web UI theme and environment label (default: local)",
     )
     args = parser.parse_args(argv)
 
@@ -88,6 +94,14 @@ def main(argv: list[str] | None = None) -> None:
         name="mcp",
     )
     app.include_router(api_router, prefix="/api")
+
+    @app.get("/api/ui-environment")
+    async def ui_environment():
+        """Return the environment label and theme key for the sign-in page and Web UI."""
+        return JSONResponse(
+            {"environment": args.ui_environment},
+            headers={"Cache-Control": "no-store"},
+        )
 
     # --- Frontend (Vite build) -------------------------------------------------
     dist_dir = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"

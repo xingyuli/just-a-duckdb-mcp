@@ -55,7 +55,7 @@ if [[ -z "${UV_ENV_FILE:-}" && -f "${dev_env_file}" ]]; then
     export UV_ENV_FILE="${dev_env_file}"
 fi
 
-service_command=(uv run duckdb-mcp --catalog "${CATALOG}" --port "${PORT}")
+service_command=(uv run duckdb-mcp --catalog "${CATALOG}" --port "${PORT}" --ui-environment development)
 if [[ "${use_temp}" == true ]]; then
     "${service_command[@]}"
 else
