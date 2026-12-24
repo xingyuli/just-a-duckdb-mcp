@@ -13,11 +13,11 @@ The kind of engine a connection attaches. MySQL is the type this version accepts
 _Avoid_: driver, dialect
 
 **Allowed database**:
-A database named on a connection. One attach exposes every allowed database on that connection. The first one is the default schema.
+A database named on a connection. One attach exposes every allowed database on that connection.
 _Avoid_: allowlist (that is just-a-mysql-mcp’s word for the databases of one process)
 
 **Default schema**:
-The first allowed database on a connection. The attach uses it as the engine default. The agent still writes that database name in every qualified name.
+The allowed database named as a connection's engine default. The attach uses it as that default, and the agent still writes that database name in every qualified name.
 _Avoid_: default database, current database
 
 **Qualified name**:

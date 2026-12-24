@@ -41,6 +41,7 @@ class CreateConnectionRequest(BaseModel):
     port: int | None = None
     password_env: str
     allowed_databases: list[str]
+    default_schema: str | None = None
     readonly: bool = False
     prod: bool = False
 
@@ -52,8 +53,38 @@ class UpdateConnectionRequest(BaseModel):
     port: int | None = None
     password_env: str | None = None
     allowed_databases: list[str] | None = None
+    default_schema: str | None = None
     readonly: bool | None = None
     prod: bool | None = None
+
+
+def _stored_allowed_databases(names: list[str], default_schema: str | None) -> list[str]:
+    """Validate names and return storage order: Default schema, then the rest sorted."""
+    if not names:
+        raise HTTPException(
+            status_code=400, detail="At least one allowed database is required."
+        )
+    seen: set[str] = set()
+    for db in names:
+        if not catalog.is_plain_identifier(db):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Database name '{db}' must be a plain identifier: "
+                "a letter or underscore, then letters, digits, or underscores.",
+            )
+        if db in seen:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Allowed database '{db}' is repeated.",
+            )
+        seen.add(db)
+    if not isinstance(default_schema, str) or default_schema not in seen:
+        raise HTTPException(
+            status_code=400,
+            detail="Default must be one of the allowed databases.",
+        )
+    rest = sorted(name for name in names if name != default_schema)
+    return [default_schema, *rest]
 
 
 def create_api_router(
@@ -259,14 +290,6 @@ def create_api_router(
                 "a letter or underscore, then letters, digits, or underscores.",
             )
 
-        for db in body.allowed_databases:
-            if not catalog.is_plain_identifier(db):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Database name '{db}' must be a plain identifier: "
-                    "a letter or underscore, then letters, digits, or underscores.",
-                )
-
         # --- Required fields -----------------------------------------------
         if not body.host.strip():
             raise HTTPException(status_code=400, detail="host is required.")
@@ -277,10 +300,9 @@ def create_api_router(
         if not body.username.strip():
             raise HTTPException(status_code=400, detail="username is required.")
 
-        if not body.allowed_databases:
-            raise HTTPException(
-                status_code=400, detail="At least one allowed database is required."
-            )
+        allowed_databases = _stored_allowed_databases(
+            body.allowed_databases, body.default_schema
+        )
 
         # --- Normalize port ------------------------------------------------
         port = body.port if body.port is not None else 3306
@@ -299,7 +321,7 @@ def create_api_router(
                 host=body.host.strip(),
                 port=port,
                 password_env=body.password_env.strip(),
-                allowed_databases=body.allowed_databases,
+                allowed_databases=allowed_databases,
                 username=body.username,
                 readonly=body.readonly,
                 prod=body.prod,
@@ -322,14 +344,6 @@ def create_api_router(
                 "a letter or underscore, then letters, digits, or underscores.",
             )
 
-        for db in body.allowed_databases:
-            if not catalog.is_plain_identifier(db):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Database name '{db}' must be a plain identifier: "
-                    "a letter or underscore, then letters, digits, or underscores.",
-                )
-
         # --- Required fields -----------------------------------------------
         if not body.host.strip():
             raise HTTPException(status_code=400, detail="host is required.")
@@ -340,10 +354,9 @@ def create_api_router(
         if not body.username.strip():
             raise HTTPException(status_code=400, detail="username is required.")
 
-        if not body.allowed_databases:
-            raise HTTPException(
-                status_code=400, detail="At least one allowed database is required."
-            )
+        allowed_databases = _stored_allowed_databases(
+            body.allowed_databases, body.default_schema
+        )
 
         # --- Normalize port ------------------------------------------------
         port = body.port if body.port is not None else 3306
@@ -355,7 +368,8 @@ def create_api_router(
             "port": port,
             "username": body.username.strip(),
             "password_env": body.password_env.strip(),
-            "allowed_databases": body.allowed_databases,
+            "allowed_databases": allowed_databases,
+            "default_schema": allowed_databases[0],
             "readonly": body.readonly,
         }
 
@@ -391,19 +405,19 @@ def create_api_router(
                 "a letter or underscore, then letters, digits, or underscores.",
             )
 
-        if body.allowed_databases is not None:
-            if not body.allowed_databases:
-                raise HTTPException(
-                    status_code=400,
-                    detail="At least one allowed database is required.",
-                )
-            for db in body.allowed_databases:
-                if not catalog.is_plain_identifier(db):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Database name '{db}' must be a plain identifier: "
-                        "a letter or underscore, then letters, digits, or underscores.",
-                    )
+        allowed_for_update = None
+        if body.allowed_databases is not None or body.default_schema is not None:
+            names = (
+                body.allowed_databases
+                if body.allowed_databases is not None
+                else existing["allowed_databases"]
+            )
+            default = (
+                body.default_schema
+                if body.default_schema is not None
+                else existing["default_schema"]
+            )
+            allowed_for_update = _stored_allowed_databases(names, default)
 
         # --- Unique name check when renaming ------------------------------
         if body.name is not None and body.name != existing["name"]:
@@ -426,7 +440,7 @@ def create_api_router(
                     if body.password_env is not None
                     else None
                 ),
-                allowed_databases=body.allowed_databases,
+                allowed_databases=allowed_for_update,
                 readonly=body.readonly,
                 prod=body.prod,
             )

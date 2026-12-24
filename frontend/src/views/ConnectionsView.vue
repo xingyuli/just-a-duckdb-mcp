@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { h, onMounted, ref } from "vue";
+import { computed, h, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import {
   NButton,
@@ -35,11 +35,17 @@ interface Connection {
   created_at: string;
 }
 
+interface DatabaseDraft {
+  name: string;
+  isDefault: boolean;
+}
+
 const router = useRouter();
 const message = useMessage();
 
 const connections = ref<Connection[]>([]);
 const loading = ref(false);
+const savingId = ref<string | null>(null);
 
 const showModal = ref(false);
 const saving = ref(false);
@@ -52,10 +58,16 @@ const form = ref({
   port: null as number | null,
   username: "",
   passwordEnv: "",
-  allowedDatabases: "",
   readonly: false,
   prod: false,
 });
+const databases = ref<DatabaseDraft[]>([{ name: "", isDefault: true }]);
+
+function compareNames(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
 
 function goToLogin() {
   router.push("/login");
@@ -91,10 +103,10 @@ function openCreate() {
     port: null,
     username: "",
     passwordEnv: "",
-    allowedDatabases: "",
     readonly: false,
     prod: false,
   };
+  databases.value = [{ name: "", isDefault: true }];
   showModal.value = true;
 }
 
@@ -106,27 +118,114 @@ function openEdit(conn: Connection) {
     port: conn.port,
     username: conn.username,
     passwordEnv: conn.password_env,
-    allowedDatabases: conn.allowed_databases.join(", "),
     readonly: conn.readonly,
     prod: conn.prod,
   };
+  databases.value = conn.allowed_databases.map((name) => ({
+    name,
+    isDefault: name === conn.default_schema,
+  }));
+  if (databases.value.length === 0) {
+    databases.value = [{ name: "", isDefault: true }];
+  }
   showModal.value = true;
 }
 
+function addDatabase() {
+  databases.value = [...databases.value, { name: "", isDefault: false }];
+}
+
+function setDefault(index: number) {
+  databases.value = databases.value.map((row, i) => ({
+    ...row,
+    isDefault: i === index,
+  }));
+}
+
+function onDefaultToggle(index: number, on: boolean) {
+  if (on) setDefault(index);
+}
+
+function removeDatabase(index: number) {
+  const removed = databases.value[index];
+  const next = databases.value.filter((_, i) => i !== index);
+  if (next.length === 0) {
+    databases.value = [{ name: "", isDefault: true }];
+    return;
+  }
+  if (!removed.isDefault) {
+    databases.value = next;
+    return;
+  }
+  const named = next.filter((row) => row.name.trim().length > 0);
+  const pool = named.length > 0 ? named : next;
+  const winner = [...pool].sort((a, b) =>
+    compareNames(a.name.trim(), b.name.trim()),
+  )[0];
+  databases.value = next.map((row) => ({
+    ...row,
+    isDefault: row === winner,
+  }));
+}
+
+function onDatabaseBlur() {
+  databases.value = databases.value
+    .map((row) => ({ name: row.name.trim(), isDefault: row.isDefault }))
+    .sort((a, b) => compareNames(a.name, b.name));
+}
+
+function preparedDatabases():
+  | { names: string[]; defaultSchema: string }
+  | { error: string } {
+  const named = databases.value
+    .map((row) => ({ name: row.name.trim(), isDefault: row.isDefault }))
+    .filter((row) => row.name.length > 0);
+  if (named.length === 0) {
+    return { error: "At least one allowed database is required." };
+  }
+  const seen = new Set<string>();
+  for (const row of named) {
+    if (seen.has(row.name)) {
+      return { error: `Allowed database '${row.name}' is repeated.` };
+    }
+    seen.add(row.name);
+  }
+  const marked = named.filter((row) => row.isDefault);
+  const defaultSchema =
+    marked.length === 1
+      ? marked[0].name
+      : [...named].sort((a, b) => compareNames(a.name, b.name))[0].name;
+  return { names: named.map((row) => row.name), defaultSchema };
+}
+
+function errorDetail(body: unknown, fallback: string): string {
+  if (
+    body &&
+    typeof body === "object" &&
+    "detail" in body &&
+    typeof body.detail === "string"
+  ) {
+    return body.detail;
+  }
+  return fallback;
+}
+
 async function handleSave() {
+  const prepared = preparedDatabases();
+  if ("error" in prepared) {
+    message.error(prepared.error);
+    return;
+  }
+
   saving.value = true;
   try {
-    const allowedDatabases = form.value.allowedDatabases
-      .split(",")
-      .map((db) => db.trim())
-      .filter((db) => db.length > 0);
-
     const payload: Record<string, unknown> = {
       name: form.value.name,
       host: form.value.host,
       username: form.value.username,
       password_env: form.value.passwordEnv,
-      allowed_databases: allowedDatabases,
+      allowed_databases: prepared.names,
+      default_schema: prepared.defaultSchema,
       readonly: form.value.readonly,
       prod: form.value.prod,
     };
@@ -151,8 +250,7 @@ async function handleSave() {
     if (!resp.ok) {
       let detail = "Save failed";
       try {
-        const body = await resp.json();
-        if (typeof body?.detail === "string") detail = body.detail;
+        detail = errorDetail(await resp.json(), detail);
       } catch {
         // keep the fallback message
       }
@@ -171,20 +269,21 @@ async function handleSave() {
 }
 
 async function handleTest() {
+  const prepared = preparedDatabases();
+  if ("error" in prepared) {
+    message.error(prepared.error);
+    return;
+  }
+
   testing.value = true;
   try {
-    const allowedDatabases = form.value.allowedDatabases
-      .split(",")
-      .map((db) => db.trim())
-      .filter((db) => db.length > 0);
-
     const payload: Record<string, unknown> = {
       name: form.value.name || "_test",
       host: form.value.host,
       username: form.value.username,
       password_env: form.value.passwordEnv,
-      allowed_databases:
-        allowedDatabases.length > 0 ? allowedDatabases : ["_test"],
+      allowed_databases: prepared.names,
+      default_schema: prepared.defaultSchema,
       readonly: form.value.readonly,
       prod: form.value.prod,
     };
@@ -206,7 +305,7 @@ async function handleTest() {
     if (resp.ok) {
       message.success("Connection successful");
     } else {
-      message.error(body?.detail || "Connection failed");
+      message.error(errorDetail(body, "Connection failed"));
     }
   } catch {
     message.error("Test failed — is the server running?");
@@ -215,43 +314,120 @@ async function handleTest() {
   }
 }
 
-const columns: DataTableColumns<Connection> = [
-  { title: "Name", key: "name" },
-  { title: "Host", key: "host" },
-  { title: "Port", key: "port" },
-  { title: "Username", key: "username" },
-  { title: "Password env", key: "password_env" },
+async function setRowDefault(conn: Connection, name: string) {
+  if (name === conn.default_schema || savingId.value !== null) return;
+  const previous = conn.default_schema;
+  conn.default_schema = name;
+  savingId.value = conn.id;
+  try {
+    const resp = await fetch(`/api/connections/${conn.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ default_schema: name }),
+    });
+    if (resp.status === 401) {
+      conn.default_schema = previous;
+      goToLogin();
+      return;
+    }
+    if (!resp.ok) {
+      conn.default_schema = previous;
+      let detail = "Save failed";
+      try {
+        detail = errorDetail(await resp.json(), detail);
+      } catch {
+        // keep the fallback message
+      }
+      message.error(detail);
+      return;
+    }
+    await loadConnections();
+  } catch {
+    conn.default_schema = previous;
+    message.error("Save failed — is the server running?");
+  } finally {
+    savingId.value = null;
+  }
+}
+
+const columns = computed<DataTableColumns<Connection>>(() => [
+  { title: "Name", key: "name", width: 180, ellipsis: { tooltip: true } },
+  { title: "Host", key: "host", width: 260, ellipsis: { tooltip: true } },
+  { title: "Port", key: "port", width: 80 },
+  { title: "Username", key: "username", width: 150, ellipsis: { tooltip: true } },
+  {
+    title: "Password env",
+    key: "password_env",
+    width: 280,
+    ellipsis: { tooltip: true },
+  },
   {
     title: "Allowed databases",
     key: "allowed_databases",
-    render: (row) => row.allowed_databases.join(", "),
+    minWidth: 480,
+    render: (row) =>
+      h(
+        "div",
+        {
+          style:
+            "display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center;",
+        },
+        row.allowed_databases.map((name) =>
+          h(
+            "div",
+            {
+              style:
+                "display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;",
+            },
+            [
+              h(
+                NTag,
+                { size: "small", bordered: false },
+                { default: () => name },
+              ),
+              h(NSwitch, {
+                size: "small",
+                value: name === row.default_schema,
+                disabled: savingId.value === row.id,
+                "onUpdate:value": (on: boolean) => {
+                  if (on) void setRowDefault(row, name);
+                },
+              }),
+              h("span", "Default"),
+            ],
+          ),
+        ),
+      ),
   },
-  { title: "Default schema", key: "default_schema" },
   {
     title: "Readonly",
     key: "readonly",
+    width: 120,
     render: (row) =>
       h(
         NTag,
         { type: row.readonly ? "info" : "default", size: "small", bordered: false },
-        { default: () => (row.readonly ? "readonly" : "read-write") }
+        { default: () => (row.readonly ? "readonly" : "read-write") },
       ),
   },
   {
     title: "Prod",
     key: "prod",
+    width: 90,
     render: (row) =>
       h(
         NTag,
         { type: row.prod ? "warning" : "default", size: "small", bordered: false },
-        { default: () => (row.prod ? "prod" : "dev") }
+        { default: () => (row.prod ? "prod" : "dev") },
       ),
   },
   {
     title: "",
     key: "actions",
+    width: 150,
+    fixed: "right",
     render: (row) =>
-      h(NSpace, { size: "small" }, () => [
+      h(NSpace, { size: "small", wrap: false }, () => [
         h(NButton, { size: "small", onClick: () => openEdit(row) }, () => "Edit"),
         h(
           NButton,
@@ -259,11 +435,11 @@ const columns: DataTableColumns<Connection> = [
             size: "small",
             onClick: () => handleTestForRow(row),
           },
-          () => "Test"
+          () => "Test",
         ),
       ]),
   },
-];
+]);
 
 async function handleTestForRow(conn: Connection) {
   const payload: Record<string, unknown> = {
@@ -272,6 +448,7 @@ async function handleTestForRow(conn: Connection) {
     username: conn.username,
     password_env: conn.password_env,
     allowed_databases: conn.allowed_databases,
+    default_schema: conn.default_schema,
     readonly: conn.readonly,
     prod: conn.prod,
   };
@@ -293,7 +470,7 @@ async function handleTestForRow(conn: Connection) {
   if (resp.ok) {
     message.success("Connection successful");
   } else {
-    message.error(body?.detail || "Connection failed");
+    message.error(errorDetail(body, "Connection failed"));
   }
 }
 </script>
@@ -303,7 +480,7 @@ async function handleTestForRow(conn: Connection) {
     <NLayoutHeader bordered style="padding: 16px 24px">
       <span style="font-size: 18px; font-weight: 600">DuckDB MCP — Connections</span>
     </NLayoutHeader>
-    <NLayoutContent style="padding: 24px; max-width: 1200px; margin: 0 auto">
+    <NLayoutContent style="padding: 16px 24px">
       <NCard title="Connections">
         <template #header-extra>
           <NButton type="primary" @click="openCreate">New connection</NButton>
@@ -313,7 +490,7 @@ async function handleTestForRow(conn: Connection) {
           :data="connections"
           :loading="loading"
           :row-key="(row: Connection) => row.id"
-          :scroll-x="1100"
+          :scroll-x="1600"
         />
       </NCard>
 
@@ -321,7 +498,7 @@ async function handleTestForRow(conn: Connection) {
         v-model:show="showModal"
         preset="card"
         :title="editingId ? 'Edit connection' : 'New connection'"
-        style="width: 520px"
+        style="width: 720px"
         :mask-closable="!saving"
       >
         <NForm @submit.prevent="handleSave">
@@ -364,11 +541,49 @@ async function handleTestForRow(conn: Connection) {
             />
           </NFormItem>
           <NFormItem label="Allowed databases">
-            <NInput
-              v-model:value="form.allowedDatabases"
-              placeholder="Comma-separated, e.g. analytics, reporting"
-              :disabled="saving"
-            />
+            <div style="display: flex; flex-direction: column; gap: 8px; width: 100%">
+              <div
+                v-for="(row, index) in databases"
+                :key="index"
+                style="display: flex; align-items: center; gap: 8px"
+              >
+                <div style="flex: 1; min-width: 0">
+                  <NInput
+                    :value="row.name"
+                    placeholder="Plain identifier"
+                    :disabled="saving"
+                    @update:value="(value) => (row.name = value)"
+                    @blur="onDatabaseBlur"
+                  />
+                </div>
+                <span style="flex-shrink: 0; white-space: nowrap">Default</span>
+                <NSwitch
+                  :value="row.isDefault"
+                  :disabled="saving"
+                  style="flex-shrink: 0"
+                  @update:value="(on) => onDefaultToggle(index, on)"
+                />
+                <NButton
+                  size="small"
+                  attr-type="button"
+                  :disabled="saving"
+                  style="flex-shrink: 0"
+                  @click="removeDatabase(index)"
+                >
+                  Remove
+                </NButton>
+              </div>
+              <div>
+                <NButton
+                  size="small"
+                  attr-type="button"
+                  :disabled="saving"
+                  @click="addDatabase"
+                >
+                  Add
+                </NButton>
+              </div>
+            </div>
           </NFormItem>
           <NFormItem label="Readonly">
             <NSwitch v-model:value="form.readonly" :disabled="saving" />
@@ -377,8 +592,17 @@ async function handleTestForRow(conn: Connection) {
             <NSwitch v-model:value="form.prod" :disabled="saving" />
           </NFormItem>
           <NSpace justify="end">
-            <NButton :disabled="saving" @click="showModal = false">Cancel</NButton>
-            <NButton :disabled="saving" :loading="testing" @click="handleTest">Test</NButton>
+            <NButton attr-type="button" :disabled="saving" @click="showModal = false">
+              Cancel
+            </NButton>
+            <NButton
+              attr-type="button"
+              :disabled="saving"
+              :loading="testing"
+              @click="handleTest"
+            >
+              Test
+            </NButton>
             <NButton type="primary" attr-type="submit" :loading="saving">
               {{ editingId ? "Save changes" : "Create" }}
             </NButton>

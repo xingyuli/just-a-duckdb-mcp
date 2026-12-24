@@ -63,6 +63,7 @@ _VALID_CONN = {
     "port": 3306,
     "password_env": "DB_PASSWORD",
     "allowed_databases": ["mydb"],
+    "default_schema": "mydb",
     "readonly": False,
     "prod": False,
 }
@@ -330,6 +331,181 @@ class TestRejectedSave:
             assert resp.status_code == 400
 
             assert self._count_connections() == before
+
+
+# ---------------------------------------------------------------------------
+# Allowed database order and Default schema (ticket #14)
+# ---------------------------------------------------------------------------
+
+_QIMIOLAB = [
+    "qimiolab_uc_prod",
+    "qimiolab_interaction_prod",
+    "qimiolab_production_prod",
+    "qimiolab_device_prod",
+]
+_QIMIOLAB_SORTED = [
+    "qimiolab_device_prod",
+    "qimiolab_interaction_prod",
+    "qimiolab_production_prod",
+    "qimiolab_uc_prod",
+]
+
+
+class TestAllowedDatabaseOrder:
+    """The returned list is strict order. default_schema names the engine default."""
+
+    def _client(self):
+        pw = secrets.token_urlsafe(16)
+        tmpdir = tempfile.TemporaryDirectory()
+        db_path = str(Path(tmpdir.name) / "test.duckdb")
+        app = _build_app(pw, set(), catalog_path=db_path)
+        client = TestClient(app)
+        _login(client, pw)
+        return tmpdir, client
+
+    def test_get_returns_strict_order_and_named_default(self):
+        """A stored list whose first name is the default comes back sorted."""
+        tmpdir, client = self._client()
+        try:
+            payload = dict(
+                _VALID_CONN,
+                allowed_databases=list(_QIMIOLAB),
+                default_schema="qimiolab_uc_prod",
+            )
+            created = client.post("/api/connections", json=payload)
+            assert created.status_code == 200, created.text
+            body = created.json()
+            assert body["allowed_databases"] == _QIMIOLAB_SORTED
+            assert body["default_schema"] == "qimiolab_uc_prod"
+
+            listed = client.get("/api/connections")
+            assert listed.status_code == 200
+            row = listed.json()[0]
+            assert row["allowed_databases"] == _QIMIOLAB_SORTED
+            assert row["default_schema"] == "qimiolab_uc_prod"
+        finally:
+            tmpdir.cleanup()
+
+    def test_case_sensitive_order_keeps_distinct_names(self):
+        """Metrics sorts before metrics, and MyDB and mydb are both kept."""
+        tmpdir, client = self._client()
+        try:
+            payload = dict(
+                _VALID_CONN,
+                allowed_databases=[
+                    "sales",
+                    "metrics",
+                    "Metrics",
+                    "mydb",
+                    "MyDB",
+                    "audit",
+                    "_audit",
+                ],
+                default_schema="metrics",
+            )
+            resp = client.post("/api/connections", json=payload)
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["allowed_databases"] == [
+                "Metrics",
+                "MyDB",
+                "_audit",
+                "audit",
+                "metrics",
+                "mydb",
+                "sales",
+            ]
+            assert resp.json()["default_schema"] == "metrics"
+        finally:
+            tmpdir.cleanup()
+
+    def test_patch_default_schema_only(self):
+        """PATCH with only default_schema moves the engine default."""
+        tmpdir, client = self._client()
+        try:
+            created = client.post(
+                "/api/connections",
+                json=dict(
+                    _VALID_CONN,
+                    allowed_databases=list(_QIMIOLAB),
+                    default_schema="qimiolab_uc_prod",
+                ),
+            )
+            assert created.status_code == 200, created.text
+            conn_id = created.json()["id"]
+
+            patched = client.patch(
+                f"/api/connections/{conn_id}",
+                json={"default_schema": "qimiolab_device_prod"},
+            )
+            assert patched.status_code == 200, patched.text
+            body = patched.json()
+            assert body["allowed_databases"] == _QIMIOLAB_SORTED
+            assert body["default_schema"] == "qimiolab_device_prod"
+            assert body["name"] == "my_conn"
+        finally:
+            tmpdir.cleanup()
+
+    def test_rejects_repeated_allowed_database(self):
+        """A repeated allowed database returns 400 and writes nothing."""
+        tmpdir, client = self._client()
+        try:
+            before = len(catalog.list_connections())
+            resp = client.post(
+                "/api/connections",
+                json=dict(
+                    _VALID_CONN,
+                    allowed_databases=["alpha", "alpha"],
+                    default_schema="alpha",
+                ),
+            )
+            assert resp.status_code == 400
+            assert resp.json()["detail"] == "Allowed database 'alpha' is repeated."
+            assert len(catalog.list_connections()) == before
+        finally:
+            tmpdir.cleanup()
+
+    def test_rejects_default_outside_the_list(self):
+        """A Default that is not an allowed database returns 400."""
+        tmpdir, client = self._client()
+        try:
+            resp = client.post(
+                "/api/connections",
+                json=dict(
+                    _VALID_CONN,
+                    allowed_databases=["alpha", "zebra"],
+                    default_schema="mid",
+                ),
+            )
+            assert resp.status_code == 400
+            assert resp.json()["detail"] == (
+                "Default must be one of the allowed databases."
+            )
+        finally:
+            tmpdir.cleanup()
+
+    def test_attach_leads_with_the_default_schema(self, monkeypatch):
+        """SCHEMA lists the Default schema first, then the other names in strict order."""
+        monkeypatch.setenv(_VALID_CONN["password_env"], "secret")
+        tmpdir, client = self._client()
+        try:
+            payload = dict(
+                _VALID_CONN,
+                allowed_databases=list(_QIMIOLAB),
+                default_schema="qimiolab_uc_prod",
+            )
+            with patch("duckdb.connect") as connect:
+                db = connect.return_value
+                db.execute.side_effect = duckdb.extract_statements
+                resp = client.post("/api/connections/test", json=payload)
+            assert resp.status_code == 200, resp.text
+            attach_sql = db.execute.call_args_list[-1].args[0]
+            assert (
+                "SCHEMA ['qimiolab_uc_prod', 'qimiolab_device_prod', "
+                "'qimiolab_interaction_prod', 'qimiolab_production_prod']"
+                in attach_sql
+            )
+        finally:
+            tmpdir.cleanup()
 
 
 # ---------------------------------------------------------------------------

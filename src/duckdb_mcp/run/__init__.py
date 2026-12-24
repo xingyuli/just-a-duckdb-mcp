@@ -77,6 +77,16 @@ def _run_and_cap(db: duckdb.DuckDBPyConnection, sql: str) -> dict:
         }
 
 
+def _schema_names(conn: dict) -> list[str]:
+    """Default schema first, then the other allowed databases in strict order."""
+    names = list(conn["allowed_databases"])
+    default = conn.get("default_schema") or (names[0] if names else None)
+    rest = sorted(name for name in names if name != default)
+    if default is None:
+        return rest
+    return [default, *rest]
+
+
 def _attach_connections(db: duckdb.DuckDBPyConnection, connections: list[dict]) -> None:
     """Attach each connection to the given DuckDB instance."""
     db.execute("SET allow_persistent_secrets = false")
@@ -102,7 +112,7 @@ def _attach_connections(db: duckdb.DuckDBPyConnection, connections: list[dict]) 
             f")"
         )
 
-        quoted_dbs = ", ".join(f"'{db}'" for db in conn["allowed_databases"])
+        quoted_dbs = ", ".join(f"'{db}'" for db in _schema_names(conn))
         flags = [f"TYPE mysql", f"SECRET {secret_name}", f"SCHEMA [{quoted_dbs}]"]
         if conn.get("readonly", False):
             flags.append("READ_ONLY")

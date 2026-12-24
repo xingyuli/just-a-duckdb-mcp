@@ -67,6 +67,37 @@ class TestMCPListConnections:
                 f"Expected keys {allowed_keys}, got {set(entry.keys())}"
             )
 
+    def test_allowed_databases_are_strict_order_without_default_schema(self):
+        """The tool sorts allowed databases and omits default_schema."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "test.duckdb")
+            secret = _setup_catalog(db_path)
+            catalog.create_connection(
+                name="qimiolab",
+                host="db.example.com",
+                port=3306,
+                password_env="DB_PASSWORD",
+                allowed_databases=[
+                    "qimiolab_uc_prod",
+                    "qimiolab_interaction_prod",
+                    "qimiolab_production_prod",
+                    "qimiolab_device_prod",
+                ],
+                username="root",
+            )
+
+            result = _call_tool(secret)
+
+            assert len(result) == 1
+            entry = result[0]
+            assert entry["allowed_databases"] == [
+                "qimiolab_device_prod",
+                "qimiolab_interaction_prod",
+                "qimiolab_production_prod",
+                "qimiolab_uc_prod",
+            ]
+            assert "default_schema" not in entry
+
     def test_omits_password_fields(self):
         """The tool result does NOT contain password_env, password, or port."""
         with tempfile.TemporaryDirectory() as tmpdir:

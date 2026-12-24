@@ -497,7 +497,7 @@ def _row_to_connection(row) -> dict:
         "host": row[3],
         "port": row[4],
         "password_env": row[5],
-        "allowed_databases": allowed,
+        "allowed_databases": sorted(allowed),
         "default_schema": allowed[0],
         "readonly": row[7],
         "prod": row[8],

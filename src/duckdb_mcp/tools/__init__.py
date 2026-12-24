@@ -57,6 +57,7 @@ def _require_token(ctx: Context) -> str:
 async def list_connections(ctx: Context) -> list[dict]:
     """List every saved connection (id, name, allowed_databases, readonly, prod, username, host).
 
+    ``allowed_databases`` is in case-sensitive alphanumeric order.
     Requires a valid MCP bearer token in the HTTP Authorization header.
     Password fields and the internal duckdb_mcp connection are omitted.
     """
