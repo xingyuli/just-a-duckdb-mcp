@@ -7,6 +7,7 @@ import {
   NDataTable,
   NForm,
   NFormItem,
+  NIcon,
   NInput,
   NInputGroup,
   NLayout,
@@ -19,6 +20,7 @@ import {
   NSpace,
   NSwitch,
   NTag,
+  NTooltip,
   useMessage,
   type DataTableColumns,
 } from "naive-ui";
@@ -50,6 +52,25 @@ function tokenStem(raw: string): string | null {
 function publicTokenId(name: string, projectId: string | null): string {
   return projectId ? `${name}-p-${projectId}` : `${name}-g`;
 }
+
+function tokenIdAsEnv(id: string): string {
+  return id.toUpperCase().replace(/-/g, "_");
+}
+
+const CopyGlyph = () =>
+  h("svg", {
+    viewBox: "0 0 24 24",
+    width: "14",
+    height: "14",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": "2",
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+  }, [
+    h("rect", { x: "9", y: "9", width: "13", height: "13", rx: "2" }),
+    h("path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }),
+  ]);
 
 const router = useRouter();
 const message = useMessage();
@@ -172,6 +193,16 @@ async function copyCreatedSecret() {
     message.success("Token copied");
   } catch {
     message.error("Could not copy the token. Select the secret and copy it manually.");
+  }
+}
+
+async function copyTokenIdAsEnv(id: string) {
+  const text = tokenIdAsEnv(id);
+  try {
+    await navigator.clipboard.writeText(text);
+    message.success(`Copied ${text}`);
+  } catch {
+    message.error("Could not copy the token id. Select the id and copy it manually.");
   }
 }
 
@@ -299,7 +330,27 @@ const renameIdTaken = () => {
 };
 
 const columns: DataTableColumns<Token> = [
-  { title: "ID", key: "id" },
+  {
+    title: "ID",
+    key: "id",
+    render: (row) =>
+      h("span", { style: "display: inline-flex; align-items: center; gap: 6px; white-space: nowrap" }, [
+        row.id,
+        h(NTooltip, { placement: "top" }, {
+          trigger: () =>
+            h(NButton, {
+              text: true,
+              size: "tiny",
+              "aria-label": "Copy as env",
+              style: "width: 22px; height: 22px; padding: 0",
+              onClick: () => copyTokenIdAsEnv(row.id),
+            }, {
+              icon: () => h(NIcon, { size: 14 }, { default: CopyGlyph }),
+            }),
+          default: () => "Copy as env",
+        }),
+      ]),
+  },
   { title: "Name", key: "name" },
   {
     title: "Project",
