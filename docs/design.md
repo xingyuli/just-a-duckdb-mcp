@@ -7,7 +7,7 @@
 | Code | Responsibility |
 | --- | --- |
 | [`app.py`](../src/duckdb_mcp/app.py) | Opens the catalog and creates the in-memory browser sessions and approval registries. Serves the Vite build, the JSON routes under `/api`, and the MCP SDK's Streamable HTTP app on `/mcp` in a single process. |
-| [`catalog`](../src/duckdb_mcp/catalog/__init__.py) | Owns the long-lived DuckDB connection to the catalog file. Stores saved connections, token hashes and metadata, and script records. |
+| [`catalog`](../src/duckdb_mcp/catalog/__init__.py) | Owns the long-lived DuckDB connection to the catalog file. Stores saved connections, projects, token hashes and metadata, and script records. |
 | [`run`](../src/duckdb_mcp/run/__init__.py) | Opens a fresh in-memory DuckDB for each run. It reads connection passwords from the service environment, attaches the allowed MySQL databases using temporary secrets, runs the SQL, and closes DuckDB. |
 | [`tools`](../src/duckdb_mcp/tools/__init__.py) | MCP adapter for `list_connections`, `query`, and `execute`. It validates the bearer header on each tool call. It checks SQL and connection IDs and dispatches a read or stores a write script for approval. |
 | [`api`](../src/duckdb_mcp/api/__init__.py) | JSON adapter for the browser. It checks the login cookie, manages connections and tokens, and handles script decisions. The approve route reloads the saved connections by ID before running the stored SQL. |

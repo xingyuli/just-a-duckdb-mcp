@@ -1,6 +1,6 @@
 # DuckDB MCP
 
-A local service that runs SQL through DuckDB. An agent calls the MCP tools. A person uses the Web UI on the same machine. MySQL is the supported connection type.
+A service that runs SQL through DuckDB. An agent calls the MCP tools. A person uses the Web UI. MySQL is the supported connection type.
 
 ## Language
 
@@ -50,3 +50,20 @@ _Avoid_: migration
 
 **Approval**:
 A person's decision in the Web UI to run a pending write script as submitted.
+
+## Callers
+
+**Project**:
+A directory a person records so a token can name it. The catalog assigns its id. The path string is a reminder for that person.
+_Avoid_: product, repository, worktree
+
+**Token**:
+A named caller a person creates for an MCP client.
+_Avoid_: API key, session
+
+**General token**:
+A token that names no project.
+
+**Project token**:
+A token that names one project.
+_Avoid_: scoped token

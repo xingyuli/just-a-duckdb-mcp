@@ -49,7 +49,7 @@ npm run build --prefix frontend
 
 1. Open the [Web UI](http://127.0.0.1:8000/login) and sign in with the startup password.
 2. In **Connections**, create a MySQL connection with a name, host, username, and allowed databases. The port defaults to 3306. Set **Password env var** to the variable you configured for the connection, such as `MYSQL_DEV_PASSWORD` or `MYSQL_LIVE_PASSWORD`, then use **Test** and **Create**. Set **Readonly** for connections you intend to use for reads only. Mark a production connection with **Prod**.
-3. In **Tokens**, choose **New token** and copy the secret when it appears. The UI displays it once. Export it as `DUCKDB_MCP_TOKEN` in the environment that launches your MCP client.
+3. In **Tokens**, choose **New token** and copy the secret when it appears. The UI displays it once. A general token needs only a name. To name a checkout, add its path under **Projects**, then choose **Project token** and that project. Export the secret as `DUCKDB_MCP_TOKEN` in the environment that launches your MCP client.
 
 In Codex, add this entry to your user-level `~/.codex/config.toml`, then open a new Codex session. The tool timeout gives a waiting `execute` call time for Web UI review. See [Codex configuration](https://learn.chatgpt.com/docs/config-file/config-basic) and [MCP settings](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
 

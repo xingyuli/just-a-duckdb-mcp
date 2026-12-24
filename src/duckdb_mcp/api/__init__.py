@@ -19,10 +19,19 @@ class LoginRequest(BaseModel):
 
 class CreateTokenRequest(BaseModel):
     name: str
+    project_id: str | None = None
 
 
 class RenameTokenRequest(BaseModel):
     name: str
+
+
+class CreateProjectRequest(BaseModel):
+    path: str
+
+
+class UpdateProjectRequest(BaseModel):
+    path: str
 
 
 class CreateConnectionRequest(BaseModel):
@@ -139,9 +148,12 @@ def create_api_router(
 
     @router.post("/tokens")
     async def create_token(body: CreateTokenRequest, request: Request):
-        """Create a new MCP token. The secret is shown only in this response."""
+        """Create a general or project token. The secret is shown only here."""
         _check_cookie(request)
-        return catalog.create_token(body.name)
+        try:
+            return catalog.create_token(body.name, body.project_id)
+        except catalog.CatalogError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
     @router.post("/tokens/{token_id}/revoke")
     async def revoke_token(token_id: str, request: Request):
@@ -167,16 +179,55 @@ def create_api_router(
 
     @router.patch("/tokens/{token_id}")
     async def rename_token(token_id: str, body: RenameTokenRequest, request: Request):
-        """Rename a token. The id and secret stay the same."""
+        """Rename a token. The public id changes with the name when it is free."""
         _check_cookie(request)
-        name = body.name.strip()
-        if not name:
-            raise HTTPException(status_code=400, detail="Token name is required.")
-
-        row = catalog.rename_token(token_id, name)
+        try:
+            row = catalog.rename_token(token_id, body.name)
+        except catalog.CatalogError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         if row is None:
             raise HTTPException(status_code=404, detail="Token not found")
         return row
+
+    @router.get("/projects")
+    async def list_projects(request: Request):
+        """List projects with the number of tokens that name each one."""
+        _check_cookie(request)
+        return catalog.list_projects()
+
+    @router.post("/projects")
+    async def create_project(body: CreateProjectRequest, request: Request):
+        """Record a project path and assign its id."""
+        _check_cookie(request)
+        try:
+            return catalog.create_project(body.path)
+        except catalog.CatalogError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.patch("/projects/{project_id}")
+    async def update_project(project_id: str, body: UpdateProjectRequest, request: Request):
+        """Replace a project's path. The id stays the same."""
+        _check_cookie(request)
+        try:
+            row = catalog.update_project_path(project_id, body.path)
+        except catalog.CatalogError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        if row is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        return row
+
+    @router.delete("/projects/{project_id}", status_code=204)
+    async def delete_project(project_id: str, request: Request) -> None:
+        """Delete a project that no token names."""
+        _check_cookie(request)
+        outcome = catalog.delete_project(project_id)
+        if outcome == "has_tokens":
+            raise HTTPException(
+                status_code=409,
+                detail="Delete the tokens for this project first.",
+            )
+        if outcome == "missing":
+            raise HTTPException(status_code=404, detail="Project not found")
 
     @router.delete("/tokens/{token_id}", status_code=204)
     async def delete_token(token_id: str, request: Request) -> None:

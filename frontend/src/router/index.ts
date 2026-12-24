@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from "vue-router";
 import LoginView from "../views/LoginView.vue";
 import ConnectionsView from "../views/ConnectionsView.vue";
+import ProjectsView from "../views/ProjectsView.vue";
 import TokensView from "../views/TokensView.vue";
 import ScriptsView from "../views/ScriptsView.vue";
 import RoutesView from "../views/RoutesView.vue";
@@ -18,8 +19,12 @@ const router = createRouter({
       meta: { description: "Manage and test database connections." },
     },
     {
+      path: "/projects", name: "projects", component: ProjectsView,
+      meta: { description: "Record a directory a project token can name." },
+    },
+    {
       path: "/tokens", name: "tokens", component: TokensView,
-      meta: { description: "Create, rename, and revoke MCP tokens." },
+      meta: { description: "Create, rename, and revoke general and project tokens." },
     },
     {
       path: "/scripts", name: "scripts", component: ScriptsView,

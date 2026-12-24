@@ -54,6 +54,7 @@ def main(argv: list[str] | None = None) -> None:
     # --- Catalog ---------------------------------------------------------------
     catalog.init(str(args.catalog))
     catalog.ensure_tokens_table()
+    catalog.ensure_projects_table()
     catalog.ensure_connections_table()
     catalog.ensure_scripts_table()
     catalog.expire_all_waiting_scripts()

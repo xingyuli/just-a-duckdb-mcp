@@ -56,6 +56,7 @@ const showNav = computed(() => route.name != null && route.name !== "login");
 
 const menuOptions: MenuOption[] = [
   { label: "Connections", key: "connections" },
+  { label: "Projects", key: "projects" },
   { label: "Tokens", key: "tokens" },
   { label: "Scripts", key: "scripts" },
   { label: "Routes", key: "routes" },

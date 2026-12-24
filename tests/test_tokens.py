@@ -81,7 +81,9 @@ class TestTokenCreation:
             assert resp.status_code == 200, resp.text
             data = resp.json()
             assert "id" in data
+            assert data["id"] == "my-token-g"
             assert data["name"] == "my-token"
+            assert data["project_id"] is None
             assert "secret" in data
             assert data["secret"] != ""
             assert "created_at" in data
@@ -190,7 +192,8 @@ class TestTokenList:
 
             for token in tokens:
                 assert set(token.keys()) == {
-                    "id", "name", "created_at", "last_used_at", "revoked_at",
+                    "id", "name", "project_id", "project_path",
+                    "created_at", "last_used_at", "revoked_at",
                 }
                 assert token["id"]
                 assert token["name"] in ("token-a", "token-b")
@@ -338,8 +341,8 @@ class TestTokenRevoke:
             assert revoked_at_2 is not None
 
 
-def test_rename_keeps_id_and_secret(tmp_path):
-    """PATCH /api/tokens/{id} changes the name and leaves the secret usable."""
+def test_rename_moves_id_and_keeps_secret(tmp_path):
+    """PATCH changes the name and the public id. The secret stays usable."""
     client = TestClient(_build_app("fixture", catalog_path=str(tmp_path / "test.duckdb")))
     created = catalog.create_token("cli")
     token_id = created["id"]
@@ -348,32 +351,32 @@ def test_rename_keeps_id_and_secret(tmp_path):
     assert client.patch(url, json={"name": "renamed"}).status_code == 401
     _login(client, "fixture")
 
-    response = client.patch(url, json={"name": "  laptop cli  "})
+    response = client.patch(url, json={"name": "  Laptop-CLI  "})
     assert response.status_code == 200, response.text
     renamed = response.json()
-    assert renamed["id"] == token_id
-    assert renamed["name"] == "laptop cli"
+    assert renamed["id"] == "laptop-cli-g"
+    assert renamed["name"] == "laptop-cli"
     assert renamed["revoked_at"] is None
     assert "secret" not in renamed
     assert "hash" not in renamed
 
     listed = client.get("/api/tokens").json()
-    assert listed[0]["id"] == token_id
-    assert listed[0]["name"] == "laptop cli"
-    assert catalog.validate_bearer_token(created["secret"]) == token_id
+    assert listed[0]["id"] == "laptop-cli-g"
+    assert listed[0]["name"] == "laptop-cli"
+    assert catalog.validate_bearer_token(created["secret"]) == "laptop-cli-g"
 
 
-def test_rename_allows_the_same_name_on_another_token(tmp_path):
+def test_rename_rejects_an_id_that_already_exists(tmp_path):
     client = TestClient(_build_app("fixture", catalog_path=str(tmp_path / "test.duckdb")))
     _login(client, "fixture")
     first = catalog.create_token("shared")
     second = catalog.create_token("other")
 
     response = client.patch(f"/api/tokens/{second['id']}", json={"name": first["name"]})
-    assert response.status_code == 200, response.text
-    assert response.json()["name"] == "shared"
-    names = [token["name"] for token in client.get("/api/tokens").json()]
-    assert names.count("shared") == 2
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "A token with this id already exists."
+    ids = {token["id"] for token in client.get("/api/tokens").json()}
+    assert ids == {"shared-g", "other-g"}
 
 
 def test_rename_keeps_a_revoked_token_revoked(tmp_path):
@@ -383,10 +386,11 @@ def test_rename_keeps_a_revoked_token_revoked(tmp_path):
     token_id = created["id"]
     client.post(f"/api/tokens/{token_id}/revoke").raise_for_status()
 
-    response = client.patch(f"/api/tokens/{token_id}", json={"name": "retired cli"})
+    response = client.patch(f"/api/tokens/{token_id}", json={"name": "retired-cli"})
     assert response.status_code == 200, response.text
     renamed = response.json()
-    assert renamed["name"] == "retired cli"
+    assert renamed["id"] == "retired-cli-g"
+    assert renamed["name"] == "retired-cli"
     assert renamed["revoked_at"] is not None
     assert catalog.validate_bearer_token(created["secret"]) is None
 

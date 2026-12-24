@@ -1,9 +1,21 @@
 """Catalog module — owns the .duckdb file on the `duckdb_mcp` connection."""
 
+import re
 import threading
 from typing import Literal
 
 import duckdb
+
+_TOKEN_NAME = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
+
+
+class CatalogError(Exception):
+    """A catalog rule rejected the change."""
+
+    def __init__(self, detail: str, status_code: int = 400):
+        super().__init__(detail)
+        self.detail = detail
+        self.status_code = status_code
 
 _conn: duckdb.DuckDBPyConnection | None = None
 _lock = threading.Lock()
@@ -48,6 +60,17 @@ def execute(sql: str, params: list | None = None) -> duckdb.DuckDBPyRelation:
         return _conn.execute(sql, params or [])
 
 
+def _column_exists(table: str, column: str) -> bool:
+    """Return whether *column* is present on a catalog table."""
+    count = execute(
+        "SELECT COUNT(*) FROM information_schema.columns "
+        "WHERE table_catalog = 'duckdb_mcp' AND table_name = ? "
+        "AND column_name = ?",
+        [table, column],
+    ).fetchone()[0]
+    return count > 0
+
+
 def ensure_tokens_table() -> None:
     """Create the tokens table if it does not exist."""
     execute(
@@ -60,100 +83,315 @@ def ensure_tokens_table() -> None:
         "  revoked_at TIMESTAMP"
         ")"
     )
+    if not _column_exists("tokens", "project_id"):
+        execute("ALTER TABLE duckdb_mcp.tokens ADD COLUMN project_id TEXT")
 
 
-def create_token(name: str) -> dict:
-    """Create a token row and return id, name, secret, created_at."""
-    import hashlib
-    import secrets
-    import uuid
-
-    token_id = str(uuid.uuid4())
-    secret = secrets.token_urlsafe(32)
-    hash_value = hashlib.sha256(secret.encode()).hexdigest()
-
+def ensure_projects_table() -> None:
+    """Create the projects table if it does not exist."""
     execute(
-        "INSERT INTO duckdb_mcp.tokens (id, name, hash) VALUES (?, ?, ?)",
-        [token_id, name, hash_value],
+        "CREATE TABLE IF NOT EXISTS duckdb_mcp.projects ("
+        "  id TEXT PRIMARY KEY,"
+        "  path TEXT NOT NULL UNIQUE,"
+        "  created_at TIMESTAMP NOT NULL DEFAULT now()"
+        ")"
     )
 
+
+def _token_name(name: str) -> str:
+    """Return the stored stem, or reject a name that cannot be an id."""
+    name = name.strip().lower()
+    if not name:
+        raise CatalogError("Token name is required.")
+    if not _TOKEN_NAME.match(name) or name.endswith("-g") or name.endswith("-p"):
+        raise CatalogError(
+            "Token name must be a lowercase slug of at most 31 characters, "
+            "starting with a letter, and must not end in -g or -p."
+        )
+    return name
+
+
+def _public_token_id(name: str, project_id: str | None) -> str:
+    """Build the public id for a stem and optional project."""
+    if project_id is None:
+        return f"{name}-g"
+    return f"{name}-p-{project_id}"
+
+
+def _normalize_path(path: str) -> str:
+    """Trim a project path and require a leading slash."""
+    path = path.strip()
+    if not path.startswith("/"):
+        raise CatalogError("Path must start with /.")
+    return path
+
+
+def _token_dict(row) -> dict:
+    """Map a joined token row to the public fields."""
+    return {
+        "id": row[0],
+        "name": row[1],
+        "project_id": row[2],
+        "project_path": row[3],
+        "created_at": row[4],
+        "last_used_at": row[5],
+        "revoked_at": row[6],
+    }
+
+
+def _fetch_token(token_id: str) -> dict | None:
+    """Return one token with its project path, or None."""
+    ensure_tokens_table()
+    ensure_projects_table()
     row = execute(
-        "SELECT created_at FROM duckdb_mcp.tokens WHERE id = ?",
+        "SELECT t.id, t.name, t.project_id, p.path, t.created_at, "
+        "t.last_used_at, t.revoked_at "
+        "FROM duckdb_mcp.tokens t "
+        "LEFT JOIN duckdb_mcp.projects p ON p.id = t.project_id "
+        "WHERE t.id = ?",
         [token_id],
     ).fetchone()
+    if row is None:
+        return None
+    return _token_dict(row)
 
-    return {
-        "id": token_id,
-        "name": name,
-        "secret": secret,
-        "created_at": row[0],
-    }
+
+def create_token(name: str, project_id: str | None = None) -> dict:
+    """Create a general or project token and return it with the secret."""
+    import hashlib
+    import secrets
+
+    ensure_tokens_table()
+    ensure_projects_table()
+    name = _token_name(name)
+    if project_id == "":
+        project_id = None
+
+    with _lock:
+        db = get_connection()
+        if project_id is not None:
+            found = db.execute(
+                "SELECT 1 FROM duckdb_mcp.projects WHERE id = ?",
+                [project_id],
+            ).fetchone()
+            if found is None:
+                raise CatalogError("Project not found.", 404)
+        token_id = _public_token_id(name, project_id)
+        taken = db.execute(
+            "SELECT 1 FROM duckdb_mcp.tokens WHERE id = ?",
+            [token_id],
+        ).fetchone()
+        if taken is not None:
+            raise CatalogError("A token with this id already exists.", 409)
+        secret = secrets.token_urlsafe(32)
+        hash_value = hashlib.sha256(secret.encode()).hexdigest()
+        db.execute(
+            "INSERT INTO duckdb_mcp.tokens (id, name, hash, project_id) "
+            "VALUES (?, ?, ?, ?)",
+            [token_id, name, hash_value, project_id],
+        )
+
+    row = _fetch_token(token_id)
+    assert row is not None
+    row["secret"] = secret
+    return row
 
 
 def list_tokens() -> list[dict]:
     """Return all token rows without hash or secret."""
+    ensure_tokens_table()
+    ensure_projects_table()
     rows = execute(
-        "SELECT id, name, created_at, last_used_at, revoked_at "
-        "FROM duckdb_mcp.tokens ORDER BY created_at DESC"
+        "SELECT t.id, t.name, t.project_id, p.path, t.created_at, "
+        "t.last_used_at, t.revoked_at "
+        "FROM duckdb_mcp.tokens t "
+        "LEFT JOIN duckdb_mcp.projects p ON p.id = t.project_id "
+        "ORDER BY t.created_at DESC"
     ).fetchall()
+    return [_token_dict(row) for row in rows]
 
-    return [
-        {
-            "id": row[0],
-            "name": row[1],
-            "created_at": row[2],
-            "last_used_at": row[3],
-            "revoked_at": row[4],
-        }
-        for row in rows
-    ]
+
+def _scripts_table_exists(db: duckdb.DuckDBPyConnection) -> bool:
+    count = db.execute(
+        "SELECT COUNT(*) FROM information_schema.tables "
+        "WHERE table_catalog = 'duckdb_mcp' AND table_name = 'scripts'"
+    ).fetchone()[0]
+    return count > 0
 
 
 def rename_token(token_id: str, name: str) -> dict | None:
-    """Set the token name and return the row, or None if not found.
+    """Rename a token, moving its public id when the new id is free.
 
-    The id, hash, and revocation timestamp stay as they are.
+    Rewrites ``scripts.token_id`` in the same change. A conflict leaves
+    every row as it was. Returns None when the token does not exist.
     """
-    row = execute(
-        "UPDATE duckdb_mcp.tokens "
-        "SET name = ? "
-        "WHERE id = ? "
-        "RETURNING id, name, created_at, last_used_at, revoked_at",
-        [name, token_id],
-    ).fetchone()
-
-    if row is None:
-        return None
-
-    return {
-        "id": row[0],
-        "name": row[1],
-        "created_at": row[2],
-        "last_used_at": row[3],
-        "revoked_at": row[4],
-    }
+    ensure_tokens_table()
+    ensure_projects_table()
+    name = _token_name(name)
+    with _lock:
+        db = get_connection()
+        current = db.execute(
+            "SELECT project_id FROM duckdb_mcp.tokens WHERE id = ?",
+            [token_id],
+        ).fetchone()
+        if current is None:
+            return None
+        new_id = _public_token_id(name, current[0])
+        if new_id != token_id:
+            taken = db.execute(
+                "SELECT 1 FROM duckdb_mcp.tokens WHERE id = ?",
+                [new_id],
+            ).fetchone()
+            if taken is not None:
+                raise CatalogError("A token with this id already exists.", 409)
+        db.execute("BEGIN TRANSACTION")
+        try:
+            db.execute(
+                "UPDATE duckdb_mcp.tokens SET id = ?, name = ? WHERE id = ?",
+                [new_id, name, token_id],
+            )
+            if _scripts_table_exists(db):
+                db.execute(
+                    "UPDATE duckdb_mcp.scripts SET token_id = ? WHERE token_id = ?",
+                    [new_id, token_id],
+                )
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+    return _fetch_token(new_id)
 
 
 def revoke_token(token_id: str) -> dict | None:
     """Set revoked_at = now() and return the token row, or None if not found."""
+    ensure_tokens_table()
+    ensure_projects_table()
     row = execute(
-        "UPDATE duckdb_mcp.tokens "
-        "SET revoked_at = now() "
-        "WHERE id = ? "
-        "RETURNING id, name, created_at, last_used_at, revoked_at",
+        "UPDATE duckdb_mcp.tokens SET revoked_at = now() WHERE id = ? RETURNING id",
         [token_id],
     ).fetchone()
-
     if row is None:
         return None
+    return _fetch_token(token_id)
 
+
+def _project_dict(row) -> dict:
     return {
         "id": row[0],
-        "name": row[1],
-        "created_at": row[2],
-        "last_used_at": row[3],
-        "revoked_at": row[4],
+        "path": row[1],
+        "token_count": row[2],
+        "created_at": row[3],
     }
+
+
+def _fetch_project(project_id: str) -> dict | None:
+    row = execute(
+        "SELECT p.id, p.path, "
+        "(SELECT COUNT(*) FROM duckdb_mcp.tokens t WHERE t.project_id = p.id), "
+        "p.created_at "
+        "FROM duckdb_mcp.projects p WHERE p.id = ?",
+        [project_id],
+    ).fetchone()
+    if row is None:
+        return None
+    return _project_dict(row)
+
+
+def list_projects() -> list[dict]:
+    """Return every project with how many tokens name it."""
+    ensure_projects_table()
+    ensure_tokens_table()
+    rows = execute(
+        "SELECT p.id, p.path, "
+        "(SELECT COUNT(*) FROM duckdb_mcp.tokens t WHERE t.project_id = p.id), "
+        "p.created_at "
+        "FROM duckdb_mcp.projects p ORDER BY p.created_at DESC"
+    ).fetchall()
+    return [_project_dict(row) for row in rows]
+
+
+def create_project(path: str) -> dict:
+    """Record a project path and assign a 6-character id."""
+    import secrets
+    import string
+
+    ensure_projects_table()
+    path = _normalize_path(path)
+    alphabet = string.ascii_lowercase + string.digits
+    with _lock:
+        db = get_connection()
+        taken = db.execute(
+            "SELECT 1 FROM duckdb_mcp.projects WHERE path = ?",
+            [path],
+        ).fetchone()
+        if taken is not None:
+            raise CatalogError("A project with this path already exists.", 409)
+        project_id = None
+        for _ in range(20):
+            candidate = "".join(secrets.choice(alphabet) for _ in range(6))
+            exists = db.execute(
+                "SELECT 1 FROM duckdb_mcp.projects WHERE id = ?",
+                [candidate],
+            ).fetchone()
+            if exists is None:
+                project_id = candidate
+                break
+        if project_id is None:
+            raise CatalogError("Could not assign a project id.", 500)
+        db.execute(
+            "INSERT INTO duckdb_mcp.projects (id, path) VALUES (?, ?)",
+            [project_id, path],
+        )
+    row = _fetch_project(project_id)
+    assert row is not None
+    return row
+
+
+def update_project_path(project_id: str, path: str) -> dict | None:
+    """Replace a project's reminder path. The id stays. None if missing."""
+    ensure_projects_table()
+    path = _normalize_path(path)
+    with _lock:
+        db = get_connection()
+        current = db.execute(
+            "SELECT 1 FROM duckdb_mcp.projects WHERE id = ?",
+            [project_id],
+        ).fetchone()
+        if current is None:
+            return None
+        other = db.execute(
+            "SELECT 1 FROM duckdb_mcp.projects WHERE path = ? AND id <> ?",
+            [path, project_id],
+        ).fetchone()
+        if other is not None:
+            raise CatalogError("A project with this path already exists.", 409)
+        db.execute(
+            "UPDATE duckdb_mcp.projects SET path = ? WHERE id = ?",
+            [path, project_id],
+        )
+    return _fetch_project(project_id)
+
+
+def delete_project(project_id: str) -> Literal["deleted", "has_tokens", "missing"]:
+    """Delete a project that no token names."""
+    ensure_projects_table()
+    ensure_tokens_table()
+    with _lock:
+        db = get_connection()
+        current = db.execute(
+            "SELECT 1 FROM duckdb_mcp.projects WHERE id = ?",
+            [project_id],
+        ).fetchone()
+        if current is None:
+            return "missing"
+        count = db.execute(
+            "SELECT COUNT(*) FROM duckdb_mcp.tokens WHERE project_id = ?",
+            [project_id],
+        ).fetchone()[0]
+        if count:
+            return "has_tokens"
+        db.execute("DELETE FROM duckdb_mcp.projects WHERE id = ?", [project_id])
+        return "deleted"
 
 
 def delete_revoked_token(token_id: str) -> Literal["deleted", "active", "missing"]:
@@ -479,7 +717,7 @@ def get_script(script_id: str) -> dict | None:
 
     row = execute(
         "SELECT id, connection_ids, sql, state, reason, executed_sql, "
-        "prod_involved, created_at "
+        "prod_involved, token_id, created_at "
         "FROM duckdb_mcp.scripts WHERE id = ?",
         [script_id],
     ).fetchone()
@@ -495,7 +733,8 @@ def get_script(script_id: str) -> dict | None:
         "reason": row[4],
         "executed_sql": row[5],
         "prod_involved": row[6],
-        "created_at": row[7],
+        "token_id": row[7],
+        "created_at": row[8],
     }
 
 
