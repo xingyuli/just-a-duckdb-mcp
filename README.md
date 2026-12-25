@@ -8,6 +8,13 @@ Profiles require [uv](https://docs.astral.sh/uv/), Python 3.12, Node.js with npm
 
 Set `UI_PASSWORD` in the profile's env file to use the same Web UI password across restarts. If it is unset, the service generates a password and prints it at startup. Each saved connection specifies the environment variable that holds its MySQL password.
 
+## Work with an agent
+
+Two personal skills in [xingyuli/skills](https://github.com/xingyuli/skills) cover this service. Give the skill file to your agent.
+
+- [setup-duckdb-mcp](https://github.com/xingyuli/skills/blob/main/skills/personal/setup-duckdb-mcp/SKILL.md): you run this to start the live service. The agent follows this README for the live profile.
+- [use-duckdb-mcp](https://github.com/xingyuli/skills/blob/main/skills/personal/use-duckdb-mcp/SKILL.md): the agent uses this when the `duckdb-mcp` tools are in the session, to query saved connections and submit a write for approval in the Web UI.
+
 ## Debug
 
 Use debug with your development connections. Create a private `~/.duckdb_mcp/debug.env` with your own values for the variables below.
