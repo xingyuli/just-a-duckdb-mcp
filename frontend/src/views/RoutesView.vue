@@ -5,7 +5,6 @@ import {
   NDataTable,
   NLayout,
   NLayoutContent,
-  NLayoutHeader,
   NSpin,
   useMessage,
   type DataTableColumns,
@@ -153,9 +152,6 @@ onMounted(loadRoutes);
 
 <template>
   <NLayout>
-    <NLayoutHeader bordered style="padding: 16px 24px">
-      <span style="font-size: 18px; font-weight: 600">DuckDB MCP — Routes</span>
-    </NLayoutHeader>
     <NLayoutContent style="padding: 24px; max-width: 1200px; margin: 0 auto">
       <NSpin :show="loading">
         <div class="routes-grid">

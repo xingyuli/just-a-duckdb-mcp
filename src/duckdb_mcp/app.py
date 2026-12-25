@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--theme",
         required=True,
-        choices=("lavender", "navy"),
+        choices=("pebble", "ruby"),
         help="Web UI theme",
     )
     parser.add_argument(

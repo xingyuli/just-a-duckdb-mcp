@@ -235,7 +235,7 @@ class TestMCPListConnectionsAuth:
                 "--catalog",
                 str(catalog_path),
                 "--theme",
-                "lavender",
+                "pebble",
                 "--profile",
                 "debug",
             ]

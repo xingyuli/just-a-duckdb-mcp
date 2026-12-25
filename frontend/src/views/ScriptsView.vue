@@ -8,7 +8,6 @@ import {
   NDataTable,
   NLayout,
   NLayoutContent,
-  NLayoutHeader,
   NModal,
   NTag,
   useMessage,
@@ -227,9 +226,6 @@ const columns: DataTableColumns<Script> = [
 
 <template>
   <NLayout>
-    <NLayoutHeader bordered style="padding: 16px 24px">
-      <span style="font-size: 18px; font-weight: 600">DuckDB MCP — Scripts</span>
-    </NLayoutHeader>
     <NLayoutContent style="padding: 24px; max-width: 1400px; margin: 0 auto">
       <NCard title="Scripts">
         <NDataTable

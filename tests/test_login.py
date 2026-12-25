@@ -289,8 +289,8 @@ def test_theme_and_profile_are_required(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     ("theme", "profile"),
     [
-        ("lavender", "debug"),
-        ("navy", "live"),
+        ("pebble", "debug"),
+        ("ruby", "live"),
     ],
 )
 def test_theme_is_available_before_login(monkeypatch, tmp_path, theme, profile):

@@ -81,8 +81,8 @@ BEGIN { current = ""; found = 0; aborted = 0 }
     val_port = value + 0
   } else if (key == "theme") {
     if (seen_theme) fail("Duplicate key theme in profile " current ".")
-    if (value != "lavender" && value != "navy") {
-      fail("Profile " current " theme must be lavender or navy.")
+    if (value != "pebble" && value != "ruby") {
+      fail("Profile " current " theme must be pebble or ruby.")
     }
     seen_theme = 1
     val_theme = value

@@ -12,7 +12,6 @@ import {
   NInputGroup,
   NLayout,
   NLayoutContent,
-  NLayoutHeader,
   NModal,
   NPopconfirm,
   NPopover,
@@ -441,9 +440,6 @@ const columns: DataTableColumns<Token> = [
 
 <template>
   <NLayout>
-    <NLayoutHeader bordered style="padding: 16px 24px">
-      <span style="font-size: 18px; font-weight: 600">DuckDB MCP — Tokens</span>
-    </NLayoutHeader>
     <NLayoutContent style="padding: 24px; max-width: 1200px; margin: 0 auto">
       <NCard title="MCP Tokens">
         <template #header-extra>

@@ -10,7 +10,6 @@ import {
   NInput,
   NLayout,
   NLayoutContent,
-  NLayoutHeader,
   NModal,
   NPopconfirm,
   NSpace,
@@ -192,9 +191,6 @@ const columns: DataTableColumns<Project> = [
 
 <template>
   <NLayout>
-    <NLayoutHeader bordered style="padding: 16px 24px">
-      <span style="font-size: 18px; font-weight: 600">DuckDB MCP — Projects</span>
-    </NLayoutHeader>
     <NLayoutContent style="padding: 24px; max-width: 1200px; margin: 0 auto">
       <NCard title="Projects">
         <template #header-extra>

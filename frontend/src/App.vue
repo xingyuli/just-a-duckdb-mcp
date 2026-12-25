@@ -7,42 +7,24 @@ import {
   NGlobalStyle,
   NMenu,
   NLayout,
-  type GlobalThemeOverrides,
   type MenuOption,
 } from "naive-ui";
-
-type ThemeName = "lavender" | "navy";
+import { themes, type ThemeName } from "./themes";
 
 const props = defineProps<{ theme: ThemeName | null; profile: string | null }>();
 const profileLabel = computed(() => (props.profile ? props.profile.toUpperCase() : ""));
 document.title = profileLabel.value ? `${profileLabel.value} | DuckDB MCP` : "DuckDB MCP";
 
-const themes: Record<ThemeName, GlobalThemeOverrides> = {
-  lavender: {
-    common: {
-      bodyColor: "#f7f3fe",
-      primaryColor: "#52329c",
-      primaryColorHover: "#6544ad",
-      primaryColorPressed: "#42277e",
-      primaryColorSuppl: "#6544ad",
-    },
-    Menu: { borderColorHorizontal: "#52329c" },
-  },
-  navy: {
-    common: {
-      bodyColor: "#eff5f9",
-      primaryColor: "#1c557b",
-      primaryColorHover: "#2b6b95",
-      primaryColorPressed: "#164462",
-      primaryColorSuppl: "#2b6b95",
-    },
-    Menu: {
-      borderColorHorizontal: "#d8eaf6",
-      itemTextColorInverted: "#d8eaf6",
-      itemTextColorHorizontalInverted: "#d8eaf6",
-    },
-  },
-};
+const headerStyle = computed(() => {
+  const theme = props.theme ? themes[props.theme] : null;
+  if (!theme) return undefined;
+  return {
+    "--header-color": theme.header.background,
+    "--header-text": theme.header.text,
+    "--label-color": theme.header.labelBackground,
+    "--label-text": theme.header.labelText,
+  };
+});
 
 const route = useRoute();
 const router = useRouter();
@@ -63,17 +45,16 @@ function handleMenuUpdate(key: string) {
 </script>
 
 <template>
-  <NConfigProvider :theme-overrides="props.theme ? themes[props.theme] : undefined">
+  <NConfigProvider :theme-overrides="props.theme ? themes[props.theme].overrides : undefined">
     <NGlobalStyle />
     <NMessageProvider>
       <NLayout :data-theme="props.theme">
-        <header class="app-header">
+        <header class="app-header" :style="headerStyle">
           <nav v-if="showNav" aria-label="Web UI">
             <NMenu
               :value="route.name as string"
               :options="menuOptions"
               mode="horizontal"
-              :inverted="props.theme === 'navy'"
               responsive
               @update:value="handleMenuUpdate"
             />
@@ -105,20 +86,6 @@ function handleMenuUpdate(key: string) {
   color: var(--header-text);
 }
 
-[data-theme="lavender"] .app-header {
-  --header-color: #ede5ff;
-  --header-text: #312252;
-  --label-color: #52329c;
-  --label-text: #fff;
-}
-
-[data-theme="navy"] .app-header {
-  --header-color: #14334a;
-  --header-text: #fff;
-  --label-color: #d8eaf6;
-  --label-text: #14334a;
-}
-
 .app-header nav {
   flex: 1;
   min-width: 0;
@@ -131,7 +98,7 @@ function handleMenuUpdate(key: string) {
 
 .profile-label {
   padding: 4px 10px;
-  border-radius: 4px;
+  border-radius: 6px;
   background: var(--label-color);
   color: var(--label-text);
   font-size: 13px;

@@ -22,7 +22,7 @@ npm ci --prefix frontend
 ./cli.sh debug start --build
 ```
 
-`./cli.sh debug start` runs in the foreground and loads `debug.env` if present. It serves the existing frontend build. `--build` runs `npm run build` first. The catalog at `~/.duckdb_mcp/duckdb_mcp_debug.duckdb` keeps saved connections, tokens, and script history across restarts. The Web UI uses the lavender theme and shows **DEBUG** in the corner.
+`./cli.sh debug start` runs in the foreground and loads `debug.env` if present. It serves the existing frontend build. `--build` runs `npm run build` first. The catalog at `~/.duckdb_mcp/duckdb_mcp_debug.duckdb` keeps saved connections, tokens, and script history across restarts. The Web UI uses the pebble theme and shows **DEBUG** in the corner.
 
 For a fresh catalog, run `./cli.sh debug start --temp`. This ignores `CATALOG` and removes the temporary catalog when the launcher exits.
 
@@ -43,7 +43,7 @@ npm ci --prefix frontend
 ./cli.sh live stop
 ```
 
-`./cli.sh live start` runs in the background and loads `live.env` if present. `--build` runs `npm run build` before the process starts or replaces a running one. The pid file is `~/.duckdb_mcp/duckdb_mcp_live.pid` and the log is `~/.duckdb_mcp/duckdb_mcp_live.log`. The catalog at `~/.duckdb_mcp/duckdb_mcp_live.duckdb` keeps saved connections, tokens, and script history across restarts. The Web UI uses the navy theme and shows **LIVE** in the corner.
+`./cli.sh live start` runs in the background and loads `live.env` if present. `--build` runs `npm run build` before the process starts or replaces a running one. The pid file is `~/.duckdb_mcp/duckdb_mcp_live.pid` and the log is `~/.duckdb_mcp/duckdb_mcp_live.log`. The catalog at `~/.duckdb_mcp/duckdb_mcp_live.duckdb` keeps saved connections, tokens, and script history across restarts. The Web UI uses the ruby theme and shows **LIVE** in the corner.
 
 ## Set up the Web UI and MCP client
 

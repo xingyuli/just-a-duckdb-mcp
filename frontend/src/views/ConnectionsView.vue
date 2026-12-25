@@ -11,7 +11,6 @@ import {
   NInputNumber,
   NLayout,
   NLayoutContent,
-  NLayoutHeader,
   NModal,
   NSpace,
   NSwitch,
@@ -477,9 +476,6 @@ async function handleTestForRow(conn: Connection) {
 
 <template>
   <NLayout>
-    <NLayoutHeader bordered style="padding: 16px 24px">
-      <span style="font-size: 18px; font-weight: 600">DuckDB MCP — Connections</span>
-    </NLayoutHeader>
     <NLayoutContent style="padding: 16px 24px">
       <NCard title="Connections">
         <template #header-extra>

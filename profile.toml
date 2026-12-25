@@ -1,20 +1,20 @@
 # Paths are relative to ~/.duckdb_mcp/ unless they start with / or ~.
-# theme is lavender or navy.
+# theme is pebble or ruby.
 
 [debug]
 env_file = "debug.env"
 catalog = "duckdb_mcp_debug.duckdb"
 port = 8000
-theme = "lavender"
+theme = "pebble"
 
 [live]
 env_file = "live.env"
 catalog = "duckdb_mcp_live.duckdb"
 port = 8000
-theme = "navy"
+theme = "ruby"
 
 # [test]
 # env_file = "test.env"
 # catalog = "duckdb_mcp_test.duckdb"
 # port = 8001
-# theme = "navy"
+# theme = "ruby"

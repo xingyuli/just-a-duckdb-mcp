@@ -67,3 +67,21 @@ A token that names no project.
 **Project token**:
 A token that names one project.
 _Avoid_: scoped token
+
+## Web UI
+
+**Profile**:
+A named launch of this service. The Web UI shows that name in uppercase in the corner.
+_Avoid_: environment, instance
+
+**Theme**:
+The named look of the Web UI for one profile.
+_Avoid_: skin
+
+**Pebble**:
+The gray theme. The debug profile uses it.
+_Avoid_: gray theme, lavender
+
+**Ruby**:
+The red theme. The live profile uses it.
+_Avoid_: red theme, navy
