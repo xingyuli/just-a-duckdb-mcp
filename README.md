@@ -2,15 +2,15 @@
 
 DuckDB MCP runs SQL against saved MySQL connections through DuckDB. An MCP client can list connections, run read scripts, and submit write scripts. A person reviews pending scripts in the local Web UI and decides whether to run them.
 
-Both run modes require [uv](https://docs.astral.sh/uv/), Python 3.12, Node.js with npm, and access to a MySQL database. The project pins DuckDB 2.0.1.
+Profiles require [uv](https://docs.astral.sh/uv/), Python 3.12, Node.js with npm, and access to a MySQL database. The project pins DuckDB 2.0.1.
 
-Both launchers listen on `127.0.0.1:8000` by default. Set `CATALOG`, `PORT`, or `UV_ENV_FILE` to override the defaults. Give the launchers different ports to run both at once.
+`./cli.sh PROFILE COMMAND` reads [`profile.toml`](profile.toml). The shipped profiles are `debug` and `live`. Add a profile there to run another process with its own catalog, env file, port, and theme. `PORT`, `CATALOG`, and `UV_ENV_FILE` override one launch. `debug` and `live` both use port 8000 until you change `profile.toml`.
 
-Set `UI_PASSWORD` in the environment file to use the same Web UI password across restarts. If it is unset, the service generates a password and prints it at startup. Each saved connection specifies the environment variable that holds its MySQL password.
+Set `UI_PASSWORD` in the profile's env file to use the same Web UI password across restarts. If it is unset, the service generates a password and prints it at startup. Each saved connection specifies the environment variable that holds its MySQL password.
 
-## Dev Run
+## Debug
 
-Use Dev with your development connections. Create a private `~/.duckdb_mcp/dev.env` with your own values for the variables below.
+Use debug with your development connections. Create a private `~/.duckdb_mcp/debug.env` with your own values for the variables below.
 
 ```dotenv
 UI_PASSWORD='replace-with-a-ui-password'
@@ -19,31 +19,31 @@ MYSQL_DEV_PASSWORD='replace-with-your-mysql-password'
 
 ```sh
 npm ci --prefix frontend
-./start-dev.sh
+./cli.sh debug start --build
 ```
 
-`start-dev.sh` builds the frontend on each launch and loads `dev.env` if present. The default catalog at `~/.duckdb_mcp/duckdb_mcp_dev.duckdb` keeps saved connections, tokens, and script history across restarts. The Web UI uses a lavender theme and displays **Development environment**.
+`./cli.sh debug start` runs in the foreground and loads `debug.env` if present. It serves the existing frontend build. `--build` runs `npm run build` first. The catalog at `~/.duckdb_mcp/duckdb_mcp_debug.duckdb` keeps saved connections, tokens, and script history across restarts. The Web UI uses the lavender theme and shows **DEBUG** in the corner.
 
-For a fresh catalog, run `./start-dev.sh --temp`. This takes precedence over `CATALOG` and removes the temporary catalog when the launcher exits normally.
+For a fresh catalog, run `./cli.sh debug start --temp`. This ignores `CATALOG` and removes the temporary catalog when the launcher exits.
 
-## Live (Production) Run
+## Live
 
-Use Live with your production connections. Create a private `~/.duckdb_mcp/live.env` with your own values for the variables below.
+Use live with your production connections. Create a private `~/.duckdb_mcp/live.env` with your own values for the variables below.
 
 ```dotenv
 UI_PASSWORD='replace-with-a-ui-password'
 MYSQL_LIVE_PASSWORD='replace-with-your-mysql-password'
 ```
 
-Build the frontend from the checkout. If `start-dev.sh` already built it from the current frontend sources, run `./start.sh` directly.
-
 ```sh
 npm ci --prefix frontend
-npm run build --prefix frontend
-./start.sh
+./cli.sh live start --build
+./cli.sh live status
+./cli.sh live restart --build
+./cli.sh live stop
 ```
 
-`start.sh` serves the existing frontend build and loads `live.env` if present. The default catalog at `~/.duckdb_mcp/duckdb_mcp_live.duckdb` keeps saved connections, tokens, and script history across restarts. The Web UI uses a navy theme and displays **Live environment**.
+`./cli.sh live start` runs in the background and loads `live.env` if present. `--build` runs `npm run build` before the process starts or replaces a running one. The pid file is `~/.duckdb_mcp/duckdb_mcp_live.pid` and the log is `~/.duckdb_mcp/duckdb_mcp_live.log`. The catalog at `~/.duckdb_mcp/duckdb_mcp_live.duckdb` keeps saved connections, tokens, and script history across restarts. The Web UI uses the navy theme and shows **LIVE** in the corner.
 
 ## Set up the Web UI and MCP client
 

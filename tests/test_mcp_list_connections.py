@@ -230,7 +230,16 @@ class TestMCPListConnectionsAuth:
                 assert all("token" not in tool["inputSchema"]["properties"] for tool in tools)
 
         monkeypatch.setattr("uvicorn.run", verify)
-        main(["--catalog", str(catalog_path)])
+        main(
+            [
+                "--catalog",
+                str(catalog_path),
+                "--theme",
+                "lavender",
+                "--profile",
+                "debug",
+            ]
+        )
 
     def test_invalid_token_raises(self):
         """A made-up bearer token raises ValueError."""

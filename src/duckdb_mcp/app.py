@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import secrets
 import threading
 from contextlib import asynccontextmanager
@@ -14,6 +15,18 @@ from fastapi.staticfiles import StaticFiles
 from duckdb_mcp import catalog
 from duckdb_mcp.api import create_api_router
 from duckdb_mcp.tools import mcp_app
+
+_PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]*")
+
+
+def _profile_name(value: str) -> str:
+    """Require the profile name cli.sh accepts in profile.toml."""
+    if _PROFILE_NAME.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError(
+            "profile must start with a lowercase letter and then use "
+            "lowercase letters, digits, or hyphens"
+        )
+    return value
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -35,10 +48,16 @@ def main(argv: list[str] | None = None) -> None:
         help="Listen port (default: 8000)",
     )
     parser.add_argument(
-        "--ui-environment",
-        choices=("development", "live", "local"),
-        default="local",
-        help="Web UI theme and environment label (default: local)",
+        "--theme",
+        required=True,
+        choices=("lavender", "navy"),
+        help="Web UI theme",
+    )
+    parser.add_argument(
+        "--profile",
+        required=True,
+        type=_profile_name,
+        help="Profile name shown in the Web UI",
     )
     args = parser.parse_args(argv)
 
@@ -96,11 +115,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     app.include_router(api_router, prefix="/api")
 
-    @app.get("/api/ui-environment")
-    async def ui_environment():
-        """Return the environment label and theme key for the sign-in page and Web UI."""
+    @app.get("/api/theme")
+    async def theme():
+        """Return the theme and profile name for the sign-in page and Web UI."""
         return JSONResponse(
-            {"environment": args.ui_environment},
+            {"theme": args.theme, "profile": args.profile},
             headers={"Cache-Control": "no-store"},
         )
 

@@ -2,23 +2,29 @@ import { createApp } from "vue";
 import App from "./App.vue";
 import router from "./router";
 
-async function loadEnvironment() {
+type ThemeName = "lavender" | "navy";
+
+async function loadTheme(): Promise<{ theme: ThemeName | null; profile: string | null }> {
   try {
-    const response = await fetch("/api/ui-environment");
+    const response = await fetch("/api/theme");
     if (response.ok) {
-      const { environment }: { environment: unknown } = await response.json();
-      if (environment === "development" || environment === "live" || environment === "local") {
-        return environment;
+      const body: { theme?: unknown; profile?: unknown } = await response.json();
+      if (
+        (body.theme === "lavender" || body.theme === "navy") &&
+        typeof body.profile === "string" &&
+        body.profile !== ""
+      ) {
+        return { theme: body.theme, profile: body.profile };
       }
     }
   } catch {
-    // The UI can still render when the environment endpoint is unavailable.
+    // The UI can still render when the theme endpoint is unavailable.
   }
-  return "unknown" as const;
+  return { theme: null, profile: null };
 }
 
-loadEnvironment().then((environment) => {
-  const app = createApp(App, { environment });
+loadTheme().then(({ theme, profile }) => {
+  const app = createApp(App, { theme, profile });
   app.use(router);
   app.mount("#app");
 });

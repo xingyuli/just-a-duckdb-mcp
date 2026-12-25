@@ -277,24 +277,48 @@ class TestLoginPage:
         assert "set-cookie" not in {k.lower() for k in resp.headers}
 
 
+def test_theme_and_profile_are_required(monkeypatch, tmp_path):
+    """The process requires a theme and a profile."""
+    monkeypatch.setattr("uvicorn.run", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("UI_PASSWORD", "fixture")
+    with pytest.raises(SystemExit) as exc:
+        main(["--catalog", str(tmp_path / "test.duckdb")])
+    assert exc.value.code == 2
+
+
 @pytest.mark.parametrize(
-    ("environment_args", "expected"),
+    ("theme", "profile"),
     [
-        ([], "local"),
-        (["--ui-environment", "development"], "development"),
-        (["--ui-environment", "live"], "live"),
+        ("lavender", "debug"),
+        ("navy", "live"),
     ],
 )
-def test_ui_environment_is_available_before_login(monkeypatch, tmp_path, environment_args, expected):
+def test_theme_is_available_before_login(monkeypatch, tmp_path, theme, profile):
+    """GET /api/theme names the theme and profile before login."""
+
     def check_app(app, **_):
-        response = TestClient(app).get("/api/ui-environment")
+        client = TestClient(app)
+        response = client.get("/api/theme")
         assert response.status_code == 200
-        assert response.json() == {"environment": expected}
+        assert response.json() == {"theme": theme, "profile": profile}
         assert response.headers["cache-control"] == "no-store"
+        old = client.get("/api/ui-environment")
+        if "application/json" in old.headers.get("content-type", ""):
+            assert old.status_code == 404
+            assert old.json().get("environment") is None
 
     monkeypatch.setattr("uvicorn.run", check_app)
     monkeypatch.setenv("UI_PASSWORD", "fixture")
-    main(["--catalog", str(tmp_path / "test.duckdb"), *environment_args])
+    main(
+        [
+            "--catalog",
+            str(tmp_path / "test.duckdb"),
+            "--theme",
+            theme,
+            "--profile",
+            profile,
+        ]
+    )
 
 
 # ---------------------------------------------------------------------------

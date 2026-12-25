@@ -11,19 +11,14 @@ import {
   type MenuOption,
 } from "naive-ui";
 
-const environmentLabels = {
-  development: "Development environment",
-  live: "Live environment",
-  local: "Local environment",
-  unknown: "Environment unavailable",
-};
+type ThemeName = "lavender" | "navy";
 
-const props = defineProps<{ environment: keyof typeof environmentLabels }>();
-const environmentLabel = environmentLabels[props.environment];
-document.title = `${environmentLabel} | DuckDB MCP`;
+const props = defineProps<{ theme: ThemeName | null; profile: string | null }>();
+const profileLabel = computed(() => (props.profile ? props.profile.toUpperCase() : ""));
+document.title = profileLabel.value ? `${profileLabel.value} | DuckDB MCP` : "DuckDB MCP";
 
-const environmentThemes: Partial<Record<typeof props.environment, GlobalThemeOverrides>> = {
-  development: {
+const themes: Record<ThemeName, GlobalThemeOverrides> = {
+  lavender: {
     common: {
       bodyColor: "#f7f3fe",
       primaryColor: "#52329c",
@@ -33,7 +28,7 @@ const environmentThemes: Partial<Record<typeof props.environment, GlobalThemeOve
     },
     Menu: { borderColorHorizontal: "#52329c" },
   },
-  live: {
+  navy: {
     common: {
       bodyColor: "#eff5f9",
       primaryColor: "#1c557b",
@@ -68,23 +63,23 @@ function handleMenuUpdate(key: string) {
 </script>
 
 <template>
-  <NConfigProvider :theme-overrides="environmentThemes[environment]">
+  <NConfigProvider :theme-overrides="props.theme ? themes[props.theme] : undefined">
     <NGlobalStyle />
     <NMessageProvider>
-      <NLayout :data-environment="environment">
+      <NLayout :data-theme="props.theme">
         <header class="app-header">
           <nav v-if="showNav" aria-label="Web UI">
             <NMenu
               :value="route.name as string"
               :options="menuOptions"
               mode="horizontal"
-              :inverted="environment === 'live'"
+              :inverted="props.theme === 'navy'"
               responsive
               @update:value="handleMenuUpdate"
             />
           </nav>
           <span v-else class="app-brand">DuckDB MCP</span>
-          <span class="environment-label">{{ environmentLabel }}</span>
+          <span v-if="profileLabel" class="profile-label">{{ profileLabel }}</span>
         </header>
         <router-view />
       </NLayout>
@@ -110,14 +105,14 @@ function handleMenuUpdate(key: string) {
   color: var(--header-text);
 }
 
-[data-environment="development"] .app-header {
+[data-theme="lavender"] .app-header {
   --header-color: #ede5ff;
   --header-text: #312252;
   --label-color: #52329c;
   --label-text: #fff;
 }
 
-[data-environment="live"] .app-header {
+[data-theme="navy"] .app-header {
   --header-color: #14334a;
   --header-text: #fff;
   --label-color: #d8eaf6;
@@ -134,7 +129,7 @@ function handleMenuUpdate(key: string) {
   font-weight: 600;
 }
 
-.environment-label {
+.profile-label {
   padding: 4px 10px;
   border-radius: 4px;
   background: var(--label-color);
@@ -163,7 +158,7 @@ function handleMenuUpdate(key: string) {
     font-size: 16px;
   }
 
-  .environment-label {
+  .profile-label {
     margin-inline-start: auto;
     padding-inline: 8px;
     font-size: 12px;
