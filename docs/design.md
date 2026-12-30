@@ -11,6 +11,7 @@ This page describes the running implementation. See [accepted feature requests](
 | [`app.py`](../src/duckdb_mcp/app.py) | Opens the catalog and creates the in-memory browser sessions and approval registries. Serves the Vite build, the JSON routes under `/api`, and the MCP SDK's Streamable HTTP app on `/mcp` in a single process. |
 | [`catalog`](../src/duckdb_mcp/catalog/__init__.py) | Owns the long-lived DuckDB connection to the catalog file. Stores saved connections, projects, token hashes and metadata, and script records. |
 | [`connections.database`](../src/duckdb_mcp/connections/database/__init__.py) | Defines MySQL connection settings and the `database_read`, `database_propose_change`, `query`, and `execute` tools. It validates SQL and connection IDs, attaches allowed MySQL databases with temporary secrets, and runs reads and approved write scripts through short-lived DuckDB connections. |
+| [`connections.nacos`](../src/duckdb_mcp/connections/nacos/__init__.py) | Defines Nacos connection settings, namespace discovery, and the `nacos_read_config` tool. It issues baselines for exact config reads. |
 | [`tools`](../src/duckdb_mcp/tools/__init__.py) | Shared MCP adapter for bearer authentication and tool discovery. It lists saved connections with the public resource scope supplied by each registered connection package and returns script decisions to waiting MCP calls. |
 | [`api`](../src/duckdb_mcp/api/__init__.py) | JSON adapter for the browser. It checks the login cookie, manages connections and tokens, and handles script decisions. The approve route invokes the registered Database handler with the stored script. |
 | [`frontend`](../frontend/src/App.vue) | Vue Router and Naive UI render Connections, Tokens, Scripts, and Routes after sign-in. The frontend loads state from `/api` and uses the same origin as the service in the production build. |
@@ -18,6 +19,14 @@ This page describes the running implementation. See [accepted feature requests](
 The MCP SDK establishes a transport session and sends tool results using server-sent events. Each SQL run gets its own short-lived DuckDB. See [FastAPI host](adr/0013-fastapi-hosts-the-api-and-mounts-mcp.md) and [MCP transport](adr/0016-stateless-mcp-posts.md).
 
 The browser's httpOnly cookie identifies an in-memory login session. MCP tool calls use a bearer token created in **Tokens**. The catalog stores its hash, and revoking a token expires its pending scripts. See [browser and MCP routes](adr/0022-cookie-routes-for-the-pages.md) and [login sessions](adr/0024-ui-cookie-is-an-in-memory-id.md).
+
+## Nacos connection reads
+
+The Nacos package uses one configured Console URL and resolves a password environment variable in the service process. The browser discovers namespaces from the draft settings. Saving resolves selected IDs to current names and retains the saved label for any previously selected ID that has disappeared from the same endpoint. The picker marks those rows unavailable. The integration uses the v3 namespace list and config detail routes. [Nacos Console API](https://nacos.io/en/docs/v3.0/manual/admin/console-api/)
+
+The catalog saves the endpoint and credential reference with the connection and each selected namespace in its own row. A saved endpoint or credential setting change makes a new endpoint revision. A selection keeps its identity through a name refresh and gets a new identity if removed and added again. The Nacos package checks the target's selection before contacting the server and checks the endpoint revision and selection again after the read.
+
+The exact read returns the complete Nacos content and an authenticated, encrypted baseline with the target, endpoint, endpoint revision, selection identity, and Nacos record ID and digest. The service generates the key at startup, so a client reads again after a restart. The service keeps neither per-read baseline state nor config content in the catalog.
 
 ## Write script lifecycle
 

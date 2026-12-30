@@ -1,11 +1,14 @@
 """MySQL connection settings and the public MCP resource scope."""
 
+from typing import Literal
+
 from pydantic import BaseModel
 
 from duckdb_mcp import catalog
 
 
 class CreateConnectionRequest(BaseModel):
+    connection_type: Literal["database", "mysql"] = "mysql"
     name: str
     username: str = ""
     host: str
@@ -18,6 +21,7 @@ class CreateConnectionRequest(BaseModel):
 
 
 class UpdateConnectionRequest(BaseModel):
+    connection_type: Literal["database", "mysql"] | None = None
     name: str | None = None
     username: str | None = None
     host: str | None = None

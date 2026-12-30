@@ -14,7 +14,8 @@ from fastapi.staticfiles import StaticFiles
 
 from duckdb_mcp import catalog, tools
 from duckdb_mcp.api import create_api_router
-from duckdb_mcp.connections import database
+from duckdb_mcp.connections import database, nacos
+from duckdb_mcp.connections.nacos.baseline import BaselineCodec
 
 _PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
@@ -93,8 +94,12 @@ def main(argv: list[str] | None = None) -> None:
     tools.wait_results = wait_results
 
     # --- Built-in connection packages -----------------------------------------
-    mcp_app = tools.create_mcp_server({"database": database.describe_resources})
+    mcp_app = tools.create_mcp_server({
+        "database": database.describe_resources,
+        "nacos": nacos.describe_resources,
+    })
     database.register_tools(mcp_app)
+    nacos.register_tools(mcp_app, BaselineCodec())
     api_router = create_api_router(
         ui_password,
         active_sessions,

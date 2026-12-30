@@ -19,6 +19,8 @@ from duckdb_mcp.connections.database.sql import (
     execute_approved_script,
     test_connection as test_database_connection,
 )
+from duckdb_mcp.connections.nacos import settings as nacos_settings
+from duckdb_mcp.connections.nacos.client import NacosError
 
 
 class LoginRequest(BaseModel):
@@ -234,17 +236,29 @@ def create_api_router(
         if outcome == "missing":
             raise HTTPException(status_code=404, detail="Token not found")
 
-    # Stub routes for later tickets — protected by cookie check.
     @router.get("/connections")
     async def list_connections(request: Request):
         """List all connections. Includes ``password_env``, omits the password value."""
         _check_cookie(request)
-        return catalog.list_connections()
+        return [
+            nacos_settings.browser_connection(connection)
+            if catalog.connection_type(connection) == "nacos" else connection
+            for connection in catalog.list_connections()
+        ]
 
     @router.post("/connections")
-    async def create_connection(body: CreateConnectionRequest, request: Request):
+    async def create_connection(
+        body: CreateConnectionRequest | nacos_settings.CreateNacosConnectionRequest,
+        request: Request,
+    ):
         """Create a new connection. Returns 400 when validation rules are violated."""
         _check_cookie(request)
+
+        if isinstance(body, nacos_settings.CreateNacosConnectionRequest):
+            try:
+                return await nacos_settings.save_connection(body)
+            except (catalog.CatalogError, NacosError) as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
 
         # --- Validate plain identifiers -----------------------------------
         if not catalog.is_plain_identifier(body.name):
@@ -294,6 +308,17 @@ def create_api_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         return conn
+
+    @router.post("/connections/nacos/namespaces")
+    async def discover_nacos_namespaces(
+        body: nacos_settings.NamespaceDiscoveryRequest, request: Request
+    ):
+        """Discover namespaces using the draft Nacos Console settings."""
+        _check_cookie(request)
+        try:
+            return await nacos_settings.discover_namespaces(body)
+        except NacosError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
 
     @router.post("/connections/test")
     async def test_connection(body: CreateConnectionRequest, request: Request):
@@ -345,7 +370,9 @@ def create_api_router(
 
     @router.patch("/connections/{conn_id}")
     async def update_connection(
-        conn_id: str, body: UpdateConnectionRequest, request: Request
+        conn_id: str,
+        body: UpdateConnectionRequest | nacos_settings.UpdateNacosConnectionRequest,
+        request: Request,
     ):
         """Update (rename) a connection, keeping its id. Returns 400 on validation errors."""
         _check_cookie(request)
@@ -353,6 +380,17 @@ def create_api_router(
         existing = catalog.get_connection_by_id(conn_id)
         if existing is None:
             raise HTTPException(status_code=404, detail="Connection not found")
+
+        is_nacos = catalog.connection_type(existing) == "nacos"
+        if isinstance(body, nacos_settings.UpdateNacosConnectionRequest):
+            if not is_nacos:
+                raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
+            try:
+                return await nacos_settings.save_connection(body, previous=existing)
+            except (catalog.CatalogError, NacosError) as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        if is_nacos:
+            raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
 
         # --- Validate plain identifiers when provided ---------------------
         if body.name is not None and not catalog.is_plain_identifier(body.name):

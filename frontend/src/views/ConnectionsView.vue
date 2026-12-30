@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from "vue";
+import { computed, h, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import {
   NButton,
@@ -12,6 +12,7 @@ import {
   NLayout,
   NLayoutContent,
   NModal,
+  NSelect,
   NSpace,
   NSwitch,
   NTag,
@@ -19,19 +20,39 @@ import {
   type DataTableColumns,
 } from "naive-ui";
 
-interface Connection {
+interface ConnectionBase {
   id: string;
   name: string;
   username: string;
-  host: string;
-  port: number | null;
   password_env: string;
-  allowed_databases: string[];
-  default_schema: string;
   readonly: boolean;
   prod: boolean;
-  connection_type: string;
   created_at: string;
+}
+
+interface DatabaseConnection extends ConnectionBase {
+  connection_type: "mysql" | "database";
+  host: string;
+  port: number | null;
+  allowed_databases: string[];
+  default_schema: string;
+}
+
+interface NacosConnection extends ConnectionBase {
+  connection_type: "nacos";
+  endpoint: string;
+  allowed_namespaces: NacosNamespace[];
+}
+
+type Connection = DatabaseConnection | NacosConnection;
+
+interface NacosNamespace {
+  namespace_id: string;
+  namespace_name: string;
+}
+
+interface NamespaceRow extends NacosNamespace {
+  unavailable: boolean;
 }
 
 interface DatabaseDraft {
@@ -52,7 +73,9 @@ const testing = ref(false);
 const editingId = ref<string | null>(null);
 
 const form = ref({
+  connectionType: "database" as "database" | "nacos",
   name: "",
+  endpoint: "",
   host: "",
   port: null as number | null,
   username: "",
@@ -61,6 +84,79 @@ const form = ref({
   prod: false,
 });
 const databases = ref<DatabaseDraft[]>([{ name: "", isDefault: true }]);
+const savedEndpoint = ref("");
+const savedNamespaces = ref<NacosNamespace[]>([]);
+const availableNamespaces = ref<NacosNamespace[] | null>(null);
+const selectedNamespaceIds = ref<string[]>([]);
+const loadingNamespaces = ref(false);
+let namespaceLookup = 0;
+
+const connectionTypes = [
+  { label: "Database (MySQL)", value: "database" },
+  { label: "Nacos", value: "nacos" },
+];
+const isNacos = computed(() => form.value.connectionType === "nacos");
+const isSavedEndpoint = computed(
+  () => editingId.value !== null && form.value.endpoint.trim() === savedEndpoint.value,
+);
+
+watch(
+  () => [
+    showModal.value,
+    form.value.connectionType,
+    form.value.endpoint.trim(),
+    form.value.username.trim(),
+    form.value.passwordEnv.trim(),
+  ] as const,
+  ([, , endpoint], [, , previousEndpoint]) => {
+    namespaceLookup += 1;
+    loadingNamespaces.value = false;
+    availableNamespaces.value = null;
+    if (endpoint !== previousEndpoint) {
+      selectedNamespaceIds.value = isSavedEndpoint.value
+        ? savedNamespaces.value.map((row) => row.namespace_id)
+        : [];
+    }
+  },
+  { flush: "sync" },
+);
+
+const namespaceRows = computed<NamespaceRow[]>(() => {
+  const rows = new Map<string, NamespaceRow>();
+  if (isSavedEndpoint.value) {
+    for (const namespace of savedNamespaces.value) {
+      rows.set(namespace.namespace_id, {
+        ...namespace,
+        unavailable: availableNamespaces.value !== null,
+      });
+    }
+  }
+  for (const namespace of availableNamespaces.value ?? []) {
+    rows.set(namespace.namespace_id, { ...namespace, unavailable: false });
+  }
+  return [...rows.values()];
+});
+
+const namespaceColumns: DataTableColumns<NamespaceRow> = [
+  {
+    type: "selection",
+    disabled: (row) =>
+      availableNamespaces.value === null ||
+      (row.unavailable && !selectedNamespaceIds.value.includes(row.namespace_id)),
+  },
+  {
+    title: "Name",
+    key: "namespace_name",
+    render: (row) =>
+      row.unavailable
+        ? h(NSpace, { align: "center" }, () => [
+            row.namespace_name,
+            h(NTag, { size: "small", type: "warning" }, () => "Unavailable"),
+          ])
+        : row.namespace_name,
+  },
+  { title: "Namespace ID", key: "namespace_id", ellipsis: { tooltip: true } },
+];
 
 function compareNames(a: string, b: string): number {
   if (a < b) return -1;
@@ -96,8 +192,13 @@ onMounted(loadConnections);
 
 function openCreate() {
   editingId.value = null;
+  savedEndpoint.value = "";
+  savedNamespaces.value = [];
+  selectedNamespaceIds.value = [];
   form.value = {
+    connectionType: "database",
     name: "",
+    endpoint: "",
     host: "",
     port: null,
     username: "",
@@ -110,24 +211,33 @@ function openCreate() {
 }
 
 function openEdit(conn: Connection) {
+  const nacos = conn.connection_type === "nacos";
   editingId.value = conn.id;
+  savedEndpoint.value = nacos ? conn.endpoint : "";
+  savedNamespaces.value = nacos ? conn.allowed_namespaces : [];
   form.value = {
+    connectionType: nacos ? "nacos" : "database",
     name: conn.name,
-    host: conn.host,
-    port: conn.port,
+    endpoint: nacos ? conn.endpoint : "",
+    host: nacos ? "" : conn.host,
+    port: nacos ? null : conn.port,
     username: conn.username,
     passwordEnv: conn.password_env,
     readonly: conn.readonly,
     prod: conn.prod,
   };
-  databases.value = conn.allowed_databases.map((name) => ({
-    name,
-    isDefault: name === conn.default_schema,
-  }));
+  databases.value = nacos
+    ? [{ name: "", isDefault: true }]
+    : conn.allowed_databases.map((name) => ({
+        name,
+        isDefault: name === conn.default_schema,
+      }));
   if (databases.value.length === 0) {
     databases.value = [{ name: "", isDefault: true }];
   }
+  selectedNamespaceIds.value = savedNamespaces.value.map((row) => row.namespace_id);
   showModal.value = true;
+  if (nacos) void loadNamespaceOptions();
 }
 
 function addDatabase() {
@@ -210,28 +320,41 @@ function errorDetail(body: unknown, fallback: string): string {
 }
 
 async function handleSave() {
-  const prepared = preparedDatabases();
-  if ("error" in prepared) {
-    message.error(prepared.error);
-    return;
+  const payload: Record<string, unknown> = {
+    name: form.value.name,
+    readonly: form.value.readonly,
+    prod: form.value.prod,
+    username: form.value.username,
+    password_env: form.value.passwordEnv,
+  };
+  if (isNacos.value) {
+    if (!isSavedEndpoint.value && availableNamespaces.value === null) {
+      message.error("Load the allowed namespaces for this endpoint first.");
+      return;
+    }
+    payload.connection_type = "nacos";
+    payload.endpoint = form.value.endpoint;
+    if (availableNamespaces.value !== null) {
+      payload.namespace_ids = selectedNamespaceIds.value;
+    }
+  } else {
+    const prepared = preparedDatabases();
+    if ("error" in prepared) {
+      message.error(prepared.error);
+      return;
+    }
+    Object.assign(payload, {
+      host: form.value.host,
+      allowed_databases: prepared.names,
+      default_schema: prepared.defaultSchema,
+    });
+    if (form.value.port !== null) {
+      payload.port = form.value.port;
+    }
   }
 
   saving.value = true;
   try {
-    const payload: Record<string, unknown> = {
-      name: form.value.name,
-      host: form.value.host,
-      username: form.value.username,
-      password_env: form.value.passwordEnv,
-      allowed_databases: prepared.names,
-      default_schema: prepared.defaultSchema,
-      readonly: form.value.readonly,
-      prod: form.value.prod,
-    };
-    if (form.value.port !== null) {
-      payload.port = form.value.port;
-    }
-
     const isEdit = editingId.value !== null;
     const url = isEdit
       ? `/api/connections/${editingId.value}`
@@ -264,6 +387,50 @@ async function handleSave() {
     message.error("Save failed — is the server running?");
   } finally {
     saving.value = false;
+  }
+}
+
+async function discoverNamespaces({ endpoint, username, password_env }: {
+  endpoint: string;
+  username: string;
+  password_env: string;
+}): Promise<NacosNamespace[] | null> {
+  const resp = await fetch("/api/connections/nacos/namespaces", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ endpoint, username, password_env }),
+  });
+  if (resp.status === 401) {
+    goToLogin();
+    return null;
+  }
+  const body = await resp.json();
+  if (!resp.ok) {
+    throw new Error(errorDetail(body, "Could not load Nacos namespaces"));
+  }
+  return body;
+}
+
+async function loadNamespaceOptions() {
+  const lookup = ++namespaceLookup;
+  loadingNamespaces.value = true;
+  try {
+    const namespaces = await discoverNamespaces({
+      endpoint: form.value.endpoint,
+      username: form.value.username,
+      password_env: form.value.passwordEnv,
+    });
+    if (lookup !== namespaceLookup || namespaces === null) return;
+
+    availableNamespaces.value = namespaces;
+    const shown = new Set(namespaceRows.value.map((row) => row.namespace_id));
+    selectedNamespaceIds.value = selectedNamespaceIds.value.filter((id) => shown.has(id));
+  } catch (error) {
+    if (lookup === namespaceLookup) {
+      message.error(error instanceof Error ? error.message : "Could not load Nacos namespaces");
+    }
+  } finally {
+    if (lookup === namespaceLookup) loadingNamespaces.value = false;
   }
 }
 
@@ -313,7 +480,7 @@ async function handleTest() {
   }
 }
 
-async function setRowDefault(conn: Connection, name: string) {
+async function setRowDefault(conn: DatabaseConnection, name: string) {
   if (name === conn.default_schema || savingId.value !== null) return;
   const previous = conn.default_schema;
   conn.default_schema = name;
@@ -351,7 +518,19 @@ async function setRowDefault(conn: Connection, name: string) {
 
 const columns = computed<DataTableColumns<Connection>>(() => [
   { title: "Name", key: "name", width: 180, ellipsis: { tooltip: true } },
-  { title: "Host", key: "host", width: 260, ellipsis: { tooltip: true } },
+  {
+    title: "Type",
+    key: "connection_type",
+    width: 90,
+    render: (row) => row.connection_type === "nacos" ? "Nacos" : "MySQL",
+  },
+  {
+    title: "Host / endpoint",
+    key: "host",
+    width: 260,
+    ellipsis: { tooltip: true },
+    render: (row) => row.connection_type === "nacos" ? row.endpoint : row.host,
+  },
   { title: "Port", key: "port", width: 80 },
   { title: "Username", key: "username", width: 150, ellipsis: { tooltip: true } },
   {
@@ -361,11 +540,21 @@ const columns = computed<DataTableColumns<Connection>>(() => [
     ellipsis: { tooltip: true },
   },
   {
-    title: "Allowed databases",
-    key: "allowed_databases",
+    title: "Allowed resources",
+    key: "resources",
     minWidth: 480,
     render: (row) =>
-      h(
+      row.connection_type === "nacos"
+        ? h(NSpace, { size: "small" }, () =>
+            row.allowed_namespaces.map((namespace) =>
+              h(
+                NTag,
+                { title: namespace.namespace_id, size: "small", bordered: false },
+                () => namespace.namespace_name || namespace.namespace_id,
+              ),
+            ),
+          )
+        : h(
         "div",
         {
           style:
@@ -441,6 +630,14 @@ const columns = computed<DataTableColumns<Connection>>(() => [
 ]);
 
 async function handleTestForRow(conn: Connection) {
+  if (conn.connection_type === "nacos") {
+    try {
+      if (await discoverNamespaces(conn) !== null) message.success("Connection successful");
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : "Connection failed");
+    }
+    return;
+  }
   const payload: Record<string, unknown> = {
     name: conn.name,
     host: conn.host,
@@ -486,7 +683,7 @@ async function handleTestForRow(conn: Connection) {
           :data="connections"
           :loading="loading"
           :row-key="(row: Connection) => row.id"
-          :scroll-x="1600"
+          :scroll-x="1690"
         />
       </NCard>
 
@@ -498,6 +695,13 @@ async function handleTestForRow(conn: Connection) {
         :mask-closable="!saving"
       >
         <NForm @submit.prevent="handleSave">
+          <NFormItem label="Type">
+            <NSelect
+              v-model:value="form.connectionType"
+              :options="connectionTypes"
+              :disabled="editingId !== null || saving"
+            />
+          </NFormItem>
           <NFormItem label="Name">
             <NInput
               v-model:value="form.name"
@@ -505,14 +709,21 @@ async function handleTestForRow(conn: Connection) {
               :disabled="saving"
             />
           </NFormItem>
-          <NFormItem label="Host">
+          <NFormItem v-if="isNacos" label="Nacos Console endpoint">
+            <NInput
+              v-model:value="form.endpoint"
+              placeholder="https://nacos.example.com"
+              :disabled="saving"
+            />
+          </NFormItem>
+          <NFormItem v-if="!isNacos" label="Host">
             <NInput
               v-model:value="form.host"
               placeholder="e.g. db.example.com"
               :disabled="saving"
             />
           </NFormItem>
-          <NFormItem label="Port (optional)">
+          <NFormItem v-if="!isNacos" label="Port (optional)">
             <NInputNumber
               v-model:value="form.port"
               placeholder="Defaults to 3306"
@@ -525,18 +736,44 @@ async function handleTestForRow(conn: Connection) {
           <NFormItem label="Username">
             <NInput
               v-model:value="form.username"
-              placeholder="Database user"
+              :placeholder="isNacos ? 'Nacos user' : 'Database user'"
               :disabled="saving"
             />
           </NFormItem>
           <NFormItem label="Password env var">
             <NInput
               v-model:value="form.passwordEnv"
-              placeholder="Env var holding the password, e.g. ANALYTICS_DB_PASSWORD"
+              :placeholder="isNacos ? 'e.g. NACOS_PASSWORD' : 'e.g. ANALYTICS_DB_PASSWORD'"
               :disabled="saving"
             />
           </NFormItem>
-          <NFormItem label="Allowed databases">
+          <NFormItem v-if="isNacos" label="Allowed namespaces">
+            <div style="display: grid; gap: 8px; width: 100%">
+              <div>
+                <NButton
+                  size="small"
+                  attr-type="button"
+                  :loading="loadingNamespaces"
+                  :disabled="saving"
+                  @click="loadNamespaceOptions"
+                >
+                  {{ availableNamespaces === null ? "Load namespaces" : "Refresh namespaces" }}
+                </NButton>
+              </div>
+              <NDataTable
+                v-if="namespaceRows.length || availableNamespaces !== null"
+                size="small"
+                :columns="namespaceColumns"
+                :data="namespaceRows"
+                :row-key="(row: NamespaceRow) => row.namespace_id"
+                :checked-row-keys="selectedNamespaceIds"
+                :loading="loadingNamespaces"
+                :max-height="220"
+                @update:checked-row-keys="(keys) => (selectedNamespaceIds = keys.map(String))"
+              />
+            </div>
+          </NFormItem>
+          <NFormItem v-else label="Allowed databases">
             <div style="display: flex; flex-direction: column; gap: 8px; width: 100%">
               <div
                 v-for="(row, index) in databases"
@@ -592,6 +829,7 @@ async function handleTestForRow(conn: Connection) {
               Cancel
             </NButton>
             <NButton
+              v-if="!isNacos"
               attr-type="button"
               :disabled="saving"
               :loading="testing"
@@ -599,7 +837,12 @@ async function handleTestForRow(conn: Connection) {
             >
               Test
             </NButton>
-            <NButton type="primary" attr-type="submit" :loading="saving">
+            <NButton
+              type="primary"
+              attr-type="submit"
+              :loading="saving"
+              :disabled="isNacos && loadingNamespaces"
+            >
               {{ editingId ? "Save changes" : "Create" }}
             </NButton>
           </NSpace>

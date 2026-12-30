@@ -4,9 +4,11 @@ version = "0.1.0"
 description = "A local service that runs SQL through DuckDB"
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography",
     "duckdb==2.0.1",
     "mcp",
     "fastapi",
+    "httpx",
 ]
 
 [project.scripts]
@@ -23,5 +25,4 @@ packages = ["src/duckdb_mcp"]
 dev = [
     "pytest",
     "pytest-asyncio",
-    "httpx",
 ]

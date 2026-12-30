@@ -2,6 +2,7 @@
 
 import re
 import threading
+import uuid
 from typing import Literal
 
 import duckdb
@@ -461,33 +462,78 @@ def ensure_connections_table() -> None:
         "  id TEXT PRIMARY KEY,"
         "  name TEXT NOT NULL UNIQUE,"
         "  username TEXT NOT NULL DEFAULT '',"
-        "  host TEXT NOT NULL,"
-        "  port INTEGER NOT NULL DEFAULT 3306,"
+        "  host TEXT,"
+        "  port INTEGER DEFAULT 3306,"
         "  password_env TEXT NOT NULL,"
-        "  allowed_databases TEXT NOT NULL,"
+        "  allowed_databases TEXT,"
         "  readonly BOOLEAN NOT NULL DEFAULT false,"
         "  prod BOOLEAN NOT NULL DEFAULT false,"
         "  connection_type TEXT NOT NULL DEFAULT 'mysql',"
+        "  endpoint TEXT,"
+        "  endpoint_revision TEXT,"
         "  created_at TIMESTAMP NOT NULL DEFAULT now()"
         ")"
     )
-    # Migration for existing tables from #3 that lack the username column.
-    col_exists = execute(
-        "SELECT COUNT(*) FROM information_schema.columns "
-        "WHERE table_catalog = 'duckdb_mcp' AND table_name = 'connections' "
-        "AND column_name = 'username'"
-    ).fetchone()[0] > 0
-
-    if not col_exists:
+    if not _column_exists("connections", "username"):
         execute(
             "ALTER TABLE duckdb_mcp.connections "
             "ADD COLUMN username TEXT NOT NULL DEFAULT ''"
         )
+    if not _column_exists("connections", "endpoint"):
+        execute("ALTER TABLE duckdb_mcp.connections ADD COLUMN endpoint TEXT")
+    if not _column_exists("connections", "endpoint_revision"):
+        execute("ALTER TABLE duckdb_mcp.connections ADD COLUMN endpoint_revision TEXT")
+    for (column,) in execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_catalog = 'duckdb_mcp' AND table_name = 'connections' "
+        "AND column_name IN ('host', 'port', 'allowed_databases') AND is_nullable = 'NO'"
+    ).fetchall():
+        execute(f"ALTER TABLE duckdb_mcp.connections ALTER COLUMN {column} DROP NOT NULL")
+    execute(
+        "CREATE TABLE IF NOT EXISTS duckdb_mcp.nacos_namespace_selections ("
+        "  connection_id TEXT NOT NULL,"
+        "  namespace_id TEXT NOT NULL,"
+        "  namespace_name TEXT NOT NULL,"
+        "  selection_id TEXT NOT NULL,"
+        "  PRIMARY KEY (connection_id, namespace_id)"
+        ")"
+    )
+
+
+_CONNECTION_SELECT = """
+    SELECT id, name, username, host, port, password_env, allowed_databases,
+           readonly, prod, connection_type, created_at, endpoint, endpoint_revision,
+           (
+               SELECT list(struct_pack(
+                   namespace_id := n.namespace_id,
+                   namespace_name := n.namespace_name,
+                   selection_id := n.selection_id
+               ) ORDER BY n.namespace_id)
+               FROM duckdb_mcp.nacos_namespace_selections n
+               WHERE n.connection_id = c.id
+           )
+    FROM duckdb_mcp.connections c
+"""
 
 
 def _row_to_connection(row) -> dict:
     """Convert a DuckDB row tuple into a connection dict."""
     import json
+
+    if row[9] == "nacos":
+        return {
+            "id": row[0],
+            "name": row[1],
+            "username": row[2],
+            "password_env": row[5],
+            "readonly": row[7],
+            "prod": row[8],
+            "connection_type": row[9],
+            "created_at": row[10],
+            "endpoint": row[11],
+            "endpoint_revision": row[12],
+            "allowed_namespaces": row[13] or [],
+        }
 
     allowed = json.loads(row[6])
     return {
@@ -524,7 +570,6 @@ def create_connection(
 ) -> dict:
     """Insert a new connection row and return it."""
     import json
-    import uuid
 
     conn_id = str(uuid.uuid4())
     allowed_json = json.dumps(allowed_databases)
@@ -536,40 +581,100 @@ def create_connection(
         [conn_id, name, username, host, port, password_env, allowed_json, readonly, prod],
     )
 
-    row = execute(
-        "SELECT id, name, username, host, port, password_env, allowed_databases, "
-        "readonly, prod, connection_type, created_at "
-        "FROM duckdb_mcp.connections WHERE id = ?",
-        [conn_id],
-    ).fetchone()
-
-    return _row_to_connection(row)
+    connection = get_connection_by_id(conn_id)
+    assert connection is not None
+    return connection
 
 
 def list_connections() -> list[dict]:
     """Return all connection rows ordered by created_at DESC."""
-    rows = execute(
-        "SELECT id, name, username, host, port, password_env, allowed_databases, "
-        "readonly, prod, connection_type, created_at "
-        "FROM duckdb_mcp.connections ORDER BY created_at DESC"
-    ).fetchall()
-
+    with _lock:
+        rows = get_connection().execute(_CONNECTION_SELECT + " ORDER BY created_at DESC").fetchall()
     return [_row_to_connection(row) for row in rows]
 
 
 def get_connection_by_id(conn_id: str) -> dict | None:
     """Return a single connection by id, or None."""
-    row = execute(
-        "SELECT id, name, username, host, port, password_env, allowed_databases, "
-        "readonly, prod, connection_type, created_at "
-        "FROM duckdb_mcp.connections WHERE id = ?",
-        [conn_id],
-    ).fetchone()
+    with _lock:
+        return _get_connection_by_id(get_connection(), conn_id)
 
-    if row is None:
-        return None
 
-    return _row_to_connection(row)
+def _get_connection_by_id(db: duckdb.DuckDBPyConnection, conn_id: str) -> dict | None:
+    row = db.execute(_CONNECTION_SELECT + " WHERE id = ?", [conn_id]).fetchone()
+    return _row_to_connection(row) if row is not None else None
+
+
+def save_nacos_connection(
+    name: str,
+    endpoint: str,
+    username: str,
+    password_env: str,
+    readonly: bool,
+    prod: bool,
+    namespaces: dict[str, str],
+    *,
+    previous: dict | None = None,
+) -> dict:
+    """Save connection settings and namespace selections as one catalog change."""
+    conn_id = previous["id"] if previous else str(uuid.uuid4())
+    with _lock:
+        db = get_connection()
+        current = _get_connection_by_id(db, conn_id)
+        if current != previous:
+            raise CatalogError("The connection changed. Reload it and try again.", 409)
+
+        endpoint_revision = str(uuid.uuid4())
+        selections = {}
+        if current:
+            if all(current[key] == value for key, value in (
+                ("endpoint", endpoint), ("username", username), ("password_env", password_env),
+            )):
+                endpoint_revision = current["endpoint_revision"]
+            if current["endpoint"] == endpoint:
+                selections = {row["namespace_id"]: row for row in current["allowed_namespaces"]}
+
+        db.execute("BEGIN TRANSACTION")
+        try:
+            values = [name, endpoint, username, password_env, readonly, prod, endpoint_revision, conn_id]
+            if current is None:
+                db.execute(
+                    "INSERT INTO duckdb_mcp.connections "
+                    "(name, endpoint, username, password_env, readonly, prod, endpoint_revision, id, "
+                    "connection_type, port) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'nacos', NULL)",
+                    values,
+                )
+            else:
+                db.execute(
+                    "UPDATE duckdb_mcp.connections SET name = ?, endpoint = ?, username = ?, "
+                    "password_env = ?, readonly = ?, prod = ?, endpoint_revision = ? WHERE id = ?",
+                    values,
+                )
+                db.execute(
+                    "DELETE FROM duckdb_mcp.nacos_namespace_selections WHERE connection_id = ?",
+                    [conn_id],
+                )
+            if namespaces:
+                db.executemany(
+                    "INSERT INTO duckdb_mcp.nacos_namespace_selections VALUES (?, ?, ?, ?)",
+                    [
+                        (
+                            conn_id, namespace_id, namespace_name,
+                            selections[namespace_id]["selection_id"]
+                            if namespace_id in selections else str(uuid.uuid4()),
+                        )
+                        for namespace_id, namespace_name in namespaces.items()
+                    ],
+                )
+            saved = _get_connection_by_id(db, conn_id)
+            db.execute("COMMIT")
+        except duckdb.ConstraintException:
+            db.execute("ROLLBACK")
+            raise CatalogError("A connection with this name already exists.") from None
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+        assert saved is not None
+        return saved
 
 
 def update_connection(

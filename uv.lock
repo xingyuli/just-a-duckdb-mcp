@@ -256,28 +256,30 @@ name = "duckdb-mcp"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "duckdb" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "mcp" },
 ]
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography" },
     { name = "duckdb", specifier = "==2.0.1" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "mcp" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
 ]
