@@ -12,9 +12,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from duckdb_mcp import catalog
+from duckdb_mcp import catalog, tools
 from duckdb_mcp.api import create_api_router
-from duckdb_mcp.tools import mcp_app
+from duckdb_mcp.connections import database
 
 _PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
@@ -89,13 +89,19 @@ def main(argv: list[str] | None = None) -> None:
     active_sessions: set[str] = set()
 
     # --- Wire wait state into modules ------------------------------------------
-    import duckdb_mcp.tools as tools_module
+    tools.wait_registry = wait_registry
+    tools.wait_results = wait_results
 
-    tools_module.wait_registry = wait_registry
-    tools_module.wait_results = wait_results
-
-    # --- API router ------------------------------------------------------------
-    api_router = create_api_router(ui_password, active_sessions, wait_registry, wait_results)
+    # --- Built-in connection packages -----------------------------------------
+    mcp_app = tools.create_mcp_server({"database": database.describe_resources})
+    database.register_tools(mcp_app)
+    api_router = create_api_router(
+        ui_password,
+        active_sessions,
+        wait_registry,
+        wait_results,
+        execute_approved=database.execute_approved_script,
+    )
 
     # --- FastAPI app with MCP lifespan -----------------------------------------
     @asynccontextmanager

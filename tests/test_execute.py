@@ -16,8 +16,7 @@ from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
 from duckdb_mcp.api import create_api_router
-from duckdb_mcp.tools import mcp_app
-from mcp_test_support import bearer_context
+from mcp_test_support import bearer_context, mcp_app
 
 
 # ---------------------------------------------------------------------------
@@ -98,7 +97,7 @@ def _call_execute_tool(
     tools_module.wait_registry = wait_registry
     tools_module.wait_results = wait_results
 
-    from duckdb_mcp.tools import execute as execute_tool
+    from duckdb_mcp.connections.database import execute as execute_tool
 
     return asyncio.run(execute_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token)))
 
@@ -126,79 +125,79 @@ class TestStatementClassification:
     """Statement analysis classifies read, admin, and write statements."""
 
     def test_select_is_read(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("SELECT * FROM t") == "read"
 
     def test_explain_is_read(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("EXPLAIN SELECT 1") == "read"
 
     def test_show_is_read(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("SHOW TABLES") == "read"
 
     def test_describe_is_read(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("DESCRIBE t") == "read"
 
     def test_from_is_read(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("FROM t") == "read"
 
     def test_insert_is_write(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("INSERT INTO test_conn.testdb.t VALUES (1)") == "write"
 
     def test_update_is_write(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("UPDATE t SET x = 1") == "write"
 
     def test_delete_is_write(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("DELETE FROM t") == "write"
 
     def test_create_table_is_write(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("CREATE TABLE t (a INTEGER)") == "write"
 
     def test_drop_is_write(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("DROP TABLE t") == "write"
 
     def test_attach_is_admin(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("ATTACH 'db' AS other") == "admin"
 
     def test_detach_is_admin(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("DETACH other") == "admin"
 
     def test_copy_is_admin(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("COPY t TO 'file.csv'") == "admin"
 
     def test_pragma_is_admin(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("PRAGMA version") == "admin"
 
     def test_set_is_admin(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("SET memory_limit = '1GB'") == "admin"
 
     def test_call_is_admin(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("CALL my_func()") == "admin"
 
     def test_create_secret_is_admin(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("CREATE SECRET s (TYPE mysql)") == "admin"
 
     def test_install_is_admin(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("INSTALL httpfs") == "admin"
 
     def test_load_is_admin(self):
-        from duckdb_mcp.tools import _classify_statement
+        from duckdb_mcp.connections.database.sql import _classify_statement
         assert _classify_statement("LOAD httpfs") == "admin"
 
 
@@ -348,7 +347,7 @@ class TestExecuteApprove:
             assert scripts[0]["sql"] == "CREATE TABLE test_conn.testdb.t (a INTEGER); INSERT INTO test_conn.testdb.t VALUES (42); SELECT * FROM test_conn.testdb.t"
 
             # Approve the script — mock run_execute to avoid needing real MySQL.
-            with patch("duckdb_mcp.api.run_execute") as mock_run:
+            with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
                 mock_run.return_value = {"rows": [[42]], "truncated": False}
                 resp = client.post(
                     f"/api/scripts/{script_id}/approve",
@@ -413,7 +412,7 @@ class TestExecuteApprove:
             scripts = catalog.list_scripts()
             script_id = scripts[0]["id"]
 
-            with patch("duckdb_mcp.api.run_execute") as mock_run:
+            with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
                 mock_run.return_value = {}
                 resp = client.post(
                     f"/api/scripts/{script_id}/approve",
@@ -471,7 +470,7 @@ class TestExecuteApprove:
             # Verify stored sql is the original text.
             assert scripts[0]["sql"] == original_sql
 
-            with patch("duckdb_mcp.api.run_execute") as mock_run:
+            with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
                 mock_run.return_value = {"rows": [[7]], "truncated": False}
                 resp = client.post(
                     f"/api/scripts/{script_id}/approve",
@@ -890,7 +889,7 @@ class TestConcurrentQueryAndExecute:
                 )
 
             def do_query():
-                from duckdb_mcp.run import run_query
+                from duckdb_mcp.connections.database.sql import run_query
                 query_result_holder["result"] = run_query("SELECT 42 AS n", [])
 
             t_exec = threading.Thread(target=do_execute)
@@ -912,7 +911,7 @@ class TestConcurrentQueryAndExecute:
             client = TestClient(app)
             cookie = _login(client, pw)
 
-            with patch("duckdb_mcp.api.run_execute") as mock_run:
+            with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
                 mock_run.return_value = {}
                 client.post(
                     f"/api/scripts/{script_id}/approve",
@@ -987,7 +986,7 @@ class TestRunExecute:
 
     def test_last_statement_rows_returned(self):
         """Only the last statement's rows are returned."""
-        from duckdb_mcp.run import run_execute
+        from duckdb_mcp.connections.database.sql import run_execute
 
         result = run_execute(
             "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1), (2); SELECT * FROM t",
@@ -999,7 +998,7 @@ class TestRunExecute:
 
     def test_no_rows_when_last_is_write(self):
         """When the last statement is a DDL that produces no rows, no rows are returned."""
-        from duckdb_mcp.run import run_execute
+        from duckdb_mcp.connections.database.sql import run_execute
 
         result = run_execute(
             "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1); DROP TABLE t",
@@ -1009,7 +1008,7 @@ class TestRunExecute:
 
     def test_row_cap_at_1000(self):
         """Rows from the last statement are capped at 1000."""
-        from duckdb_mcp.run import run_execute
+        from duckdb_mcp.connections.database.sql import run_execute
 
         result = run_execute(
             "SELECT * FROM generate_series(1, 1500)",
@@ -1020,7 +1019,7 @@ class TestRunExecute:
 
     def test_later_failure_does_not_roll_back(self):
         """A later failing statement does not undo earlier statements."""
-        from duckdb_mcp.run import run_execute
+        from duckdb_mcp.connections.database.sql import run_execute
 
         # First statement creates a table, second fails.
         try:

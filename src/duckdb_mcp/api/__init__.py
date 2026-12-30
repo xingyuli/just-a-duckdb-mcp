@@ -1,8 +1,8 @@
 """JSON API adapter — checks the browser cookie."""
 
-import os
 import secrets
 import threading
+from collections.abc import Callable
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.routing import iter_route_contexts
@@ -10,7 +10,15 @@ from pydantic import BaseModel
 from starlette.routing import Mount
 
 from duckdb_mcp import catalog
-from duckdb_mcp.run import run_execute
+from duckdb_mcp.connections.database.settings import (
+    CreateConnectionRequest,
+    UpdateConnectionRequest,
+    stored_allowed_databases,
+)
+from duckdb_mcp.connections.database.sql import (
+    execute_approved_script,
+    test_connection as test_database_connection,
+)
 
 
 class LoginRequest(BaseModel):
@@ -34,57 +42,11 @@ class UpdateProjectRequest(BaseModel):
     path: str
 
 
-class CreateConnectionRequest(BaseModel):
-    name: str
-    username: str = ""
-    host: str
-    port: int | None = None
-    password_env: str
-    allowed_databases: list[str]
-    default_schema: str | None = None
-    readonly: bool = False
-    prod: bool = False
-
-
-class UpdateConnectionRequest(BaseModel):
-    name: str | None = None
-    username: str | None = None
-    host: str | None = None
-    port: int | None = None
-    password_env: str | None = None
-    allowed_databases: list[str] | None = None
-    default_schema: str | None = None
-    readonly: bool | None = None
-    prod: bool | None = None
-
-
 def _stored_allowed_databases(names: list[str], default_schema: str | None) -> list[str]:
-    """Validate names and return storage order: Default schema, then the rest sorted."""
-    if not names:
-        raise HTTPException(
-            status_code=400, detail="At least one allowed database is required."
-        )
-    seen: set[str] = set()
-    for db in names:
-        if not catalog.is_plain_identifier(db):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Database name '{db}' must be a plain identifier: "
-                "a letter or underscore, then letters, digits, or underscores.",
-            )
-        if db in seen:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Allowed database '{db}' is repeated.",
-            )
-        seen.add(db)
-    if not isinstance(default_schema, str) or default_schema not in seen:
-        raise HTTPException(
-            status_code=400,
-            detail="Default must be one of the allowed databases.",
-        )
-    rest = sorted(name for name in names if name != default_schema)
-    return [default_schema, *rest]
+    try:
+        return stored_allowed_databases(names, default_schema)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def create_api_router(
@@ -92,6 +54,8 @@ def create_api_router(
     active_sessions: set[str],
     wait_registry: dict[str, threading.Event] | None = None,
     wait_results: dict[str, dict] | None = None,
+    *,
+    execute_approved: Callable[[dict], dict] = execute_approved_script,
 ) -> APIRouter:
     """Create the ``/api`` router wired to the login password and session store."""
 
@@ -373,18 +337,11 @@ def create_api_router(
             "readonly": body.readonly,
         }
 
-        # Try to connect
-        from duckdb_mcp.run import _attach_connections
-        import duckdb
-
-        db = duckdb.connect(":memory:")
         try:
-            _attach_connections(db, [temp_conn])
-            return {"ok": True}
+            test_database_connection(temp_conn)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        finally:
-            db.close()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True}
 
     @router.patch("/connections/{conn_id}")
     async def update_connection(
@@ -477,35 +434,8 @@ def create_api_router(
                 detail=f"Script is in state {script['state']}, not WAIT_FOR_APPROVAL",
             )
 
-        # Reload connection rows from catalog (live values).
-        connections: list[dict] = []
-        for cid in script["connection_ids"]:
-            conn = catalog.get_connection_by_id(cid)
-            if conn is None:
-                reason = f"Connection {cid} not found"
-                catalog.update_script_state(script_id, "FAILED", reason=reason)
-                event = wait_registry.pop(script_id, None)
-                if event:
-                    event.set()
-                return {"state": "FAILED", "error": reason}
-
-            # Check password_env is set in environment.
-            if conn["password_env"] not in os.environ:
-                reason = (
-                    f"Password environment variable {conn['password_env']} "
-                    f"is not set"
-                )
-                catalog.update_script_state(script_id, "FAILED", reason=reason)
-                event = wait_registry.pop(script_id, None)
-                if event:
-                    event.set()
-                return {"state": "FAILED", "error": reason}
-
-            connections.append(conn)
-
-        # Run the stored SQL unchanged.
         try:
-            result = run_execute(script["sql"], connections)
+            result = execute_approved(script)
         except Exception as exc:
             reason = str(exc)
             catalog.update_script_state(script_id, "FAILED", reason=reason)

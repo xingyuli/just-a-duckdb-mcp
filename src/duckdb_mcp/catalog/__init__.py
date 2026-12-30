@@ -506,6 +506,12 @@ def _row_to_connection(row) -> dict:
     }
 
 
+def connection_type(connection: dict) -> str:
+    """Resolve the connection package for a catalog row."""
+    stored_type = connection["connection_type"]
+    return "database" if stored_type == "mysql" else stored_type
+
+
 def create_connection(
     name: str,
     host: str,

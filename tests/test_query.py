@@ -10,7 +10,7 @@ import duckdb
 import pytest
 
 from duckdb_mcp import catalog
-from duckdb_mcp.run import (
+from duckdb_mcp.connections.database.sql import (
     _extract_connection_names,
     _run_and_cap,
     _wrap_sql,
@@ -36,7 +36,7 @@ def _setup_catalog(db_path: str) -> str:
 
 def _call_query_tool(sql: str, connection_ids: list[str], token: str) -> dict:
     """Run the async ``query`` MCP tool synchronously."""
-    from duckdb_mcp.tools import query as query_tool
+    from duckdb_mcp.connections.database import query as query_tool
 
     return asyncio.run(query_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token)))
 

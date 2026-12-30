@@ -102,7 +102,7 @@ def _call_execute_tool(
     tools_module.wait_registry = wait_registry
     tools_module.wait_results = wait_results
 
-    from duckdb_mcp.tools import execute as execute_tool
+    from duckdb_mcp.connections.database import execute as execute_tool
 
     return asyncio.run(
         execute_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token))
@@ -387,7 +387,7 @@ class TestNotAllReadOnlySucceeds:
         from unittest.mock import patch
 
         from duckdb_mcp.api import create_api_router
-        from duckdb_mcp.tools import mcp_app
+        from mcp_test_support import mcp_app
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
@@ -472,7 +472,7 @@ class TestNotAllReadOnlySucceeds:
             assert cookie is not None
 
             script_id = scripts[0]["id"]
-            with patch("duckdb_mcp.api.run_execute") as mock_run:
+            with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
                 mock_run.return_value = {}
                 resp = client.post(
                     f"/api/scripts/{script_id}/approve",

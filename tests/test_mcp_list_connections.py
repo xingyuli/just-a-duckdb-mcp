@@ -1,9 +1,10 @@
 """Tests for ticket #4 — Agent lists connections via MCP tool."""
 
-import asyncio
 import json
 import secrets
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +12,9 @@ from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
 from duckdb_mcp.app import main
+from duckdb_mcp.connections import database
+from duckdb_mcp.connections.database import sql as database_sql
+from duckdb_mcp.tools import list_connections
 from mcp_test_support import bearer_context
 
 
@@ -37,10 +41,38 @@ def _create_connection(name: str = "my_conn", username: str = "root"):
 
 
 def _call_tool(token: str) -> list[dict]:
-    """Run the async ``list_connections`` MCP tool synchronously."""
-    from duckdb_mcp.tools import list_connections as list_connections_tool
+    return list_connections(bearer_context(token), {"database": database.describe_resources})
 
-    return asyncio.run(list_connections_tool(ctx=bearer_context(token)))
+
+def _mcp_session(client, token):
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Authorization": f"Bearer {token}",
+    }
+    initialized = client.post("/mcp", headers=headers, json={
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        },
+    })
+    assert initialized.status_code == 200
+    headers["Mcp-Session-Id"] = initialized.headers["Mcp-Session-Id"]
+    headers["Mcp-Protocol-Version"] = "2025-06-18"
+    client.post("/mcp", headers=headers, json={
+        "jsonrpc": "2.0", "method": "notifications/initialized",
+    }).raise_for_status()
+    return headers
+
+
+def _rpc(client, headers, request_id, method, params):
+    response = client.post("/mcp", headers=headers, json={
+        "jsonrpc": "2.0", "id": request_id, "method": method,
+        "params": params,
+    })
+    assert response.status_code == 200
+    data = next(line[6:] for line in response.text.splitlines() if line.startswith("data: "))
+    return json.loads(data)["result"]
 
 
 # ---------------------------------------------------------------------------
@@ -52,27 +84,30 @@ class TestMCPListConnections:
     """The MCP list_connections tool returns the expected fields and omits secrets."""
 
     def test_field_list(self):
-        """The tool returns only id, name, allowed_databases, readonly, prod, username, host."""
+        """A saved MySQL connection appears as a database with MySQL resource scope."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog(db_path)
-            _create_connection()
+            connection = _create_connection()
 
             result = _call_tool(secret)
 
-            assert len(result) == 1
-            entry = result[0]
-            allowed_keys = {"id", "name", "allowed_databases", "readonly", "prod", "username", "host"}
-            assert set(entry.keys()) == allowed_keys, (
-                f"Expected keys {allowed_keys}, got {set(entry.keys())}"
-            )
+            assert result == [{
+                "id": connection["id"],
+                "name": connection["name"],
+                "connection_type": "database",
+                "engine": "mysql",
+                "allowed_databases": ["mydb"],
+                "readonly": False,
+                "prod": False,
+            }]
 
     def test_allowed_databases_are_strict_order_without_default_schema(self):
         """The tool sorts allowed databases and omits default_schema."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog(db_path)
-            catalog.create_connection(
+            connection = catalog.create_connection(
                 name="qimiolab",
                 host="db.example.com",
                 port=3306,
@@ -97,9 +132,10 @@ class TestMCPListConnections:
                 "qimiolab_uc_prod",
             ]
             assert "default_schema" not in entry
+            assert catalog.get_connection_by_id(connection["id"])["default_schema"] == "qimiolab_uc_prod"
 
     def test_omits_password_fields(self):
-        """The tool result does NOT contain password_env, password, or port."""
+        """The tool result excludes login and endpoint settings."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog(db_path)
@@ -112,9 +148,11 @@ class TestMCPListConnections:
             assert "password_env" not in entry
             assert "password" not in entry
             assert "port" not in entry
+            assert "username" not in entry
+            assert "host" not in entry
 
     def test_omits_internal_fields(self):
-        """The tool result does NOT contain connection_type, created_at, or default_schema."""
+        """Discovery omits the catalog timestamp and does not expose the engine default."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog(db_path)
@@ -124,7 +162,6 @@ class TestMCPListConnections:
 
             assert len(result) == 1
             entry = result[0]
-            assert "connection_type" not in entry
             assert "created_at" not in entry
             assert "default_schema" not in entry
 
@@ -173,51 +210,39 @@ class TestMCPListConnectionsAuth:
 
         def verify(app, **kwargs):
             secret = catalog.create_token("test-token")["secret"]
+            project = catalog.create_project("/work/project")
+            project_secret = catalog.create_token("project-token", project["id"])["secret"]
             _create_connection()
             with TestClient(app, base_url="http://127.0.0.1:8000", follow_redirects=False) as client:
-                headers = {
-                    "Accept": "application/json, text/event-stream",
-                    "Authorization": f"Bearer {secret}",
-                }
-                url = "/mcp"
-                initialized = client.post(url, headers=headers, json={
-                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-06-18", "capabilities": {},
-                        "clientInfo": {"name": "test", "version": "1"},
-                    },
-                })
-                assert initialized.status_code == 200
-                headers["Mcp-Session-Id"] = initialized.headers["Mcp-Session-Id"]
-                headers["Mcp-Protocol-Version"] = "2025-06-18"
-                client.post(url, headers=headers, json={
-                    "jsonrpc": "2.0", "method": "notifications/initialized",
-                }).raise_for_status()
+                headers = _mcp_session(client, secret)
+                project_headers = _mcp_session(client, project_secret)
 
                 def rpc(request_id, method, params):
-                    response = client.post(url, headers=headers, json={
-                        "jsonrpc": "2.0", "id": request_id, "method": method,
-                        "params": params,
-                    })
-                    assert response.status_code == 200
-                    data = next(line[6:] for line in response.text.splitlines() if line.startswith("data: "))
-                    return json.loads(data)["result"]
+                    return _rpc(client, headers, request_id, method, params)
 
-                result = rpc(2, "tools/call", {"name": "list_connections", "arguments": {}})
+                tools = rpc(2, "tools/list", {})["tools"]
+                assert tools == _rpc(client, project_headers, 2, "tools/list", {})["tools"]
+
+                result = rpc(3, "tools/call", {"name": "list_connections", "arguments": {}})
                 assert not result.get("isError"), result
                 assert "my_conn" in json.dumps(result)
 
                 headers["Authorization"] = "Bearer invalid-token"
-                assert rpc(3, "tools/call", {"name": "list_connections", "arguments": {}})["isError"]
+                assert rpc(4, "tools/call", {"name": "list_connections", "arguments": {}})["isError"]
 
                 del headers["Authorization"]
                 calls = [
                     ("list_connections", {}),
                     ("query", {"sql": "SELECT 1", "connection_ids": []}),
                     ("execute", {"sql": "UPDATE example SET value = 1", "connection_ids": []}),
+                    ("database_read", {"request": {"sql": "SELECT 1"}, "connection_ids": ["saved"]}),
+                    ("database_propose_change", {
+                        "request": {"sql": "UPDATE example SET value = 1"},
+                        "connection_ids": ["saved"],
+                    }),
                 ]
                 with patch.object(catalog, "validate_bearer_token", wraps=catalog.validate_bearer_token) as validate:
-                    for request_id, (name, arguments) in enumerate(calls, start=4):
+                    for request_id, (name, arguments) in enumerate(calls, start=5):
                         result = rpc(request_id, "tools/call", {
                             "name": name,
                             "arguments": {**arguments, "token": secret},
@@ -225,9 +250,29 @@ class TestMCPListConnectionsAuth:
                         assert result["isError"]
                     validate.assert_not_called()
 
-                tools = rpc(7, "tools/list", {})["tools"]
                 assert {tool["name"] for tool in tools} == {name for name, _ in calls}
                 assert all("token" not in tool["inputSchema"]["properties"] for tool in tools)
+                by_name = {tool["name"]: tool for tool in tools}
+                for name in ("query", "execute"):
+                    assert set(by_name[name]["inputSchema"]["required"]) == {"connection_ids", "sql"}
+                assert "immediately" in by_name["database_read"]["description"]
+                assert "wait for human review" in by_name["database_propose_change"]["description"]
+                schemas = [
+                    by_name[name]["inputSchema"]
+                    for name in ("database_read", "database_propose_change")
+                ]
+                assert schemas[0] != schemas[1]
+                for schema in schemas:
+                    assert set(schema["required"]) == {"connection_ids", "request"}
+                    connection_ids = schema["properties"]["connection_ids"]
+                    assert connection_ids["minItems"] == 1
+                    assert connection_ids["items"]["type"] == "string"
+                    assert "list_connections" in connection_ids["description"]
+                    request_type = schema["properties"]["request"]["$ref"].rsplit("/", 1)[-1]
+                    request_schema = schema["$defs"][request_type]
+                    assert request_schema["required"] == ["sql"]
+                    assert request_schema["properties"]["sql"]["type"] == "string"
+                    assert request_schema["properties"]["sql"]["description"]
 
         monkeypatch.setattr("uvicorn.run", verify)
         main(
@@ -306,3 +351,128 @@ class TestMCPListConnectionsAuth:
             # After a successful call, last_used_at should be set.
             tokens = catalog.list_tokens()
             assert tokens[0]["last_used_at"] is not None
+
+
+def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
+    monkeypatch.setenv("UI_PASSWORD", "fixture")
+    monkeypatch.setenv("DB_PASSWORD", "mysql-fixture-password")
+    attached_connections = []
+
+    def attach_fixture(db, connections):
+        assert len(connections) == 1
+        attached_connections.append(connections[0])
+        db.execute("ATTACH ':memory:' AS saved_mysql")
+        db.execute("CREATE SCHEMA saved_mysql.orders")
+        db.execute(
+            "CREATE TABLE saved_mysql.orders.items AS "
+            "SELECT range AS id, 0 AS quantity FROM range(1002)"
+        )
+
+    monkeypatch.setattr(database_sql, "_attach_connections", attach_fixture)
+
+    def verify(app, **kwargs):
+        token = catalog.create_token("test-token")
+        saved = catalog.create_connection(
+            name="saved_mysql",
+            host="mysql.example.test",
+            port=3306,
+            password_env="DB_PASSWORD",
+            allowed_databases=["orders", "billing"],
+            username="mysql_user",
+            prod=True,
+        )
+        other = _create_connection(name="other")
+        catalog.execute(
+            "UPDATE duckdb_mcp.connections SET connection_type = 'nacos' WHERE id = ?",
+            [other["id"]],
+        )
+
+        read_sql = "SELECT id FROM saved_mysql.orders.items ORDER BY id"
+        change_sql = (
+            "UPDATE saved_mysql.orders.items SET quantity = 3 WHERE id = 7;\n"
+            "SELECT quantity FROM saved_mysql.orders.items WHERE id = 7"
+        )
+
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            headers = _mcp_session(client, token["secret"])
+
+            def call(request_id, name, connection_id, sql):
+                return _rpc(client, headers, request_id, "tools/call", {
+                    "name": name,
+                    "arguments": {"connection_ids": [connection_id], "request": {"sql": sql}},
+                })
+
+            for request_id, (name, sql) in enumerate([
+                ("database_read", read_sql),
+                ("database_propose_change", change_sql),
+            ], start=2):
+                result = call(request_id, name, other["id"], sql)
+                assert result["isError"]
+                assert "is not a database connection" in result["content"][0]["text"]
+            assert attached_connections == []
+
+            result = call(4, "database_read", saved["id"], f"{read_sql}; {read_sql}")
+            assert result["isError"]
+            assert "single SQL statement" in result["content"][0]["text"]
+            result = call(5, "database_read", saved["id"], change_sql.split(";")[0])
+            assert result["isError"]
+            assert "Only read statements" in result["content"][0]["text"]
+
+            result = call(6, "database_read", saved["id"], read_sql)
+            assert not result.get("isError"), result
+            assert result["structuredContent"] == {
+                "rows": [[number] for number in range(1000)],
+                "truncated": True,
+                "sql": f"SELECT * FROM ({read_sql}) AS _cap LIMIT 1001",
+            }
+            assert catalog.list_scripts() == []
+
+            client.post("/api/login", json={"password": "fixture"}).raise_for_status()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(
+                    call, 7, "database_propose_change", saved["id"], change_sql
+                )
+                try:
+                    deadline = time.monotonic() + 5
+                    scripts = []
+                    while not scripts and not pending.done() and time.monotonic() < deadline:
+                        scripts = client.get("/api/scripts").raise_for_status().json()
+                        if not scripts:
+                            time.sleep(0.02)
+                    assert len(scripts) == 1
+                    script = scripts[0]
+                    assert script["state"] == "WAIT_FOR_APPROVAL"
+                    assert script["sql"] == change_sql
+                    assert script["connection_ids"] == [saved["id"]]
+                    assert script["prod_involved"] is True
+                    assert catalog.get_script(script["id"])["token_id"] == token["id"]
+                    assert not pending.done()
+
+                    approval = client.post(f"/api/scripts/{script['id']}/approve")
+                    assert approval.raise_for_status().json() == {
+                        "state": "APPROVED", "rows": [[3]], "truncated": False,
+                    }
+                    result = pending.result(timeout=5)
+                    assert not result.get("isError"), result
+                    assert result["structuredContent"] == approval.json()
+                    history = client.get("/api/scripts").raise_for_status().json()
+                    assert history[0]["state"] == "APPROVED"
+                    assert history[0]["sql"] == change_sql
+                    assert history[0]["executed_sql"] == change_sql
+                finally:
+                    for script in catalog.list_scripts():
+                        if script["state"] == "WAIT_FOR_APPROVAL":
+                            client.post(f"/api/scripts/{script['id']}/reject", json={})
+
+        assert [connection["id"] for connection in attached_connections] == [saved["id"]] * 2
+        assert [database_sql._schema_names(connection) for connection in attached_connections] == [
+            ["orders", "billing"],
+            ["orders", "billing"],
+        ]
+
+    monkeypatch.setattr("uvicorn.run", verify)
+    main([
+        "--catalog", str(tmp_path / "test.duckdb"),
+        "--theme", "pebble",
+        "--profile", "debug",
+    ])

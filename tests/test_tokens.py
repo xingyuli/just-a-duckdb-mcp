@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
 from duckdb_mcp.api import create_api_router
-from duckdb_mcp.tools import mcp_app
+from mcp_test_support import mcp_app
 
 
 # ---------------------------------------------------------------------------

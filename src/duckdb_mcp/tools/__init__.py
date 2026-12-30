@@ -1,48 +1,19 @@
-"""MCP tools package — holds ``list_connections``, ``query``, and ``execute``."""
+"""Shared MCP authentication, discovery, and write-script approval wait."""
 
 import asyncio
 import threading
+from collections.abc import Callable, Mapping
 
 from mcp.server.mcpserver import Context, MCPServer
 
 from duckdb_mcp import catalog
 
-mcp_app = MCPServer("duckdb-mcp")
-
 # Set at startup by app.py before any tool is called.
 wait_registry: dict[str, threading.Event] = {}
 wait_results: dict[str, dict] = {}
 
-# Statement types for execute analysis (#6).
-_ADMIN_TYPES = frozenset({
-    "ATTACH", "DETACH", "COPY", "COPY_DATABASE", "IMPORT_DATABASE",
-    "CONNECT", "PRAGMA", "SET", "CALL",
-    "INSTALL", "LOAD", "EXPORT",
-})
 
-
-def _classify_statement(sql: str) -> str:
-    """Classify a single SQL statement as 'read', 'admin', or 'write'."""
-    stripped = sql.strip()
-    upper = stripped.upper()
-
-    if upper.startswith("CREATE SECRET"):
-        return "admin"
-    if upper.startswith("COPY_DATABASE"):
-        return "admin"
-    if upper.startswith("IMPORT_DATABASE"):
-        return "admin"
-
-    first_word = stripped.split()[0].upper() if stripped else ""
-
-    if first_word in ("SELECT", "EXPLAIN", "SHOW", "DESCRIBE", "FROM"):
-        return "read"
-    if first_word in _ADMIN_TYPES:
-        return "admin"
-    return "write"
-
-
-def _require_token(ctx: Context) -> str:
+def require_token(ctx: Context) -> str:
     headers = ctx.headers or {}
     scheme, _, credential = headers.get("authorization", "").partition(" ")
     token = credential.strip() if scheme.lower() == "bearer" else ""
@@ -53,186 +24,55 @@ def _require_token(ctx: Context) -> str:
     return token_id
 
 
-@mcp_app.tool()
-async def list_connections(ctx: Context) -> list[dict]:
-    """List every saved connection (id, name, allowed_databases, readonly, prod, username, host).
+def list_connections(
+    ctx: Context, connection_resources: Mapping[str, Callable[[dict], dict]]
+) -> list[dict]:
+    require_token(ctx)
 
-    ``allowed_databases`` is in case-sensitive alphanumeric order.
-    Requires a valid MCP bearer token in the HTTP Authorization header.
-    Password fields and the internal duckdb_mcp connection are omitted.
-    """
-    _require_token(ctx)
-
-    connections = catalog.list_connections()
-    return [
-        {
-            "id": c["id"],
-            "name": c["name"],
-            "allowed_databases": c["allowed_databases"],
-            "readonly": c["readonly"],
-            "prod": c["prod"],
-            "username": c["username"],
-            "host": c["host"],
-        }
-        for c in connections
-        if c["name"] != "duckdb_mcp"
-    ]
+    entries = []
+    for connection in catalog.list_connections():
+        if connection["name"] == catalog.CATALOG_DB_NAME:
+            continue
+        connection_type = catalog.connection_type(connection)
+        describe_resources = connection_resources.get(connection_type)
+        if describe_resources is None:
+            continue
+        entries.append({
+            "id": connection["id"],
+            "name": connection["name"],
+            "connection_type": connection_type,
+            "readonly": connection["readonly"],
+            "prod": connection["prod"],
+            **describe_resources(connection),
+        })
+    return entries
 
 
-@mcp_app.tool()
-async def query(sql: str, connection_ids: list[str], ctx: Context) -> dict:
-    """Run a read-only SQL query against named connections.
+def create_mcp_server(
+    connection_resources: Mapping[str, Callable[[dict], dict]],
+) -> MCPServer:
+    server = MCPServer("duckdb-mcp")
 
-    Opens a fresh in-memory DuckDB, attaches the requested connections,
-    runs *sql* with a 1001-row cap, and closes the database.
+    @server.tool(name="list_connections")
+    async def discover_connections(ctx: Context) -> list[dict]:
+        """List saved connection IDs, names, types, resource scopes, and flags.
 
-    Requires a valid MCP bearer token in the HTTP Authorization header.
-    Only read statements (SELECT, EXPLAIN, SHOW, DESCRIBE, FROM) are
-    supported — enforcement is added in a later ticket (#7).
+        Use the connection type to choose a tool. Requires a valid MCP bearer token.
+        """
+        return list_connections(ctx, connection_resources)
 
-    Returns ``{rows, truncated, sql}`` with at most 1000 rows.
-    """
-    import duckdb as duckdb_module
-    import re
-
-    from duckdb_mcp.run import _extract_connection_names, run_query
-
-    _require_token(ctx)
-
-    # Load every requested connection from the catalog.
-    connections: list[dict] = []
-    for cid in connection_ids:
-        conn = catalog.get_connection_by_id(cid)
-        if conn is None:
-            raise ValueError(f"Connection {cid} not found")
-        connections.append(conn)
-
-    # --- Validation (ticket #7) ---
-
-    # 1. Multi-statement check.
-    raw_statements = duckdb_module.extract_statements(sql)
-    statements = [s.query for s in raw_statements]
-    if len(statements) > 1:
-        raise ValueError("Only a single SQL statement is allowed in query")
-
-    # 2. Admin statement check.
-    for stmt in statements:
-        if _classify_statement(stmt) == "admin":
-            raise ValueError("Admin statements are not allowed in query")
-
-    # 3. mysql_query / mysql_execute check.
-    for forbidden in ("mysql_query", "mysql_execute"):
-        if re.search(r"\b" + forbidden + r"\b", sql, re.IGNORECASE):
-            raise ValueError(f"Use of {forbidden} is not allowed in query")
-
-    # 4. Connection name verification.
-    if not connection_ids:
-        raise ValueError("At least one connection_id is required")
-
-    names = _extract_connection_names(sql)
-    connection_names = {c["name"] for c in connections}
-
-    if names or connection_names:
-        sql_names = set(names)
-        if sql_names != connection_names:
-            raise ValueError(
-                "Connection names in SQL must match the connection ids provided"
-            )
-
-    return run_query(sql, connections)
+    return server
 
 
-@mcp_app.tool()
-async def execute(sql: str, connection_ids: list[str], ctx: Context) -> dict:
-    """Submit a write script for approval.
-
-    The script is stored as WAIT_FOR_APPROVAL and the call blocks until a
-    human approves, rejects, or ignores it via the web UI.
-
-    Requires a valid MCP bearer token in the HTTP Authorization header.
-    """
-    import duckdb as duckdb_module
-
-    token_id = _require_token(ctx)
-
-    if not connection_ids:
-        raise ValueError("At least one connection_id is required")
-
-    # Load every requested connection from the catalog.
-    connections: list[dict] = []
-    for cid in connection_ids:
-        conn = catalog.get_connection_by_id(cid)
-        if conn is None:
-            raise ValueError(f"Connection {cid} not found")
-        connections.append(conn)
-
-    # Determine prod_involved.
-    prod_involved = any(c.get("prod", False) for c in connections)
-
-    # Analyze statements.
-    raw_statements = duckdb_module.extract_statements(sql)
-    statements = [s.query for s in raw_statements]
-    if not statements:
-        raise ValueError("No SQL statements found")
-
-    has_read = True
-    has_admin = False
-    for stmt in statements:
-        kind = _classify_statement(stmt)
-        if kind != "read":
-            has_read = False
-        if kind == "admin":
-            has_admin = True
-            break
-
-    if has_read:
-        raise ValueError(
-            "Script contains only read statements. "
-            "Use the query tool for reads."
-        )
-    if has_admin:
-        raise ValueError(
-            "Script contains admin statements which are not supported in execute."
-        )
-
-    # --- Validation (ticket #8) ---
-
-    # 1. mysql_query / mysql_execute check.
-    import re
-
-    for forbidden in ("mysql_query", "mysql_execute"):
-        if re.search(r"\b" + forbidden + r"\b", sql, re.IGNORECASE):
-            raise ValueError(f"Use of {forbidden} is not allowed in execute")
-
-    # 2. Connection name verification.
-    from duckdb_mcp.run import _extract_connection_names
-
-    all_names: set[str] = set()
-    for stmt in statements:
-        all_names.update(_extract_connection_names(stmt))
-
-    connection_names = {c["name"] for c in connections}
-
-    if all_names:
-        if all_names != connection_names:
-            raise ValueError(
-                "Connection names in SQL must match the connection ids provided"
-            )
-
-    # 3. All read-only check — all connections are readonly but the script
-    #    contains at least one non-read statement (pure reads are already
-    #    rejected above).
-    if all(c.get("readonly", False) for c in connections):
-        raise ValueError(
-            "All connections are read-only. "
-            "Writes cannot be sent to read-only connections."
-        )
-
+async def submit_script(
+    connection_ids: list[str], sql: str, prod_involved: bool, token_id: str
+) -> dict:
+    """Store a validated script and wait for the Web UI decision and result."""
     # Create script row in catalog.
     script = catalog.create_script(connection_ids, sql, prod_involved, token_id=token_id)
     script_id = script["id"]
 
-    # Create asyncio.Event and wait.
+    # Register the event and wait for a Web UI decision.
     event = threading.Event()
     wait_registry[script_id] = event
 
