@@ -1,6 +1,6 @@
 # Issue tracker: GitHub
 
-Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all operations.
+Work items for this repo live as GitHub issues. Initial [accepted feature requests](../specs/README.md) live in the repository, and their implementation tickets link to them. Use the `gh` CLI for all issue operations.
 
 ## Conventions
 

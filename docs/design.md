@@ -2,6 +2,8 @@
 
 [The README](../README.md) covers setup and the live read and write workflows. The [glossary](../GLOSSARY.md) defines the names used here.
 
+This page describes the running implementation. See [accepted feature requests](specs/README.md) for the initial agreements behind new features and integrations.
+
 ## Modules and interfaces
 
 | Code | Responsibility |

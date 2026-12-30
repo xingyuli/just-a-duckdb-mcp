@@ -44,6 +44,10 @@ When your output names a domain concept (in an issue title, a refactor proposal,
 
 If the concept you need isn't in the glossary yet, that's a signal: either you're inventing language the project doesn't use (reconsider) or there's a real gap (note it for `/domain-modeling`).
 
+## Accepted feature requests
+
+Use the [request workflow](../specs/README.md) to record the initial accepted feature request and finalize it when the initial tickets are split. Record later decisions that change the request in [ADRs](../adr/). The [implementation design](../design.md) describes the running system.
+
 ## Flag ADR conflicts
 
 If your output contradicts an existing ADR, surface it explicitly rather than silently overriding:

@@ -1,20 +1,23 @@
 # DuckDB MCP
 
-A service that runs SQL through DuckDB. An agent calls the MCP tools. A person uses the Web UI. MySQL is the supported connection type.
+A service where an agent reads from saved connections and submits changes for a person to approve in the Web UI. Database connections run SQL through DuckDB.
 
 ## Language
 
 **Connection**:
-A saved endpoint the service can attach. It has a name, a connection type, and one or more allowed databases. This version's type is MySQL.
+A saved endpoint with a name and a **Connection type**.
 _Avoid_: instance, datasource, DSN
 
 **Connection type**:
-The kind of engine a connection attaches. MySQL is the type this version accepts. The qualified name does not change when a later version adds a type.
+The kind of system a **Connection** exposes. A database connection exposes a database engine such as MySQL. A Nacos connection exposes a Nacos server.
 _Avoid_: driver, dialect
 
 **Allowed database**:
-A database named on a connection. One attach exposes every allowed database on that connection.
+A database named on a database connection. One attach exposes every allowed database on that connection.
 _Avoid_: allowlist (that is just-a-mysql-mcp’s word for the databases of one process)
+
+**Allowed namespace**:
+A namespace selected for use through a Nacos connection. The service identifies it by its namespace ID and shows people its display name.
 
 **Default schema**:
 The allowed database named as a connection's engine default. The attach uses it as that default, and the agent still writes that database name in every qualified name.
@@ -48,8 +51,17 @@ _Avoid_: query
 An `execute` submission containing at least one write statement and no admin statements. `TRUNCATE` and `INSERT … RETURNING` can be part of a write script.
 _Avoid_: migration
 
+**Nacos target**:
+The Nacos connection ID, namespace ID, group, and data ID that identify a Nacos configuration.
+
+**Nacos change proposal**:
+An agent's request to replace the content of an existing configuration at one **Nacos target**.
+
+**Stale Nacos change proposal**:
+A **Nacos change proposal** whose original configuration record is missing or contains different content from the proposal's baseline when approval is attempted.
+
 **Approval**:
-A person's decision in the Web UI to run a pending write script as submitted.
+A person's decision in the Web UI to carry out a pending **Write script** or **Nacos change proposal** as submitted.
 
 ## Callers
 
@@ -58,7 +70,7 @@ A directory a person records so a token can name it. The catalog assigns its id.
 _Avoid_: product, repository, worktree
 
 **Token**:
-A named caller a person creates for an MCP client.
+A named caller a person creates for an MCP client. General and project tokens share access to the same saved connections.
 _Avoid_: API key, session
 
 **General token**:
