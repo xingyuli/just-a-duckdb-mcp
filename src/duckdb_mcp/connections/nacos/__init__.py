@@ -1,16 +1,17 @@
-"""Nacos connection package and its registered MCP read operation."""
+"""Read and propose changes to existing configs on saved Nacos connections."""
 
 from typing import Annotated
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from duckdb_mcp import catalog
 from duckdb_mcp.tools import require_token
 
 from . import client
 from .baseline import Baseline, BaselineCodec
+from .review import NacosApprovals
 from .settings import describe_resources as describe_resources
 
 NacosConnectionID = Annotated[
@@ -33,11 +34,48 @@ class NacosReadRequest(BaseModel):
     data_id: str = Field(min_length=1, description="The exact Nacos config data ID.")
 
 
+class NacosChangeRequest(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"additionalProperties": False})
+
+    baseline: str = Field(description="The opaque baseline returned by nacos_read_config.")
+    content: str = Field(description="The complete replacement content, including formatting.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_request(cls, value):
+        if isinstance(value, dict):
+            if value.keys() - cls.model_fields.keys():
+                raise ValueError("Only baseline and content are accepted.")
+            # Advertise the required baseline while reporting omission as STALE.
+            if value.get("baseline") is None:
+                return {**value, "baseline": ""}
+        return value
+
+    @field_validator("content")
+    @classmethod
+    def check_text(cls, content: str) -> str:
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("The replacement must be valid UTF-8 text.") from None
+        return content
+
+
 def _selection_id(connection: dict, namespace_id: str) -> str | None:
     for selection in connection["allowed_namespaces"]:
         if selection["namespace_id"] == namespace_id:
             return selection["selection_id"]
     return None
+
+
+def _matches_binding(connection: dict | None, baseline: Baseline) -> bool:
+    return (
+        connection is not None
+        and catalog.connection_type(connection) == "nacos"
+        and connection["endpoint"] == baseline.endpoint
+        and connection["endpoint_revision"] == baseline.endpoint_revision
+        and _selection_id(connection, baseline.namespace_id) == baseline.selection_id
+    )
 
 
 async def read_config(
@@ -58,17 +96,7 @@ async def read_config(
         request.namespace_id, request.group, request.data_id,
     )
 
-    current = catalog.get_connection_by_id(connection_id)
-    if (
-        current is None
-        or catalog.connection_type(current) != "nacos"
-        or current["endpoint"] != connection["endpoint"]
-        or current["endpoint_revision"] != connection["endpoint_revision"]
-        or _selection_id(current, request.namespace_id) != selection_id
-    ):
-        raise client.NacosError("The Nacos connection or namespace selection changed during the read.")
-
-    baseline = baselines.issue(Baseline(
+    baseline = Baseline(
         connection_id=connection_id,
         endpoint=connection["endpoint"],
         endpoint_revision=connection["endpoint_revision"],
@@ -78,11 +106,69 @@ async def read_config(
         data_id=request.data_id,
         record_id=record.record_id,
         content_digest=record.content_digest,
-    ))
-    return {"content": record.content, "baseline": baseline}
+    )
+    if not _matches_binding(catalog.get_connection_by_id(connection_id), baseline):
+        raise client.NacosError("The Nacos connection or namespace selection changed during the read.")
+    return {"content": record.content, "baseline": baselines.issue(baseline)}
 
 
-def register_tools(server: MCPServer, baselines: BaselineCodec) -> None:
+async def _open_proposal(
+    connection_id: str, request: NacosChangeRequest, ctx: Context,
+    baselines: BaselineCodec, approvals: NacosApprovals,
+) -> str | dict:
+    try:
+        require_token(ctx)
+    except ValueError:
+        raise ToolError("Invalid or revoked token") from None
+
+    stale = {"state": "STALE", "reason": "BASELINE_MISMATCH"}
+    if not request.baseline.isascii():
+        return stale
+    try:
+        baseline = baselines.resolve(request.baseline)
+    except client.NacosError:
+        return stale
+    connection = catalog.get_connection_by_id(connection_id)
+    if connection is not None and catalog.connection_type(connection) != "nacos":
+        raise ToolError("The connection is not a Nacos connection.")
+    if baseline.connection_id != connection_id or not _matches_binding(connection, baseline):
+        return stale
+    if connection["readonly"]:
+        return {"state": "FAILED", "reason": "READ_ONLY"}
+
+    record = None
+    read_failure = {"state": "FAILED", "reason": "READ_FAILED"}
+    try:
+        record = await client.read_config(
+            connection["endpoint"], connection["username"], connection["password_env"],
+            baseline.namespace_id, baseline.group, baseline.data_id,
+        )
+    except client.ConfigMissing:
+        read_failure = {"state": "STALE", "reason": "CONFIG_MISSING"}
+    except client.NacosError:
+        pass
+
+    try:
+        token_id = require_token(ctx)
+    except ValueError:
+        return {"state": "EXPIRED", "reason": "TOKEN_REVOKED"}
+    current = catalog.get_connection_by_id(connection_id)
+    if not _matches_binding(current, baseline):
+        return stale
+    if current["readonly"]:
+        return {"state": "FAILED", "reason": "TARGET_CHANGED"}
+    if record is None:
+        return read_failure
+    if (record.record_id, record.content_digest) != (baseline.record_id, baseline.content_digest):
+        return stale
+
+    proposal_id, reason = approvals.open(baseline, record.content, request.content, token_id)
+    if proposal_id is None:
+        return {"state": "EXPIRED" if reason == "TOKEN_REVOKED" else "FAILED", "reason": reason}
+    return proposal_id
+
+
+def register_tools(server: MCPServer, baselines: BaselineCodec, approvals: NacosApprovals) -> None:
     @server.tool(structured_output=True)
     async def nacos_read_config(
         connection_id: NacosConnectionID, request: NacosReadRequest, ctx: Context
@@ -93,3 +179,18 @@ def register_tools(server: MCPServer, baselines: BaselineCodec) -> None:
             return await read_config(connection_id, request, baselines)
         except client.NacosError as exc:
             raise ToolError(str(exc)) from None
+
+    @server.tool(structured_output=True)
+    async def nacos_propose_config_change(
+        connection_id: NacosConnectionID, request: NacosChangeRequest, ctx: Context,
+    ) -> dict:
+        """Propose the complete replacement of one existing Nacos config and wait for human review."""
+        try:
+            started = await _open_proposal(connection_id, request, ctx, baselines, approvals)
+            if isinstance(started, dict):
+                return started
+            return await approvals.wait(started)
+        except ToolError:
+            raise
+        except Exception:
+            raise ToolError("Could not process the Nacos change proposal.") from None

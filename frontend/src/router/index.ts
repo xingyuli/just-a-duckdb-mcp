@@ -3,7 +3,7 @@ import LoginView from "../views/LoginView.vue";
 import ConnectionsView from "../views/ConnectionsView.vue";
 import ProjectsView from "../views/ProjectsView.vue";
 import TokensView from "../views/TokensView.vue";
-import ScriptsView from "../views/ScriptsView.vue";
+import ApprovalsView from "../views/ApprovalsView.vue";
 import RoutesView from "../views/RoutesView.vue";
 
 const router = createRouter({
@@ -27,8 +27,12 @@ const router = createRouter({
       meta: { description: "Create, rename, and revoke general and project tokens." },
     },
     {
-      path: "/scripts", name: "scripts", component: ScriptsView,
-      meta: { description: "Review and approve SQL scripts." },
+      path: "/approvals", name: "approvals", component: ApprovalsView,
+      meta: { description: "Review database scripts and Nacos proposals." },
+    },
+    {
+      path: "/scripts", redirect: "/approvals",
+      meta: { description: "Open Approvals using the previous Scripts address." },
     },
     {
       path: "/routes", name: "routes", component: RoutesView,

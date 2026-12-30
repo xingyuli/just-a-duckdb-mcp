@@ -14,8 +14,10 @@ from fastapi.staticfiles import StaticFiles
 
 from duckdb_mcp import catalog, tools
 from duckdb_mcp.api import create_api_router
+from duckdb_mcp.catalog import nacos_proposals
 from duckdb_mcp.connections import database, nacos
 from duckdb_mcp.connections.nacos.baseline import BaselineCodec
+from duckdb_mcp.connections.nacos.review import NacosApprovals
 
 _PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
@@ -78,6 +80,7 @@ def main(argv: list[str] | None = None) -> None:
     catalog.ensure_connections_table()
     catalog.ensure_scripts_table()
     catalog.expire_all_waiting_scripts()
+    nacos_proposals.initialize()
 
     # --- In-memory state -------------------------------------------------------
     # The wait registry maps script ids -> threading.Event for approval flow.
@@ -85,6 +88,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # Wait results maps script ids -> result data (rows, truncated) from approve.
     wait_results: dict[str, dict] = {}
+    nacos_approvals = NacosApprovals()
 
     # Active browser sessions (cookie values).
     active_sessions: set[str] = set()
@@ -99,13 +103,14 @@ def main(argv: list[str] | None = None) -> None:
         "nacos": nacos.describe_resources,
     })
     database.register_tools(mcp_app)
-    nacos.register_tools(mcp_app, BaselineCodec())
+    nacos.register_tools(mcp_app, BaselineCodec(), nacos_approvals)
     api_router = create_api_router(
         ui_password,
         active_sessions,
         wait_registry,
         wait_results,
         execute_approved=database.execute_approved_script,
+        nacos_approvals=nacos_approvals,
     )
 
     # --- FastAPI app with MCP lifespan -----------------------------------------

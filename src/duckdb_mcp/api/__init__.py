@@ -5,11 +5,14 @@ import threading
 from collections.abc import Callable
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from fastapi.routing import iter_route_contexts
 from pydantic import BaseModel
 from starlette.routing import Mount
 
 from duckdb_mcp import catalog
+from duckdb_mcp.catalog import nacos_proposals
 from duckdb_mcp.connections.database.settings import (
     CreateConnectionRequest,
     UpdateConnectionRequest,
@@ -21,6 +24,7 @@ from duckdb_mcp.connections.database.sql import (
 )
 from duckdb_mcp.connections.nacos import settings as nacos_settings
 from duckdb_mcp.connections.nacos.client import NacosError
+from duckdb_mcp.connections.nacos.review import NacosApprovals, outcome
 
 
 class LoginRequest(BaseModel):
@@ -58,6 +62,7 @@ def create_api_router(
     wait_results: dict[str, dict] | None = None,
     *,
     execute_approved: Callable[[dict], dict] = execute_approved_script,
+    nacos_approvals: NacosApprovals | None = None,
 ) -> APIRouter:
     """Create the ``/api`` router wired to the login password and session store."""
 
@@ -156,14 +161,16 @@ def create_api_router(
     async def revoke_token(token_id: str, request: Request):
         """Revoke a token, keeping the row and setting ``revoked_at``.
 
-        Also expires every ``WAIT_FOR_APPROVAL`` script parked on this token
-        and pops their events so any open execute calls unblock.
+        Also expires this token's waiting approvals and wakes their MCP calls.
         """
         _check_cookie(request)
 
         row = catalog.revoke_token(token_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Token not found")
+
+        if nacos_approvals is not None:
+            nacos_approvals.wake_completed()
 
         # Expire all waiting scripts for this token and unblock their events.
         expired_ids = catalog.expire_scripts_for_token(token_id)
@@ -386,9 +393,12 @@ def create_api_router(
             if not is_nacos:
                 raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
             try:
-                return await nacos_settings.save_connection(body, previous=existing)
+                saved = await nacos_settings.save_connection(body, previous=existing)
             except (catalog.CatalogError, NacosError) as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+            if nacos_approvals is not None:
+                nacos_approvals.wake_completed()
+            return saved
         if is_nacos:
             raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
 
@@ -556,5 +566,49 @@ def create_api_router(
         event.set()
 
         return {"state": "IGNORED"}
+
+    @router.get("/approvals")
+    async def list_approvals(request: Request):
+        """List pending and completed approvals across connection types."""
+        _check_cookie(request)
+        names = {row["id"]: row["name"] for row in catalog.list_connections()}
+        entries = [
+            {"kind": "database", **script, "connection_names": [
+                names.get(connection_id, connection_id) for connection_id in script["connection_ids"]
+            ]}
+            for script in catalog.list_scripts()
+        ]
+        if nacos_approvals is not None:
+            entries.extend({"kind": "nacos", **proposal} for proposal in nacos_proposals.list_all())
+        return sorted(entries, key=lambda entry: entry["created_at"], reverse=True)
+
+    if nacos_approvals is not None:
+        @router.get("/approvals/nacos/{proposal_id}")
+        async def nacos_review(proposal_id: str, request: Request):
+            """Get Nacos approval metadata and the content diff while it is waiting."""
+            _check_cookie(request)
+            proposal = nacos_approvals.detail(proposal_id)
+            if proposal is None:
+                raise HTTPException(status_code=404, detail="Nacos proposal not found")
+            return JSONResponse(jsonable_encoder(proposal), headers={"Cache-Control": "no-store"})
+
+        def decline_nacos(proposal_id: str, state: str, request: Request) -> dict:
+            _check_cookie(request)
+            proposal = nacos_approvals.finish(proposal_id, state)
+            if proposal is None:
+                if nacos_proposals.get(proposal_id) is None:
+                    raise HTTPException(status_code=404, detail="Nacos proposal not found")
+                raise HTTPException(status_code=409, detail="The Nacos proposal is no longer waiting.")
+            return outcome(proposal)
+
+        @router.post("/approvals/nacos/{proposal_id}/reject")
+        async def reject_nacos(proposal_id: str, request: Request):
+            """Reject a waiting Nacos proposal."""
+            return decline_nacos(proposal_id, "REJECTED", request)
+
+        @router.post("/approvals/nacos/{proposal_id}/ignore")
+        async def ignore_nacos(proposal_id: str, request: Request):
+            """Ignore a waiting Nacos proposal."""
+            return decline_nacos(proposal_id, "IGNORED", request)
 
     return router

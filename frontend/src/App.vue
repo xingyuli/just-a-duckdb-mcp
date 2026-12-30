@@ -35,7 +35,7 @@ const menuOptions: MenuOption[] = [
   { label: "Connections", key: "connections" },
   { label: "Projects", key: "projects" },
   { label: "Tokens", key: "tokens" },
-  { label: "Scripts", key: "scripts" },
+  { label: "Approvals", key: "approvals" },
   { label: "Routes", key: "routes" },
 ];
 

@@ -212,12 +212,12 @@ def list_tokens() -> list[dict]:
     return [_token_dict(row) for row in rows]
 
 
-def _scripts_table_exists(db: duckdb.DuckDBPyConnection) -> bool:
-    count = db.execute(
-        "SELECT COUNT(*) FROM information_schema.tables "
-        "WHERE table_catalog = 'duckdb_mcp' AND table_name = 'scripts'"
-    ).fetchone()[0]
-    return count > 0
+def _table_exists(db: duckdb.DuckDBPyConnection, table: str) -> bool:
+    return db.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_catalog = 'duckdb_mcp' AND table_name = ?",
+        [table],
+    ).fetchone() is not None
 
 
 def rename_token(token_id: str, name: str) -> dict | None:
@@ -251,9 +251,15 @@ def rename_token(token_id: str, name: str) -> dict | None:
                 "UPDATE duckdb_mcp.tokens SET id = ?, name = ? WHERE id = ?",
                 [new_id, name, token_id],
             )
-            if _scripts_table_exists(db):
+            if _table_exists(db, "scripts"):
                 db.execute(
                     "UPDATE duckdb_mcp.scripts SET token_id = ? WHERE token_id = ?",
+                    [new_id, token_id],
+                )
+            if _table_exists(db, "nacos_proposals"):
+                db.execute(
+                    "UPDATE duckdb_mcp.nacos_proposals SET token_id = ? "
+                    "WHERE token_id = ? AND state = 'WAIT_FOR_APPROVAL'",
                     [new_id, token_id],
                 )
             db.execute("COMMIT")
@@ -267,10 +273,25 @@ def revoke_token(token_id: str) -> dict | None:
     """Set revoked_at = now() and return the token row, or None if not found."""
     ensure_tokens_table()
     ensure_projects_table()
-    row = execute(
-        "UPDATE duckdb_mcp.tokens SET revoked_at = now() WHERE id = ? RETURNING id",
-        [token_id],
-    ).fetchone()
+    with _lock:
+        db = get_connection()
+        db.execute("BEGIN TRANSACTION")
+        try:
+            row = db.execute(
+                "UPDATE duckdb_mcp.tokens SET revoked_at = now() WHERE id = ? RETURNING id",
+                [token_id],
+            ).fetchone()
+            if row is not None and _table_exists(db, "nacos_proposals"):
+                db.execute(
+                    "UPDATE duckdb_mcp.nacos_proposals "
+                    "SET state = 'EXPIRED', reason = 'TOKEN_REVOKED', completed_at = now() "
+                    "WHERE token_id = ? AND state = 'WAIT_FOR_APPROVAL'",
+                    [token_id],
+                )
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
     if row is None:
         return None
     return _fetch_token(token_id)
@@ -666,6 +687,17 @@ def save_nacos_connection(
                     ],
                 )
             saved = _get_connection_by_id(db, conn_id)
+            if current and _table_exists(db, "nacos_proposals"):
+                db.execute(
+                    "UPDATE duckdb_mcp.nacos_proposals AS p "
+                    "SET state = 'FAILED', reason = 'TARGET_CHANGED', completed_at = now() "
+                    "WHERE p.connection_id = ? AND p.state = 'WAIT_FOR_APPROVAL' "
+                    "AND p.deadline_at > now() AND (? OR NOT EXISTS ("
+                    "  SELECT 1 FROM duckdb_mcp.nacos_namespace_selections AS n "
+                    "  WHERE n.connection_id = p.connection_id AND n.namespace_id = p.namespace_id"
+                    "))",
+                    [conn_id, readonly or current["endpoint_revision"] != endpoint_revision],
+                )
             db.execute("COMMIT")
         except duckdb.ConstraintException:
             db.execute("ROLLBACK")

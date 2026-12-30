@@ -248,6 +248,10 @@ class TestMCPListConnectionsAuth:
                             "data_id": "app.yaml",
                         },
                     }),
+                    ("nacos_propose_config_change", {
+                        "connection_id": "saved",
+                        "request": {"baseline": "opaque", "content": "replacement"},
+                    }),
                 ]
                 with patch.object(catalog, "validate_bearer_token", wraps=catalog.validate_bearer_token) as validate:
                     for request_id, (name, arguments) in enumerate(calls, start=5):

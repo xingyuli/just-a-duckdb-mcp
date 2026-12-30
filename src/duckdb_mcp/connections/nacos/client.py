@@ -19,6 +19,13 @@ class NacosError(Exception):
         self.status_code = status_code
 
 
+class ConfigMissing(NacosError):
+    """The Console confirmed that the exact config is absent."""
+
+    def __init__(self):
+        super().__init__("The Nacos config is unavailable.", 404)
+
+
 @dataclass(frozen=True)
 class ConfigRecord:
     content: str
@@ -132,10 +139,10 @@ async def read_config(
             params={"namespaceId": namespace_id, "groupName": group, "dataId": data_id},
         )
         if response.status_code == 404:
-            raise NacosError("The Nacos config is unavailable.", 404)
+            raise ConfigMissing()
         data = _data(response, "The Nacos config is unavailable.")
         if data is None:
-            raise NacosError("The Nacos config is unavailable.", 404)
+            raise ConfigMissing()
         if not isinstance(data, dict):
             raise NacosError("Nacos returned an invalid config record.", 502)
         returned_namespace = data.get("namespaceId")
@@ -157,4 +164,8 @@ async def read_config(
             or not _CONTENT_DIGEST.fullmatch(digest)
         ):
             raise NacosError("Nacos returned a config without its content, record ID, or digest.", 502)
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise NacosError("Nacos returned invalid config text.", 502) from None
         return ConfigRecord(content, str(record_id), digest)
