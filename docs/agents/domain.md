@@ -46,7 +46,7 @@ If the concept you need isn't in the glossary yet, that's a signal: either you'r
 
 ## Accepted feature requests
 
-Use the [request workflow](../specs/README.md) to record the initial accepted feature request and finalize it when the initial tickets are split. Record later decisions that change the request in [ADRs](../adr/). The [implementation design](../design.md) describes the running system.
+Use the [request workflow](../specs/README.md) to record the accepted feature request and revise it as agreed through first-release implementation. Preserve the shipped request as the baseline and record post-release changes in [ADRs](../adr/). The [implementation design](../design.md) describes the running system.
 
 ## Flag ADR conflicts
 

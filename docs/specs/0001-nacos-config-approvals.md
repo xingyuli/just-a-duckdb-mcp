@@ -1,14 +1,14 @@
 # 0001 Nacos config approvals
 
-**Status** — Accepted on 2026-12-29. Finalized on 2026-12-30.
+**Status** — Accepted on 2026-12-29. Split into tickets on 2026-12-30. First release in progress.
 
 **Tracking issue** — [#16 Nacos config approvals](https://github.com/xingyuli/just-a-duckdb-mcp/issues/16).
 
-This records the initial accepted feature request. See the [request workflow](README.md) and the [current implementation design](../design.md).
+This records the requirements for the first release. See the [request workflow](README.md) and the [current implementation design](../design.md).
 
-An agent can propose replacing the content of one existing Nacos configuration. A person reviews the exact change in the same Web UI queue as MySQL write scripts. Approval attempts to publish the submitted content only while the original config record still exists and its current content matches the reviewed baseline. The first release covers content replacement on the normal publish path.
+An agent can propose replacing the content of one existing Nacos configuration. A person reviews the exact change in the same Web UI queue as MySQL write scripts. Approval rereads the config and, if the record ID and content digest still match the reviewed baseline, sends one stock Nacos compare-and-swap (CAS) publish. The read and publish are separate operations. Stock Nacos can recreate a config deleted after the final read or update a replacement record with the same digest.
 
-`just-a-duckdb-mcp` owns the exact read used for drafting, proposal submission, human review, and publishing. The sibling `just-a-nacos-mcp` remains a read-only service for browsing and search. Publishing depends on an update-only compare-and-swap (CAS) operation in Nacos itself. General and project tokens share the same saved connection access. The project records caller attribution. See [token and project semantics](../adr/0025-a-project-is-one-directory.md).
+`just-a-duckdb-mcp` owns the exact read used for drafting, proposal submission, human review, and publishing. The sibling `just-a-nacos-mcp` remains a read-only service for browsing and search. Publishing uses a verified stock Nacos build, storage backend, and CAS transport. General and project tokens share the same saved connection access. The project records caller attribution. See [token and project semantics](../adr/0025-a-project-is-one-directory.md).
 
 ## Connections and allowed namespaces
 
@@ -27,7 +27,7 @@ Each connection type has a Python subpackage in the `duckdb_mcp` distribution. I
 | Package | Responsibilities |
 | --- | --- |
 | `duckdb_mcp.connections.database` | Allowed databases, SQL validation, DuckDB attachments, database reads, and execution of approved write scripts. Owns the SQL-specific code currently in `run`. |
-| `duckdb_mcp.connections.nacos` | Namespace discovery, exact config reads, baseline handling, proposal validation, and the update-only Nacos publish client. |
+| `duckdb_mcp.connections.nacos` | Namespace discovery, exact config reads, baseline handling, proposal validation, and stock Nacos CAS publishing. |
 
 The app registers each built-in package explicitly. A package supplies its typed tool definitions and the handler for executing an approved change of its type. The shared MCP adapter handles authentication, tool discovery, and dispatch. The shared catalog and approval flow handle connection identity, proposal state, the review deadline, and delivery of the result. A future connection type adds a package and registers its own tools and handlers. The existing package layout is documented in [ADR 0012](../adr/0012-four-packages.md).
 
@@ -146,7 +146,7 @@ The connection ID selects the attachment. The saved name qualifies the table. `d
 }
 ```
 
-At submission, the service validates the connection and baseline and loads the exact original config for review. If the record is already missing or its ID or digest differs, the tool returns `STALE` immediately. Otherwise, it captures the before and after content for review and opens a proposal. The approval publishes the exact submitted content, including its formatting. The browser diff is a view of those two values.
+At submission, the service validates the connection and baseline and loads the exact original config for review. If the record is already missing or its ID or digest differs, the tool returns `STALE` immediately. Otherwise, it captures the before and after content for review and opens a proposal. If approval proceeds to publishing, Nacos receives the exact submitted content, including its formatting. The browser diff is a view of those two values.
 
 ### Companion skills
 
@@ -156,13 +156,19 @@ At submission, the service validates the connection and baseline and loads the e
 
 One **Approvals** queue lists pending and completed database scripts and Nacos proposals. Rows identify the type and target and display the production flag when applicable. Database details display the submitted SQL. Nacos details display the saved connection, namespace name and ID, group, data ID, submitting token, and exact content diff. The person can approve, reject, or ignore a waiting proposal. The MCP caller submits and waits. Browser decisions use the existing signed-in Web UI session. See [browser and MCP authentication](../adr/0022-cookie-routes-for-the-pages.md).
 
+Before approval, the Nacos proposal explains that publishing can recreate a config deleted after the final read or update a replacement record with the same digest.
+
 Keep the original and replacement Nacos content in process memory for pending review and an in-flight publish. A terminal transition drops both bodies and the generated diff. The durable Nacos record contains the proposal ID, target and display labels, submitting token, production flag, timestamps, outcome, and a reason code when applicable. Completed Nacos details render this metadata. Only the pending detail response includes the diff. Configuration contents and upstream request or response bodies stay out of the catalog, approval list, and service logs. MySQL history continues to show the SQL recorded for its scripts.
 
 ## Approval lifecycle
 
 The MCP call waits up to 15 minutes for approval to begin. A deadline, observed MCP cancellation, token revocation, or service restart expires a proposal that is still waiting. A browser can claim a proposal only before its deadline and while the submitting token is valid. Once a publish has been claimed, it can finish and record its result even if the MCP call ends. A restart that finds a durable claim without a recorded result marks the outcome unknown.
 
-Approval atomically moves a single `WAIT_FOR_APPROVAL` record to `PUBLISHING`. The same catalog operation verifies the deadline, submitting token, connection binding, and allowed namespace. A saved endpoint replacement, namespace removal, or change to read-only invalidates a pending proposal. Namespace and connection display names are labels. The service binds the approval to the endpoint and namespace selection that were reviewed and uses that endpoint for the claimed publish. The catalog lock is released before network I/O. Only the first claim sends a publish request. A second approval reports publishing in progress or the recorded result.
+Approval atomically moves a single `WAIT_FOR_APPROVAL` record to `PUBLISHING`. The same catalog operation verifies the deadline, submitting token, connection binding, and allowed namespace. A saved endpoint replacement, namespace removal, or change to read-only invalidates a pending proposal. Namespace and connection display names are labels. The service binds the approval to the endpoint and namespace selection that were reviewed. It releases the catalog lock before the final read and publish. Only the first claim checks the upstream config and can send a publish request. A second approval reports publishing in progress or the recorded result.
+
+Immediately before publishing, read the exact config on the pinned connection. Compare the Nacos record ID and stored digest with the reviewed baseline. A missing config yields `STALE` with `CONFIG_MISSING`. A different ID or digest yields `STALE` with `BASELINE_MISMATCH`. An invalid or unavailable read yields `FAILED`. These outcomes send zero publish requests.
+
+If the final read matches, send one authenticated stock CAS publish for the pinned namespace, group, and data ID with the reviewed digest and the complete submitted replacement. A confirmed publish yields `PUBLISHED`. An explicit CAS conflict from the verified transport yields `STALE` with `BASELINE_MISMATCH`. A confirmed rejection without an identified CAS conflict yields `FAILED`. A result that remains uncertain after possible dispatch yields `OUTCOME_UNKNOWN`. The service sends at most one mutation and uses CAS for that attempt.
 
 ```mermaid
 stateDiagram-v2
@@ -172,9 +178,9 @@ stateDiagram-v2
     WAIT_FOR_APPROVAL --> IGNORED: ignore
     WAIT_FOR_APPROVAL --> EXPIRED: wait ends
     WAIT_FOR_APPROVAL --> FAILED: target invalidated
-    PUBLISHING --> PUBLISHED: Nacos confirms update
-    PUBLISHING --> STALE: Nacos rejects baseline
-    PUBLISHING --> FAILED: confirmed publish failure
+    PUBLISHING --> PUBLISHED: Nacos confirms publish
+    PUBLISHING --> STALE: final read mismatch or CAS conflict
+    PUBLISHING --> FAILED: final read failed or publish rejected
     PUBLISHING --> OUTCOME_UNKNOWN: result unconfirmed
 ```
 
@@ -182,51 +188,50 @@ Register the waiter and the review content before exposing the proposal in the q
 
 | Result | What the agent does |
 | --- | --- |
-| `PUBLISHED` | Reports the confirmed publish. The agent can read the config independently to verify its current contents. |
+| `PUBLISHED` | Reports that Nacos confirmed the publish. The agent can independently read the config to verify its current record ID and content. |
 | `STALE` with `BASELINE_MISMATCH` | Reads the exact target again, reapplies the intended edit to the latest content, and submits a new proposal with the new baseline. |
-| `STALE` with `CONFIG_MISSING` | Stops the replacement workflow because the config is absent. |
+| `STALE` with `CONFIG_MISSING` | Stops the replacement workflow because the final read found no config. |
 | `FAILED` with `TARGET_CHANGED` | Resolves the current connection and allowed namespace before starting a fresh read and proposal. |
 | `OUTCOME_UNKNOWN` | Reads the current config and checks Nacos history before deciding how to proceed. The read establishes the current value. History may identify the writer. |
 | `REJECTED`, `IGNORED`, `EXPIRED`, or another `FAILED` reason | Reports the recorded outcome. A subsequent submission receives its own approval. |
 
-For example, if the `30 → 45` proposal is waiting and another writer publishes `timeout_seconds: 60` with `retries: 4`, approval of the old proposal returns a stale result. The agent reads the new content and, if the timeout should still be `45`, proposes `timeout_seconds: 45` with `retries: 4` using the new baseline.
+For example, if the `30 → 45` proposal is waiting and the final read finds another writer's `timeout_seconds: 60` with `retries: 4`, approval returns a stale result. The agent reads the new content and, if the timeout should still be `45`, proposes `timeout_seconds: 45` with `retries: 4` using the new baseline.
 
 ```json
 {"proposal_id":"p_101","state":"STALE","reason":"BASELINE_MISMATCH"}
 ```
 
-## Nacos server contract
+## Nacos publishing contract
 
-The server change adds an authenticated, content-only operation. The proposed route is `PUT /nacos/v3/admin/cs/config/content`. It requires the existing namespace write permission and takes `namespaceId`, `groupName`, `dataId`, `expectedId`, `expectedMd5`, and `content`. The service fills the identity and baseline fields from its proposal. Publishing is enabled only after a positive, read-only capability check on the configured server. The proposed capability route is `GET /nacos/v3/admin/cs/config/content/capabilities`, returning `updateOnlyCas: 1` for this contract. A deployment that lacks the operation is read-only from this integration's perspective. Its ordinary publish route can create a missing record, including when a CAS digest is supplied. See [Nacos 3.0.3 storage](https://github.com/alibaba/nacos/blob/3.0.3/config/src/main/java/com/alibaba/nacos/config/server/service/repository/extrnal/ExternalConfigInfoPersistServiceImpl.java#L195-L205) and [Nacos 3.3.1 storage](https://github.com/alibaba/nacos/blob/3.3.1/config/src/main/java/com/alibaba/nacos/config/server/service/repository/extrnal/ExternalConfigInfoPersistServiceImpl.java#L254-L267).
+Use an official Nacos release and its existing authenticated CAS publish operation with namespace write permission. Nacos compares the stored digest when updating an existing config and can insert a config if it finds no record at the target. DuckDB MCP compares the record ID in the final read. If a config is deleted after that read, Nacos can recreate it. If another writer recreates it with the same digest after that read, Nacos can update the replacement. Nacos can also reject the publish, depending on when the competing operation takes effect. [Nacos 3.0.3 external storage](https://github.com/alibaba/nacos/blob/3.0.3/config/src/main/java/com/alibaba/nacos/config/server/service/repository/extrnal/ExternalConfigInfoPersistServiceImpl.java#L195-L205) · [Nacos 3.0.3 embedded storage](https://github.com/alibaba/nacos/blob/3.0.3/config/src/main/java/com/alibaba/nacos/config/server/service/repository/embedded/EmbeddedConfigInfoPersistServiceImpl.java#L243-L252)
 
-Inside Nacos, identify and compare the row and update it in one storage transaction. The guarded `UPDATE` requires the namespace, group, data ID, expected record ID, and expected stored content digest to match. The failure reason comes from that transaction's view of the target. A missing row returns `409 CONFIG_MISSING`. A different record ID or stored digest returns `409 BASELINE_MISMATCH`. A successful update returns `200` with the record ID and new digest. Reuse Nacos's existing content validation and encryption. Write update history with the successful storage change and notify clients after commit. The content-only operation updates the content and its associated storage metadata. The existing config metadata supplies its type, description, tags, and application name.
+Use the config type, application name, description, and tags from the final read to preserve those fields through the verified CAS transport. Nacos handles its usual validation, encryption, history, and notifications. A config that goes `30 → 60 → 30` on the same record passes the final read because its record ID and digest match the reviewed baseline.
 
-Compare the record ID and content digest that Nacos supplied on the exact read. A config that goes `30 → 60 → 30` on the same record passes the comparison because its current content matches the reviewed baseline. Deleting and recreating the config changes the record ID, so even identical content produces `BASELINE_MISMATCH`. The service maps only the two explicit baseline conflict reasons to `STALE`.
-
-Implement and verify the guarded write on the Nacos storage backends that the integration supports. The external mapper already compares the digest and reports the affected row count. The embedded path batches its SQL and rolls back a required update on zero affected rows. Check the distributed apply hooks so a rejected write does not produce a success notification. See [external CAS write](https://github.com/alibaba/nacos/blob/3.3.1/config/src/main/java/com/alibaba/nacos/config/server/service/repository/extrnal/ExternalConfigInfoPersistServiceImpl.java#L735-L837), [embedded CAS write](https://github.com/alibaba/nacos/blob/3.3.1/config/src/main/java/com/alibaba/nacos/config/server/service/repository/embedded/EmbeddedConfigInfoPersistServiceImpl.java#L641-L745), and [distributed apply hooks](https://github.com/alibaba/nacos/blob/3.3.1/core/src/main/java/com/alibaba/nacos/core/persistence/DistributedDatabaseOperateImpl.java#L577-L604).
+Enable publishing only for a verified combination of official Nacos build, storage backend, and CAS transport. Other setups continue serving allowed reads. Start verification with Nacos 3.0.3. Its compatible HTTP publish route accepts a `casMd5` header, and the official Java SDK exposes CAS publish. Use [#19](https://github.com/xingyuli/just-a-duckdb-mcp/issues/19) to record the tested path, namespace permissions, metadata handling, history, outcome mapping, and single-attempt behavior. [Nacos 3.0.3 HTTP controller](https://github.com/alibaba/nacos/blob/3.0.3/config/src/main/java/com/alibaba/nacos/config/server/controller/ConfigController.java#L205-L219) · [Nacos 3.0 Java SDK](https://nacos.io/en/docs/v3.0/manual/user/java-sdk/usage/)
 
 ## Compatibility and implementation order
 
-1. Add the update-only operation and capability check in Nacos. Verify the storage behavior against the version and backends used by the deployment before enabling publishing.
+1. Verify stock Nacos CAS publishing on the official build and storage backend before enabling publishing. Use a disposable namespace to check successful publishes, digest conflicts, missing and recreated records, write permissions, metadata preservation, and error responses.
 2. Add typed connection loading and namespace selection to the catalog and Web UI. Map existing MySQL connections to `database` with engine `mysql` at the MCP boundary and retain their IDs, names, allowed databases, and default schemas.
 3. Create and register the database and Nacos packages. Move the existing SQL paths into the database package and publish both packages' individual MCP tool schemas. Keep the legacy `query` and `execute` names and argument shapes as compatibility entry points during migration.
-4. Add the shared queue and Nacos proposal details, guarded approval claim, and terminal outcomes. The MySQL path continues to execute the submitted SQL as written and return its existing result states. See [SQL execution semantics](../adr/0008-approved-script-runs-as-written.md).
+4. Add the shared queue and Nacos proposal details, guarded approval claim, final read, stock CAS publish, and terminal outcomes. The MySQL path continues to execute the submitted SQL as written and return its existing result states. See [SQL execution semantics](../adr/0008-approved-script-runs-as-written.md).
 5. Update the README examples and the companion skills for the released tools. Keep the common workflow in `use-duckdb-mcp` and the argument definitions in the advertised schemas. Verify the following cases in a disposable Nacos namespace and with the existing MySQL tests.
 
 | Case | Expected result |
 | --- | --- |
 | Same record and content at approval | One update, one Nacos history entry, and a `PUBLISHED` result. |
-| Another writer changes the content before approval | `STALE`; the other writer's content is preserved. |
+| The final read sees another writer's content, or Nacos explicitly rejects a racing write as a CAS conflict | `STALE`; the other writer's content is preserved. |
 | Original content is restored on the same record | Approval can publish the proposal. |
-| The config is deleted before approval or races with the update | If deletion wins, approval returns `STALE`; the key stays absent. |
-| The same key is recreated with identical content | `STALE`; the replacement record is preserved. |
+| The final read sees a missing config | `STALE` with `CONFIG_MISSING`; zero publish requests. |
+| The final read sees a replacement record, even with identical content | `STALE` with `BASELINE_MISMATCH`; zero publish requests. |
+| Deletion or replacement occurs after the final read | At most one stock CAS publish goes out. Verify the observed result with an independent read. A successful publish can recreate an absent config or update a replacement with the same digest. |
 | The connection is repointed or the namespace removed | A waiting proposal is invalidated before any publish attempt; a namespace display-name refresh preserves the selection. |
-| Two browser approvals race | Exactly one sends a publish request. |
+| Two browser approvals race | One claim runs the final read. At most one publish request goes out. |
 | The call ends before approval starts | The proposal becomes `EXPIRED`. |
-| Nacos may have committed before the HTTP response is lost | `OUTCOME_UNKNOWN`; the proposal has one publish attempt. |
-| The server lacks the new operation | The connection can still read allowed configs; publishing is unavailable. |
+| Nacos may have committed before the publish response is lost | `OUTCOME_UNKNOWN`; the proposal has one publish attempt. |
+| The Nacos build, storage backend, or CAS transport is unverified | The connection can read allowed configs. Publishing is unavailable. |
 | The proposal reaches any terminal state | History contains metadata and the outcome, and the Nacos bodies and diff are gone. |
 | An agent calls `tools/list` | Both packages expose their tools' required fields and operation descriptions. Valid general and project tokens see the same tool set. A call with a connection of the wrong type is rejected. |
 | A saved MySQL client uses the old or new MCP entry points | Reads, SQL validation, approvals, and script history retain the current behavior. |
 
-At acceptance, the endpoint paths, capability response, process-local content storage, and compatibility aliases were proposed implementation choices. The deployed Nacos version and storage backend still needed verification before implementation targets could be pinned.
+The supported CAS transport, deployed Nacos build, and storage backend still need verification before publishing is enabled.

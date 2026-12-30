@@ -58,7 +58,7 @@ The Nacos connection ID, namespace ID, group, and data ID that identify a Nacos 
 An agent's request to replace the content of an existing configuration at one **Nacos target**.
 
 **Stale Nacos change proposal**:
-A **Nacos change proposal** whose original configuration record is missing or contains different content from the proposal's baseline when approval is attempted.
+A **Nacos change proposal** whose baseline fails a freshness check. The config may be missing or have a different record ID or digest. An explicit Nacos compare-and-swap conflict also makes a proposal stale.
 
 **Approval**:
 A person's decision in the Web UI to carry out a pending **Write script** or **Nacos change proposal** as submitted.
