@@ -1,5 +1,7 @@
 """Durable Nacos approval metadata and conditional state transitions."""
 
+from dataclasses import dataclass
+
 from duckdb_mcp import catalog
 
 _COLUMNS = (
@@ -11,8 +13,14 @@ _SELECT = ", ".join('"group"' if key == "group" else key for key in _COLUMNS)
 _TABLE = "duckdb_mcp.nacos_proposals"
 
 
+@dataclass(frozen=True)
+class ClaimedCredentials:
+    username: str
+    password_env: str
+
+
 def initialize() -> None:
-    """Prepare the catalog and expire reviews left waiting by the previous process."""
+    """Recover reviews and unresolved publish claims left by the previous process."""
     with catalog._lock:
         db = catalog.get_connection()
         db.execute(f"""
@@ -34,8 +42,10 @@ def initialize() -> None:
             )
         """)
         db.execute(f"""
-            UPDATE {_TABLE} SET state = 'EXPIRED', reason = 'RESTART', completed_at = now()
-            WHERE state = 'WAIT_FOR_APPROVAL'
+            UPDATE {_TABLE}
+            SET state = CASE WHEN state = 'PUBLISHING' THEN 'OUTCOME_UNKNOWN' ELSE 'EXPIRED' END,
+                reason = 'RESTART', completed_at = now()
+            WHERE state IN ('WAIT_FOR_APPROVAL', 'PUBLISHING')
         """)
 
 
@@ -96,6 +106,69 @@ def finish_waiting(proposal_id: str, state: str, reason: str | None = None) -> d
                 reason = CASE WHEN deadline_at <= now() THEN 'DEADLINE' ELSE ? END,
                 completed_at = now()
             WHERE id = ? AND state = 'WAIT_FOR_APPROVAL'
+            RETURNING {_SELECT}
+        """, [state, reason, proposal_id]).fetchone()
+    return dict(zip(_COLUMNS, row)) if row is not None else None
+
+
+def claim(
+    proposal_id: str, *, endpoint: str | None, endpoint_revision: str | None,
+    selection_id: str | None, publish_available: bool,
+) -> tuple[dict | None, ClaimedCredentials | None]:
+    """Check and claim approval under one catalog lock, returning pinned credentials if won."""
+    with catalog._lock:
+        db = catalog.get_connection()
+        row = db.execute(f"""
+            SELECT {_SELECT}, EXISTS (
+                SELECT 1 FROM duckdb_mcp.tokens WHERE id = p.token_id AND revoked_at IS NULL
+            )
+            FROM {_TABLE} p WHERE p.id = ?
+        """, [proposal_id]).fetchone()
+        if row is None:
+            return None, None
+        proposal = dict(zip(_COLUMNS, row))
+        if proposal["state"] != "WAIT_FOR_APPROVAL":
+            return proposal, None
+
+        valid_token = row[-1]
+        credentials = db.execute("""
+            SELECT c.username, c.password_env FROM duckdb_mcp.connections c
+            JOIN duckdb_mcp.nacos_namespace_selections n ON n.connection_id = c.id
+            WHERE c.id = ? AND c.connection_type = 'nacos' AND NOT c.readonly
+              AND c.endpoint = ? AND c.endpoint_revision = ?
+              AND n.namespace_id = ? AND n.selection_id = ?
+        """, [
+            proposal["connection_id"], endpoint, endpoint_revision, proposal["namespace_id"], selection_id,
+        ]).fetchone()
+
+        if not valid_token:
+            state, reason = "EXPIRED", "TOKEN_REVOKED"
+        elif endpoint_revision is None:
+            state, reason = "FAILED", "REVIEW_UNAVAILABLE"
+        elif credentials is None:
+            state, reason = "FAILED", "TARGET_CHANGED"
+        elif not publish_available:
+            state, reason = "FAILED", "PUBLISH_UNAVAILABLE"
+        else:
+            state, reason = "PUBLISHING", None
+
+        row = db.execute(f"""
+            UPDATE {_TABLE}
+            SET state = CASE WHEN deadline_at <= now() THEN 'EXPIRED' ELSE ? END,
+                reason = CASE WHEN deadline_at <= now() THEN 'DEADLINE' ELSE ? END,
+                completed_at = CASE WHEN deadline_at <= now() OR ? THEN now() END
+            WHERE id = ? RETURNING {_SELECT}
+        """, [state, reason, state != "PUBLISHING", proposal_id]).fetchone()
+        proposal = dict(zip(_COLUMNS, row))
+        return proposal, ClaimedCredentials(*credentials) if proposal["state"] == "PUBLISHING" else None
+
+
+def finish_publishing(proposal_id: str, state: str, reason: str | None) -> dict | None:
+    """Persist the result of a claimed publish before its waiter is signaled."""
+    with catalog._lock:
+        row = catalog.get_connection().execute(f"""
+            UPDATE {_TABLE} SET state = ?, reason = ?, completed_at = now()
+            WHERE id = ? AND state = 'PUBLISHING'
             RETURNING {_SELECT}
         """, [state, reason, proposal_id]).fetchone()
     return dict(zip(_COLUMNS, row)) if row is not None else None

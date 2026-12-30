@@ -592,6 +592,15 @@ def create_api_router(
                 raise HTTPException(status_code=404, detail="Nacos proposal not found")
             return JSONResponse(jsonable_encoder(proposal), headers={"Cache-Control": "no-store"})
 
+        @router.post("/approvals/nacos/{proposal_id}/approve")
+        async def approve_nacos(proposal_id: str, request: Request):
+            """Claim and publish a waiting Nacos proposal, or return its current outcome."""
+            _check_cookie(request)
+            proposal = await nacos_approvals.approve(proposal_id)
+            if proposal is None:
+                raise HTTPException(status_code=404, detail="Nacos proposal not found")
+            return outcome(proposal)
+
         def decline_nacos(proposal_id: str, state: str, request: Request) -> dict:
             _check_cookie(request)
             proposal = nacos_approvals.finish(proposal_id, state)

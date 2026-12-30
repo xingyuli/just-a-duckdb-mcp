@@ -71,14 +71,18 @@ const rejectInput = ref<HTMLTextAreaElement | null>(null);
 const closeButton = ref<HTMLButtonElement | null>(null);
 const diff = ref<string[] | null>(null);
 const diffError = ref("");
+const publishAvailable = ref<boolean | null>(null);
 const showWhitespace = ref(false);
 let refreshTimer: number | undefined;
 let listVersion = 0;
+let polling = false;
 
 async function loadApprovals(background = false) {
-  if (background && (loading.value || pendingAction.value)) return;
+  const publishing = selectedNacos.value && pendingAction.value === "approve";
+  if (background && (loading.value || polling || (pendingAction.value && !publishing))) return;
   const version = ++listVersion;
-  if (!background) loading.value = true;
+  if (background) polling = true;
+  else loading.value = true;
   try {
     const resp = await fetch("/api/approvals");
     if (version !== listVersion) return;
@@ -92,6 +96,7 @@ async function loadApprovals(background = false) {
   } catch {
     if (!background) message.error("Couldn't load approvals. Check the server connection and try again.");
   } finally {
+    if (background) polling = false;
     if (version === listVersion) loading.value = false;
   }
 }
@@ -105,6 +110,7 @@ onUnmounted(() => window.clearInterval(refreshTimer));
 watch([reviewOpen, () => selectedNacos.value?.id, waitingForApproval], async ([open, id, waiting], _, onCleanup) => {
   diff.value = null;
   diffError.value = "";
+  publishAvailable.value = null;
   if (!open || !id || !waiting) return;
   const request = new AbortController();
   onCleanup(() => request.abort());
@@ -119,6 +125,7 @@ watch([reviewOpen, () => selectedNacos.value?.id, waitingForApproval], async ([o
     if (request.signal.aborted) return;
     if (proposal.state === "WAIT_FOR_APPROVAL") {
       diff.value = proposal.diff ?? null;
+      publishAvailable.value = proposal.publish_available === true;
       if (diff.value === null) diffError.value = "The content diff is unavailable.";
     } else {
       await loadApprovals();
@@ -183,7 +190,7 @@ async function handleAction(action: ApprovalAction) {
 
     const result: ActionResult = await resp.json();
     const current = selected.value;
-    if (current?.id === approval.id) {
+    if (current?.id === approval.id && (result.state !== "PUBLISHING" || waitingForApproval.value)) {
       current.state = result.state;
       current.reason = result.reason ?? result.error ?? null;
     }
@@ -192,6 +199,10 @@ async function handleAction(action: ApprovalAction) {
     } else if (current?.kind === "database" && result.state === "APPROVED") {
       current.executed_sql = current.sql;
       message.success(result.rows ? `Script approved. ${result.rows.length} row(s) returned.` : "Script approved");
+    } else if (approval.kind === "nacos" && result.state === "PUBLISHING") {
+      message.info("Nacos publish in progress.");
+    } else if (approval.kind === "nacos" && ["FAILED", "STALE", "OUTCOME_UNKNOWN"].includes(result.state)) {
+      message.warning(`Nacos proposal ${stateLabel(result.state).toLowerCase()}.`);
     } else {
       message.success(`${approval.kind === "nacos" ? "Proposal" : "Script"} ${result.state.toLowerCase()}`);
     }
@@ -218,7 +229,14 @@ const nacosReasons: Record<string, string> = {
   TOKEN_REVOKED: "The submitting token was revoked.",
   DEADLINE: "The review deadline passed.",
   CALL_CANCELLED: "The submitting MCP call was cancelled.",
-  RESTART: "The service restarted while the proposal was waiting.",
+  RESTART: "The service restarted before the proposal was resolved.",
+  REVIEW_UNAVAILABLE: "The review content was unavailable.",
+  PUBLISH_UNAVAILABLE: "Publishing is unavailable for this deployment or config.",
+  CONFIG_MISSING: "The final read found that the config was missing.",
+  BASELINE_MISMATCH: "The Nacos config no longer matches the reviewed baseline.",
+  READ_FAILED: "The final read could not be completed or validated.",
+  PUBLISH_REJECTED: "Nacos rejected the publish request.",
+  PUBLISH_UNCONFIRMED: "The service could not confirm the result. Check the current config and Nacos history.",
 };
 
 function formatTime(time: string) {
@@ -237,8 +255,12 @@ const diffLines = computed(() => diff.value?.map((line) => {
 function stateTagType(state: string): "warning" | "success" | "error" | "default" {
   switch (state) {
     case "WAIT_FOR_APPROVAL":
+    case "PUBLISHING":
+    case "STALE":
+    case "OUTCOME_UNKNOWN":
       return "warning";
     case "APPROVED":
+    case "PUBLISHED":
       return "success";
     case "REJECTED":
     case "FAILED":
@@ -410,7 +432,10 @@ const columns: DataTableColumns<Approval> = [
                   {{ nacosReasons[selectedNacos.reason] ?? selectedNacos.reason }}
                 </NAlert>
                 <template v-if="waitingForApproval">
-                  <NAlert type="warning" :show-icon="false">
+                  <NAlert v-if="publishAvailable === false" type="warning" :show-icon="false">
+                    Publishing requires a verified Nacos deployment for this connection.
+                  </NAlert>
+                  <NAlert v-else type="warning" :show-icon="false">
                     If a config is deleted between the final read and publish, stock Nacos can recreate it.
                     If a replacement with the same digest appears in that window, Nacos can update the replacement.
                   </NAlert>
@@ -461,14 +486,24 @@ const columns: DataTableColumns<Approval> = [
             </div>
 
             <footer v-if="waitingForApproval" class="review-footer">
-              <div v-if="selectedNacos" class="review-alternatives">
-                <NButton :loading="pendingAction === 'reject'" :disabled="!!pendingAction" @click="handleAction('reject')">
-                  Reject
+              <template v-if="selectedNacos">
+                <div class="review-alternatives">
+                  <NButton :loading="pendingAction === 'reject'" :disabled="!!pendingAction" @click="handleAction('reject')">
+                    Reject
+                  </NButton>
+                  <NButton quaternary :loading="pendingAction === 'ignore'" :disabled="!!pendingAction" @click="handleAction('ignore')">
+                    Ignore
+                  </NButton>
+                </div>
+                <NButton
+                  type="primary"
+                  :loading="pendingAction === 'approve'"
+                  :disabled="!!pendingAction || !publishAvailable || diff === null"
+                  @click="handleAction('approve')"
+                >
+                  Approve and publish
                 </NButton>
-                <NButton quaternary :loading="pendingAction === 'ignore'" :disabled="!!pendingAction" @click="handleAction('ignore')">
-                  Ignore
-                </NButton>
-              </div>
+              </template>
               <template v-else-if="showRejectForm">
                 <NButton :disabled="!!pendingAction" @click="cancelReject">Back to review</NButton>
                 <NButton

@@ -18,6 +18,7 @@ from duckdb_mcp.catalog import nacos_proposals
 from duckdb_mcp.connections import database, nacos
 from duckdb_mcp.connections.nacos.baseline import BaselineCodec
 from duckdb_mcp.connections.nacos.review import NacosApprovals
+from duckdb_mcp.connections.nacos.settings import load_publish_deployments
 
 _PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
@@ -88,7 +89,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # Wait results maps script ids -> result data (rows, truncated) from approve.
     wait_results: dict[str, dict] = {}
-    nacos_approvals = NacosApprovals()
+    nacos_approvals = NacosApprovals(load_publish_deployments())
 
     # Active browser sessions (cookie values).
     active_sessions: set[str] = set()
@@ -117,7 +118,10 @@ def main(argv: list[str] | None = None) -> None:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         async with mcp_app.session_manager.run():
-            yield
+            try:
+                yield
+            finally:
+                await nacos_approvals.drain()
 
     app = FastAPI(lifespan=lifespan)
 

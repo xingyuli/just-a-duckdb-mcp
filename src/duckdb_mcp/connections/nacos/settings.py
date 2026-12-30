@@ -1,8 +1,12 @@
-"""Nacos connection settings and namespace selection."""
+"""Nacos connection settings, namespace selection, and publish deployments."""
 
+import json
+import os
 import re
+from dataclasses import dataclass
 from typing import Literal
 
+import httpx
 from pydantic import BaseModel
 
 from duckdb_mcp import catalog
@@ -10,6 +14,52 @@ from duckdb_mcp import catalog
 from . import client
 
 _ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+VERIFIED_PUBLISH_PROFILE = "nacos-3.0.3-arm64-derby-admin-http"
+
+
+@dataclass(frozen=True)
+class PublishDeployment:
+    console_endpoint: str
+    admin_endpoint: str
+
+
+def load_publish_deployments() -> dict[str, PublishDeployment]:
+    """Load the operator's attestation of the verified #19 deployment by saved connection ID.
+
+    NACOS_PUBLISH_DEPLOYMENTS is a JSON object mapping catalog connection IDs to
+    objects with profile, console_endpoint, and admin_endpoint. The profile
+    identifies the official 3.0.3 ARM64 image, standalone embedded Derby, and
+    the authenticated Admin HTTP CAS transport. The two endpoints must reach
+    the same deployment.
+
+    The verified image has digest
+    sha256:a223937902d4292e49ce6bcca8c9d47d29d508075b7f7c6ba98e1a34ff9c3f3b.
+    """
+    try:
+        entries = json.loads(os.environ.get("NACOS_PUBLISH_DEPLOYMENTS", "{}"))
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(entries, dict):
+        return {}
+
+    deployments = {}
+    for connection_id, entry in entries.items():
+        if (
+            not isinstance(entry, dict)
+            or entry.keys() != {"profile", "console_endpoint", "admin_endpoint"}
+            or entry["profile"] != VERIFIED_PUBLISH_PROFILE
+            or not isinstance(entry["console_endpoint"], str)
+            or not isinstance(entry["admin_endpoint"], str)
+        ):
+            continue
+        try:
+            console_endpoint = client.normalized_endpoint(entry["console_endpoint"])
+            admin_endpoint = client.normalized_endpoint(entry["admin_endpoint"])
+        except client.NacosError:
+            continue
+        if httpx.URL(admin_endpoint).raw_path == b"/nacos":
+            deployments[connection_id] = PublishDeployment(console_endpoint, admin_endpoint)
+    return deployments
 
 
 class NamespaceDiscoveryRequest(BaseModel):
