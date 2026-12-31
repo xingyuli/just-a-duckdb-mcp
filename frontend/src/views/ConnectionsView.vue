@@ -102,18 +102,19 @@ const connectionTypes = [
   { label: "Nacos", value: "nacos" },
 ];
 const isNacos = computed(() => form.value.connectionType === "nacos");
+const draftEndpoint = computed(() => form.value.endpoint.trim().replace(/\/+$/, ""));
 const isSavedEndpoint = computed(
-  () => editingId.value !== null && form.value.endpoint.trim() === savedEndpoint.value,
+  () => editingId.value !== null && draftEndpoint.value === savedEndpoint.value,
 );
 
 watch(
-  () => [
-    showModal.value,
-    form.value.connectionType,
-    form.value.endpoint.trim(),
-    form.value.username.trim(),
-    form.value.passwordEnv.trim(),
-  ] as const,
+  [
+    showModal,
+    () => form.value.connectionType,
+    draftEndpoint,
+    () => form.value.username.trim(),
+    () => form.value.passwordEnv.trim(),
+  ],
   ([, , endpoint], [, , previousEndpoint]) => {
     namespaceLookup += 1;
     loadingNamespaces.value = false;
