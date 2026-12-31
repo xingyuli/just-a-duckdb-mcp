@@ -22,11 +22,15 @@ The MCP SDK establishes a transport session and sends tool results using server-
 
 The browser's httpOnly cookie identifies an in-memory login session. MCP tool calls use a bearer token created in **Tokens**. The catalog stores its hash, and revoking a token expires its pending scripts. See [browser and MCP routes](adr/0022-cookie-routes-for-the-pages.md) and [login sessions](adr/0024-ui-cookie-is-an-in-memory-id.md).
 
+## Saved connections
+
+The catalog stores each connection's ID, name, connection type, username, credential environment variable, flags, and creation time in `connections`. The database module stores the engine, host, port, allowed databases, and default schema in `database_connections`. The Nacos module stores the Console endpoint and endpoint revision in `nacos_connections` and the selections in `nacos_namespace_selections`. Startup moves settings from older catalog rows into these tables and preserves connection IDs and namespace selection IDs. See [connection type modules](adr/0030-connection-type-modules.md).
+
 ## Nacos connection reads
 
 The Nacos package uses one configured Console URL and resolves a password environment variable in the service process. The browser discovers namespaces from the draft settings. Saving resolves selected IDs to current names and retains the saved label for any previously selected ID that has disappeared from the same endpoint. The picker marks those rows unavailable. The integration uses the v3 namespace list and config detail routes. [Nacos Console API](https://nacos.io/en/docs/v3.0/manual/admin/console-api/)
 
-The catalog saves the endpoint and credential reference with the connection and each selected namespace in its own row. A saved endpoint or credential setting change makes a new endpoint revision. A selection keeps its identity through a name refresh and gets a new identity if removed and added again. The Nacos package checks the target's selection before contacting the server and checks the endpoint revision and selection again after the read.
+A saved endpoint or credential setting change makes a new endpoint revision. A selection keeps its identity through a name refresh and gets a new identity if removed and added again. The Nacos package checks the target's selection before contacting the server and checks the endpoint revision and selection again after the read.
 
 The exact read returns the complete Nacos content and an authenticated, encrypted baseline with the target, endpoint, endpoint revision, selection identity, and Nacos record ID and digest. The service generates the key at startup, so a client reads again after a restart. The service keeps neither per-read baseline state nor config content in the catalog.
 

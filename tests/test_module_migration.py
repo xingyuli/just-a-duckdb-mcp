@@ -1,6 +1,5 @@
-"""Tests for ticket #24 — copy connections and proposals beside the current tables."""
+"""Exercise catalog upgrades and the staged proposal copy."""
 
-import inspect
 from pathlib import Path
 
 import duckdb
@@ -9,6 +8,8 @@ import pytest
 from duckdb_mcp import catalog
 from duckdb_mcp.app import main
 from duckdb_mcp.catalog import module_rows, nacos_proposals
+from duckdb_mcp.connections.nacos import settings as nacos_settings
+from mcp_test_support import create_database_connection
 
 _MYSQL_CREATED = "2024-01-02 03:04:05.123456"
 _DATABASE_CREATED = "2024-02-03 04:05:06"
@@ -32,7 +33,7 @@ def _connect(path: Path) -> duckdb.DuckDBPyConnection:
     return duckdb.connect(str(path))
 
 
-def _create_current_tables(db: duckdb.DuckDBPyConnection) -> None:
+def _create_legacy_tables(db: duckdb.DuckDBPyConnection) -> None:
     db.execute(
         "CREATE TABLE connections ("
         "  id TEXT PRIMARY KEY,"
@@ -105,7 +106,7 @@ def _insert_connection(db, **fields) -> None:
 def _seed_populated(path: Path) -> None:
     db = _connect(path)
     try:
-        _create_current_tables(db)
+        _create_legacy_tables(db)
         _insert_connection(
             db,
             id="mysql-1",
@@ -220,7 +221,7 @@ def _seed_populated(path: Path) -> None:
 def _seed_named_connection(path: Path, connection_id: str, name: str) -> None:
     db = _connect(path)
     try:
-        _create_current_tables(db)
+        _create_legacy_tables(db)
         _insert_connection(
             db,
             id=connection_id,
@@ -269,16 +270,14 @@ def test_transaction_commits_and_rolls_back_together(tmp_path):
 
 
 def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
-    """A catalog that already has the old tables is copied without changing them."""
+    """Connections move into the module tables and old proposal rows stay available."""
     path = tmp_path / "populated.duckdb"
     _seed_populated(path)
     _open(path)
-    assert inspect.signature(module_rows.migrate_open_catalog).parameters == {}
 
     old_connections = _query(
-        "SELECT id, name, connection_type, username, host, port, password_env, "
-        "allowed_databases, default_schema, readonly, prod, endpoint, endpoint_revision, "
-        "created_at FROM duckdb_mcp.connections ORDER BY id"
+        "SELECT id, name, CASE WHEN connection_type = 'mysql' THEN 'database' ELSE connection_type END, "
+        "username, password_env, readonly, prod, created_at FROM duckdb_mcp.connections ORDER BY id"
     )
     old_selections = _query(
         "SELECT connection_id, namespace_id, namespace_name, selection_id "
@@ -298,10 +297,11 @@ def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
     module_rows.migrate_open_catalog()
 
     assert _query(
-        "SELECT id, name, connection_type, username, host, port, password_env, "
-        "allowed_databases, default_schema, readonly, prod, endpoint, endpoint_revision, "
-        "created_at FROM duckdb_mcp.connections ORDER BY id"
+        "SELECT id, name, connection_type, username, password_env, readonly, prod, created_at "
+        "FROM duckdb_mcp.connections ORDER BY id"
     ) == old_connections
+    assert "module_connections" not in _table_names()
+    assert "legacy_connections" not in _table_names()
     assert _query(
         "SELECT connection_id, namespace_id, namespace_name, selection_id "
         "FROM duckdb_mcp.nacos_namespace_selections "
@@ -329,18 +329,12 @@ def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
     ) == [("nacos_namespace_selections",)]
 
     assert _query(
-        f"SELECT id, connection_type FROM {module_rows.MODULE_CONNECTIONS} ORDER BY id"
+        "SELECT id, connection_type FROM duckdb_mcp.connections ORDER BY id"
     ) == [
         ("db-2", "database"),
         ("mysql-1", "database"),
         ("nacos-1", "nacos"),
     ]
-    assert _query(
-        "SELECT connection_type FROM duckdb_mcp.connections WHERE id = 'mysql-1'"
-    ) == [("mysql",)]
-    assert catalog.get_connection_by_id("mysql-1")["connection_type"] == "mysql"
-    assert catalog.get_connection_by_id("mysql-1")["allowed_databases"] == ["a", "z"]
-
     assert _query(
         "SELECT connection_id, engine, host, port, allowed_databases, default_schema "
         "FROM duckdb_mcp.database_connections ORDER BY connection_id"
@@ -349,22 +343,11 @@ def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
         ("mysql-1", "mysql", "db.example.com", 3306, _ALLOWED, "a"),
     ]
     assert _query(
-        f"SELECT m.id, m.name, m.username, m.password_env, m.readonly, m.prod, "
-        f"m.created_at = c.created_at "
-        f"FROM {module_rows.MODULE_CONNECTIONS} m "
-        f"JOIN duckdb_mcp.connections c ON c.id = m.id "
-        f"WHERE m.id = 'mysql-1'"
-    ) == [("mysql-1", "billing", "root", "BILLING_PASSWORD", False, True, True)]
-    assert _query(
-        f"SELECT username, password_env, readonly, prod FROM {module_rows.MODULE_CONNECTIONS} "
-        "WHERE id = 'db-2'"
-    ) == [("reader", "ARCHIVE_PASSWORD", True, False)]
-    assert _query(
         "SELECT connection_id, endpoint, endpoint_revision FROM duckdb_mcp.nacos_connections"
     ) == [("nacos-1", "https://nacos.example.test/console", "rev-1")]
     assert _query(
-        f"SELECT id, name, username, password_env, readonly, prod "
-        f"FROM {module_rows.MODULE_CONNECTIONS} WHERE id = 'nacos-1'"
+        "SELECT id, name, username, password_env, readonly, prod "
+        "FROM duckdb_mcp.connections WHERE id = 'nacos-1'"
     ) == [(
         "nacos-1", "nacos_main", "nacos_user", "NACOS_PASSWORD", False, True,
     )]
@@ -425,7 +408,7 @@ def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
     ]
 
     module_rows.migrate_open_catalog()
-    assert _query(f"SELECT COUNT(*) FROM {module_rows.MODULE_CONNECTIONS}") == [(3,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.connections") == [(3,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.proposals") == [(8,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_script_connections") == [(3,)]
     assert _query(
@@ -438,7 +421,7 @@ def test_failed_copy_rolls_back_and_can_be_retried(tmp_path):
     path = tmp_path / "retry.duckdb"
     db = _connect(path)
     try:
-        _create_current_tables(db)
+        _create_legacy_tables(db)
         _insert_connection(
             db,
             id="retry-mysql",
@@ -488,7 +471,7 @@ def test_failed_copy_rolls_back_and_can_be_retried(tmp_path):
     module_rows.migrate_open_catalog()
     module_rows.migrate_open_catalog()
     assert _query(
-        f"SELECT id, connection_type FROM {module_rows.MODULE_CONNECTIONS} ORDER BY id"
+        "SELECT id, connection_type FROM duckdb_mcp.connections ORDER BY id"
     ) == [("retry-mysql", "database"), ("retry-nacos", "nacos")]
     assert _query(
         "SELECT id, token_id, completed_at IS NULL FROM duckdb_mcp.proposals"
@@ -512,29 +495,28 @@ def test_two_open_catalogs_copy_separate_files(tmp_path):
     module_rows.migrate_open_catalog()
 
     assert _query(
-        f"SELECT id, name, connection_type FROM {module_rows.MODULE_CONNECTIONS}"
+        "SELECT id, name, connection_type FROM duckdb_mcp.connections"
     ) == [("debug-conn", "debug_db", "database")]
     _open(live_path)
     assert _query(
-        f"SELECT id, name, connection_type FROM {module_rows.MODULE_CONNECTIONS}"
+        "SELECT id, name, connection_type FROM duckdb_mcp.connections"
     ) == [("live-conn", "live_db", "database")]
     assert _query(
         "SELECT connection_type FROM duckdb_mcp.connections WHERE id = 'live-conn'"
-    ) == [("mysql",)]
+    ) == [("database",)]
 
 
-def test_fresh_catalog_and_later_saves_stay_on_the_old_tables(tmp_path):
-    """Empty tables are created once, and saves after that copy are not written twice."""
+def test_fresh_catalog_saves_connections_to_extensions(tmp_path):
+    """A repeat startup keeps saved settings and leaves later proposals on their legacy tables."""
     _open(tmp_path / "fresh.duckdb")
     catalog.ensure_tokens_table()
-    catalog.ensure_connections_table()
     catalog.ensure_scripts_table()
     nacos_proposals.initialize()
     module_rows.migrate_open_catalog()
 
     assert _query(
         "SELECT column_name, is_nullable FROM information_schema.columns "
-        "WHERE table_catalog = 'duckdb_mcp' AND table_name = 'module_connections' "
+        "WHERE table_catalog = 'duckdb_mcp' AND table_name = 'connections' "
         "ORDER BY ordinal_position"
     ) == [
         ("id", "NO"),
@@ -546,12 +528,12 @@ def test_fresh_catalog_and_later_saves_stay_on_the_old_tables(tmp_path):
         ("prod", "NO"),
         ("created_at", "NO"),
     ]
-    assert _query(f"SELECT COUNT(*) FROM {module_rows.MODULE_CONNECTIONS}") == [(0,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.connections") == [(0,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.proposals") == [(0,)]
     assert "nacos_namespace_selections" in _table_names()
     assert not any(name.startswith("nacos_namespace_selections_") for name in _table_names())
 
-    database = catalog.create_connection(
+    database = create_database_connection(
         name="billing",
         host="db.example.com",
         port=3306,
@@ -562,42 +544,31 @@ def test_fresh_catalog_and_later_saves_stay_on_the_old_tables(tmp_path):
         prod=True,
     )
     catalog.create_script([database["id"]], "SELECT 1", True, None)
-    catalog.execute(
-        "INSERT INTO duckdb_mcp.connections "
-        "(id, name, connection_type, endpoint, endpoint_revision, username, password_env) "
-        "VALUES ('nacos-after', 'nacos_main', 'nacos', 'https://nacos.example.test/console', "
-        "'rev-after', 'reader', 'NACOS_PASSWORD')"
-    )
-    catalog.execute(
-        "INSERT INTO duckdb_mcp.nacos_namespace_selections VALUES ('nacos-after', 'public', 'Public', 'sel-after')"
+    nacos = nacos_settings.save_settings(
+        "nacos_main", "https://nacos.example.test/console", "reader", "NACOS_PASSWORD",
+        readonly=False, prod=False, namespaces={"public": "Public"},
     )
     token = catalog.create_token("writer")
     catalog.execute(
         "INSERT INTO duckdb_mcp.nacos_proposals "
         '(id, connection_id, connection_name, namespace_id, namespace_name, "group", data_id, '
         "token_id, prod_involved, deadline_at) "
-        "VALUES ('prop-after', 'nacos-after', 'nacos_main', 'public', 'Public', 'DEFAULT_GROUP', "
+        "VALUES ('prop-after', ?, 'nacos_main', 'public', 'Public', 'DEFAULT_GROUP', "
         "'application.yaml', ?, false, now() + INTERVAL 30 SECOND)",
-        [token["id"]],
+        [nacos["id"], token["id"]],
     )
 
     module_rows.migrate_open_catalog()
-    assert _query(f"SELECT COUNT(*) FROM {module_rows.MODULE_CONNECTIONS}") == [(0,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.connections") == [(2,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.proposals") == [(0,)]
-    assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_connections") == [(0,)]
-    assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_connections") == [(0,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_connections") == [(1,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_connections") == [(1,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_scripts") == [(0,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_proposal_targets") == [(0,)]
-    listed = {row["id"]: row for row in catalog.list_connections()}
-    assert listed[database["id"]]["connection_type"] == "mysql"
-    assert listed[database["id"]]["allowed_databases"] == ["a", "z"]
-    assert listed[database["id"]]["default_schema"] == "a"
-    assert listed["nacos-after"]["connection_type"] == "nacos"
-    assert listed["nacos-after"]["allowed_namespaces"] == [{
-        "namespace_id": "public",
-        "namespace_name": "Public",
-        "selection_id": "sel-after",
-    }]
+    assert catalog.get_connection_by_id(database["id"])["connection_type"] == "database"
+    assert database["allowed_databases"] == ["a", "z"]
+    assert database["default_schema"] == "a"
+    assert nacos_settings.get_saved_connection(nacos["id"]) == nacos
     assert catalog.get_script(catalog.list_scripts()[0]["id"])["token_id"] is None
     assert nacos_proposals.get("prop-after")["state"] == "WAIT_FOR_APPROVAL"
 
@@ -613,18 +584,18 @@ def test_startup_copies_each_profile_catalog_after_recovery(monkeypatch, tmp_pat
 
     main(["--catalog", str(live_path), "--theme", "ruby", "--profile", "live"])
     assert _query(
-        f"SELECT id FROM {module_rows.MODULE_CONNECTIONS}"
+        "SELECT id FROM duckdb_mcp.connections"
     ) == [("live-conn",)]
     assert _query(
         "SELECT connection_type FROM duckdb_mcp.connections WHERE id = 'live-conn'"
-    ) == [("mysql",)]
+    ) == [("database",)]
 
     main(["--catalog", str(debug_path), "--theme", "pebble", "--profile", "debug"])
     assert _query(
-        f"SELECT id, connection_type FROM {module_rows.MODULE_CONNECTIONS} ORDER BY id"
+        "SELECT id, connection_type FROM duckdb_mcp.connections ORDER BY id"
     ) == [("debug-mysql", "database"), ("debug-nacos", "nacos")]
     assert _query(
-        "SELECT id FROM duckdb_mcp.module_connections WHERE id = 'live-conn'"
+        "SELECT id FROM duckdb_mcp.connections WHERE id = 'live-conn'"
     ) == []
     assert _query(
         "SELECT state, completed_at IS NULL FROM duckdb_mcp.proposals WHERE id = 'debug-script'"
@@ -656,16 +627,16 @@ def test_startup_copies_each_profile_catalog_after_recovery(monkeypatch, tmp_pat
     ]
     assert _query(
         "SELECT connection_type FROM duckdb_mcp.connections WHERE id = 'debug-mysql'"
-    ) == [("mysql",)]
+    ) == [("database",)]
 
     _open(live_path)
-    assert _query(f"SELECT id FROM {module_rows.MODULE_CONNECTIONS}") == [("live-conn",)]
+    assert _query("SELECT id FROM duckdb_mcp.connections") == [("live-conn",)]
 
 
 def _seed_waiting_recovery(path: Path) -> None:
     db = _connect(path)
     try:
-        _create_current_tables(db)
+        _create_legacy_tables(db)
         _insert_connection(
             db,
             id="debug-mysql",

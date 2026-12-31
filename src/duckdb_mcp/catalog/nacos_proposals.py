@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 
 from duckdb_mcp import catalog
-from duckdb_mcp.catalog import module_rows
 
 _COLUMNS = (
     "id", "connection_id", "connection_name", "namespace_id", "namespace_name",
@@ -75,7 +74,7 @@ def open_review(
             )
             SELECT ?, c.id, c.name, n.namespace_id, n.namespace_name, ?, ?, ?, c.prod,
                    now() + INTERVAL 1 SECOND * ?
-            FROM {module_rows.MODULE_CONNECTIONS} c
+            FROM duckdb_mcp.connections c
             JOIN duckdb_mcp.nacos_connections e ON e.connection_id = c.id
             JOIN duckdb_mcp.nacos_namespace_selections n ON n.connection_id = c.id
             WHERE c.id = ? AND c.connection_type = 'nacos' AND e.endpoint_revision = ?
@@ -152,8 +151,8 @@ def claim(
             return proposal, None
 
         valid_token = row[-1]
-        credentials = db.execute(f"""
-            SELECT c.username, c.password_env FROM {module_rows.MODULE_CONNECTIONS} c
+        credentials = db.execute("""
+            SELECT c.username, c.password_env FROM duckdb_mcp.connections c
             JOIN duckdb_mcp.nacos_connections e ON e.connection_id = c.id
             JOIN duckdb_mcp.nacos_namespace_selections n ON n.connection_id = c.id
             WHERE c.id = ? AND c.connection_type = 'nacos' AND NOT c.readonly

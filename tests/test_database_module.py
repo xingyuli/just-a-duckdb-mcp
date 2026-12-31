@@ -1,4 +1,4 @@
-"""Tests for ticket #25 — database connections are served from the database module."""
+"""Exercise database settings through the Browser API and MCP tools."""
 
 import asyncio
 from functools import partial
@@ -20,6 +20,7 @@ from duckdb_mcp.connections.nacos import settings as nacos_settings
 from duckdb_mcp.tools import list_connections
 from mcp_test_support import bearer_context
 from test_mcp_list_connections import _mcp_session, _rpc
+from test_module_migration import _connect, _create_legacy_tables, _insert_connection
 from test_nacos_connections import ConsoleFixture, _CONTENT, _PASSWORD, _SETTINGS, _TARGET
 
 _CONNECTION_ID = "mysql-1"
@@ -30,7 +31,7 @@ _ALLOWED = '["z", "a"]'
 def _open(path: Path) -> None:
     catalog.init(str(path))
     catalog.ensure_tokens_table()
-    catalog.ensure_connections_table()
+    module_rows.migrate_open_catalog()
 
 
 def _client() -> TestClient:
@@ -41,28 +42,25 @@ def _client() -> TestClient:
     return client
 
 
-def _insert_wide_mysql() -> None:
-    catalog.execute(
-        "INSERT INTO duckdb_mcp.connections ("
-        "  id, name, username, host, port, password_env, allowed_databases,"
-        "  default_schema, readonly, prod, connection_type, created_at"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mysql', ?)",
-        [
-            _CONNECTION_ID, "billing", "root", "db.example.com", 3306,
-            "BILLING_PASSWORD", _ALLOWED, "a", False, True, _CREATED,
-        ],
-    )
+def _seed_wide_mysql(path: Path) -> None:
+    db = _connect(path)
+    try:
+        _create_legacy_tables(db)
+        _insert_connection(
+            db, id=_CONNECTION_ID, name="billing", username="root", host="db.example.com",
+            port=3306, password_env="BILLING_PASSWORD", allowed_databases=_ALLOWED,
+            default_schema="a", readonly=False, prod=True, created_at=_CREATED,
+        )
+    finally:
+        db.close()
 
 
 def _module_settings(connection_id: str):
     return catalog.execute(
-        "SELECT m.name, m.connection_type, m.username, m.password_env, m.readonly, m.prod, "
-        "d.engine, d.host, d.port, d.allowed_databases, d.default_schema, "
-        "m.created_at = c.created_at "
-        f"FROM {module_rows.MODULE_CONNECTIONS} m "
-        "JOIN duckdb_mcp.database_connections d ON d.connection_id = m.id "
-        "JOIN duckdb_mcp.connections c ON c.id = m.id "
-        "WHERE m.id = ?",
+        "SELECT c.name, c.connection_type, c.username, c.password_env, c.readonly, c.prod, "
+        "d.engine, d.host, d.port, d.allowed_databases, d.default_schema, c.created_at "
+        "FROM duckdb_mcp.connections c "
+        "JOIN duckdb_mcp.database_connections d ON d.connection_id = c.id WHERE c.id = ?",
         [connection_id],
     ).fetchone()
 
@@ -84,9 +82,9 @@ def _read(secret: str, connection_id: str, name: str, schema: str) -> dict:
 
 def test_migrated_database_connection_keeps_its_id_and_serves_a_read(tmp_path, monkeypatch):
     """A copied database connection keeps its id and is read from the module rows."""
-    _open(tmp_path / "catalog.duckdb")
-    _insert_wide_mysql()
-    module_rows.migrate_open_catalog()
+    path = tmp_path / "catalog.duckdb"
+    _seed_wide_mysql(path)
+    _open(path)
     secret = catalog.create_token("reader")["secret"]
     captured: list[dict] = []
 
@@ -101,18 +99,13 @@ def test_migrated_database_connection_keeps_its_id_and_serves_a_read(tmp_path, m
     monkeypatch.setattr(database_sql, "_attach_connections", attach)
     client = _client()
 
-    assert _module_settings(_CONNECTION_ID) == (
+    assert _module_settings(_CONNECTION_ID)[:-1] == (
         "billing", "database", "root", "BILLING_PASSWORD", False, True,
-        "mysql", "db.example.com", 3306, _ALLOWED, "a", True,
+        "mysql", "db.example.com", 3306, _ALLOWED, "a",
     )
-    assert catalog.execute(
-        "SELECT connection_type, host FROM duckdb_mcp.connections WHERE id = ?",
-        [_CONNECTION_ID],
-    ).fetchone() == ("mysql", "db.example.com")
-
     listed = client.get("/api/connections").json()
     assert listed == [{
-        **{key: listed[0][key] for key in ("created_at",)},
+        "created_at": _CREATED.replace(" ", "T"),
         "id": _CONNECTION_ID,
         "name": "billing",
         "username": "root",
@@ -123,7 +116,8 @@ def test_migrated_database_connection_keeps_its_id_and_serves_a_read(tmp_path, m
         "default_schema": "a",
         "readonly": False,
         "prod": True,
-        "connection_type": "mysql",
+        "connection_type": "database",
+        "engine": "mysql",
     }]
     assert _discover(secret) == [{
         "id": _CONNECTION_ID,
@@ -136,7 +130,7 @@ def test_migrated_database_connection_keeps_its_id_and_serves_a_read(tmp_path, m
     }]
 
     catalog.execute(
-        f"UPDATE {module_rows.MODULE_CONNECTIONS} "
+        "UPDATE duckdb_mcp.connections "
         "SET name = ?, username = ?, password_env = ?, readonly = ?, prod = ? WHERE id = ?",
         ["module_billing", "module_user", "MODULE_PASSWORD", True, False, _CONNECTION_ID],
     )
@@ -146,19 +140,19 @@ def test_migrated_database_connection_keeps_its_id_and_serves_a_read(tmp_path, m
         ["percona", "module.example", 3308, _CONNECTION_ID],
     )
 
-    diverged = client.get("/api/connections").json()[0]
-    assert diverged["id"] == _CONNECTION_ID
-    assert diverged["name"] == "module_billing"
-    assert diverged["username"] == "module_user"
-    assert diverged["password_env"] == "MODULE_PASSWORD"
-    assert diverged["host"] == "module.example"
-    assert diverged["port"] == 3308
-    assert diverged["allowed_databases"] == ["a", "z"]
-    assert diverged["default_schema"] == "a"
-    assert diverged["readonly"] is True
-    assert diverged["prod"] is False
-    assert diverged["connection_type"] == "mysql"
-    assert catalog.get_connection_by_id(_CONNECTION_ID)["host"] == "db.example.com"
+    settings = client.get("/api/connections").json()[0]
+    assert settings["id"] == _CONNECTION_ID
+    assert settings["name"] == "module_billing"
+    assert settings["username"] == "module_user"
+    assert settings["password_env"] == "MODULE_PASSWORD"
+    assert settings["host"] == "module.example"
+    assert settings["port"] == 3308
+    assert settings["allowed_databases"] == ["a", "z"]
+    assert settings["default_schema"] == "a"
+    assert settings["readonly"] is True
+    assert settings["prod"] is False
+    assert settings["connection_type"] == "database"
+    assert settings["engine"] == "percona"
     assert _discover(secret) == [{
         "id": _CONNECTION_ID,
         "name": "module_billing",
@@ -179,15 +173,15 @@ def test_migrated_database_connection_keeps_its_id_and_serves_a_read(tmp_path, m
     assert captured[-1]["password_env"] == "MODULE_PASSWORD"
 
     tested = client.post("/api/connections/test", json={
-        "name": diverged["name"],
-        "username": diverged["username"],
-        "host": diverged["host"],
-        "port": diverged["port"],
-        "password_env": diverged["password_env"],
-        "allowed_databases": diverged["allowed_databases"],
-        "default_schema": diverged["default_schema"],
-        "readonly": diverged["readonly"],
-        "prod": diverged["prod"],
+        "name": settings["name"],
+        "username": settings["username"],
+        "host": settings["host"],
+        "port": settings["port"],
+        "password_env": settings["password_env"],
+        "allowed_databases": settings["allowed_databases"],
+        "default_schema": settings["default_schema"],
+        "readonly": settings["readonly"],
+        "prod": settings["prod"],
     })
     assert tested.status_code == 200, tested.text
     assert captured[-1]["host"] == "module.example"
@@ -199,11 +193,10 @@ def test_migrated_database_connection_keeps_its_id_and_serves_a_read(tmp_path, m
     assert default_only.json()["id"] == _CONNECTION_ID
     assert default_only.json()["default_schema"] == "z"
     assert catalog.execute(
-        "SELECT c.allowed_databases, d.allowed_databases, c.default_schema, d.default_schema, "
-        "d.engine FROM duckdb_mcp.connections c "
-        "JOIN duckdb_mcp.database_connections d ON d.connection_id = c.id WHERE c.id = ?",
+        "SELECT allowed_databases, default_schema, engine "
+        "FROM duckdb_mcp.database_connections WHERE connection_id = ?",
         [_CONNECTION_ID],
-    ).fetchone() == (_ALLOWED, _ALLOWED, "z", "z", "percona")
+    ).fetchone() == (_ALLOWED, "z", "percona")
 
     edited = client.patch(f"/api/connections/{_CONNECTION_ID}", json={
         "name": "billing_edited",
@@ -226,82 +219,24 @@ def test_migrated_database_connection_keeps_its_id_and_serves_a_read(tmp_path, m
     assert body["default_schema"] == "extra"
     assert body["password_env"] == "EDITED_PASSWORD"
     assert body["username"] == "editor"
-    assert body["connection_type"] == "mysql"
+    assert body["connection_type"] == "database"
+    assert body["engine"] == "percona"
+    assert [body] == client.get("/api/connections").raise_for_status().json()
+    assert body == client.patch(f"/api/connections/{_CONNECTION_ID}", json={}).raise_for_status().json()
+    discovered = _discover(secret)[0]
+    assert discovered == {key: body[key] for key in discovered}
     assert _module_settings(_CONNECTION_ID) == (
         "billing_edited", "database", "editor", "EDITED_PASSWORD", False, True,
-        "percona", "edited.example", 3310, '["extra", "a"]', "extra", True,
+        "percona", "edited.example", 3310, '["extra", "a"]', "extra",
+        database_settings.get_saved_connection(_CONNECTION_ID)["created_at"],
     )
-    assert catalog.execute(
-        "SELECT name, host, port, connection_type FROM duckdb_mcp.connections WHERE id = ?",
-        [_CONNECTION_ID],
-    ).fetchone() == ("billing_edited", "edited.example", 3310, "mysql")
     assert _read(secret, _CONNECTION_ID, "billing_edited", "extra")["rows"] == [[7]]
     assert captured[-1]["host"] == "edited.example"
     assert captured[-1]["engine"] == "percona"
 
 
-def test_wide_only_database_connection_still_lists_edits_and_reads(tmp_path, monkeypatch):
-    """A row written only to the wide table still lists, edits, and serves a read."""
-    _open(tmp_path / "catalog.duckdb")
-    module_rows.migrate_open_catalog()
-    saved = catalog.create_connection(
-        name="wide_only",
-        host="wide.example",
-        port=3306,
-        password_env="DB_PASSWORD",
-        allowed_databases=["orders"],
-        default_schema="orders",
-        username="wide_user",
-        readonly=True,
-    )
-    assert catalog.execute(
-        "SELECT COUNT(*) FROM duckdb_mcp.database_connections WHERE connection_id = ?",
-        [saved["id"]],
-    ).fetchone() == (0,)
-    secret = catalog.create_token("reader")["secret"]
-    assert _discover(secret) == [{
-        "id": saved["id"],
-        "name": "wide_only",
-        "connection_type": "database",
-        "engine": "mysql",
-        "allowed_databases": ["orders"],
-        "readonly": True,
-        "prod": False,
-    }]
-
-    captured: list[dict] = []
-
-    def attach(db, connections):
-        captured.append(connections[0])
-        name = connections[0]["name"]
-        schema = connections[0]["default_schema"]
-        db.execute(f"ATTACH ':memory:' AS {name}")
-        db.execute(f"CREATE SCHEMA {name}.{schema}")
-        db.execute(f"CREATE TABLE {name}.{schema}.items AS SELECT 1 AS id")
-
-    monkeypatch.setattr(database_sql, "_attach_connections", attach)
-    assert _read(secret, saved["id"], "wide_only", "orders")["rows"] == [[1]]
-    assert captured[-1]["host"] == "wide.example"
-
-    client = _client()
-    edited = client.patch(
-        f"/api/connections/{saved['id']}", json={"host": "10.0.0.8", "port": 3307},
-    )
-    assert edited.status_code == 200, edited.text
-    assert edited.json()["id"] == saved["id"]
-    assert edited.json()["host"] == "10.0.0.8"
-    assert edited.json()["connection_type"] == "mysql"
-    assert _module_settings(saved["id"])[6:9] == ("mysql", "10.0.0.8", 3307)
-    assert catalog.execute(
-        "SELECT host, port, connection_type FROM duckdb_mcp.connections WHERE id = ?",
-        [saved["id"]],
-    ).fetchone() == ("10.0.0.8", 3307, "mysql")
-    assert _read(secret, saved["id"], "wide_only", "orders")["rows"] == [[1]]
-    assert captured[-1]["host"] == "10.0.0.8"
-
-
-def test_delete_removes_the_module_and_wide_rows(tmp_path):
-    """Deleting a database connection removes both copies and leaves Nacos in place."""
+def test_delete_removes_the_shared_row_and_database_settings(tmp_path):
+    """Deleting a database connection leaves Nacos settings available."""
     _open(tmp_path / "catalog.duckdb")
     client = _client()
     created = client.post("/api/connections", json={
@@ -317,10 +252,10 @@ def test_delete_removes_the_module_and_wide_rows(tmp_path):
     })
     assert created.status_code == 200, created.text
     connection_id = created.json()["id"]
-    assert created.json()["connection_type"] == "mysql"
+    assert created.json()["connection_type"] == "database"
+    assert created.json()["engine"] == "mysql"
     assert _module_settings(connection_id)[:2] == ("billing", "database")
 
-    module_rows.migrate_nacos_connections()
     nacos = nacos_settings.save_settings(
         "nacos_main",
         endpoint="https://nacos.example.test/console",
@@ -339,10 +274,6 @@ def test_delete_removes_the_module_and_wide_rows(tmp_path):
     deleted = client.delete(f"/api/connections/{connection_id}")
     assert deleted.status_code == 204
     assert catalog.get_connection_by_id(connection_id) is None
-    assert catalog.execute(
-        f"SELECT COUNT(*) FROM {module_rows.MODULE_CONNECTIONS} WHERE id = ?",
-        [connection_id],
-    ).fetchone() == (0,)
     assert catalog.execute(
         "SELECT COUNT(*) FROM duckdb_mcp.database_connections WHERE connection_id = ?",
         [connection_id],
@@ -404,7 +335,8 @@ def test_nacos_connection_still_saves_lists_and_reads(tmp_path, monkeypatch):
 def test_connections_page_still_labels_mysql():
     """The page keeps the MySQL label and can still edit the database fields."""
     source = Path("frontend/src/views/ConnectionsView.vue").read_text()
-    assert 'row.connection_type === "nacos" ? "Nacos" : "MySQL"' in source
+    assert 'mysql: "MySQL"' in source
+    assert "engineLabels[row.engine]" in source
     assert "host: form.value.host" in source
     assert "payload.port = form.value.port" in source
     assert "allowed_databases: prepared.names" in source

@@ -32,7 +32,8 @@ interface ConnectionBase {
 }
 
 interface DatabaseConnection extends ConnectionBase {
-  connection_type: "mysql" | "database";
+  connection_type: "database";
+  engine: "mysql";
   host: string;
   port: number | null;
   allowed_databases: string[];
@@ -42,6 +43,7 @@ interface DatabaseConnection extends ConnectionBase {
 interface NacosConnection extends ConnectionBase {
   connection_type: "nacos";
   endpoint: string;
+  endpoint_revision: string;
   allowed_namespaces: NacosNamespace[];
 }
 
@@ -95,6 +97,7 @@ const savedNamespaces = ref<NacosNamespace[]>([]);
 const availableNamespaces = ref<NacosNamespace[] | null>(null);
 const selectedNamespaceIds = ref<string[]>([]);
 
+const engineLabels: Record<DatabaseConnection["engine"], string> = { mysql: "MySQL" };
 const connectionTypes = [
   { label: "Database (MySQL)", value: "database" },
   { label: "Nacos", value: "nacos" },
@@ -538,7 +541,7 @@ const columns = computed<DataTableColumns<Connection>>(() => [
     title: "Type",
     key: "connection_type",
     width: 90,
-    render: (row) => row.connection_type === "nacos" ? "Nacos" : "MySQL",
+    render: (row) => row.connection_type === "nacos" ? "Nacos" : engineLabels[row.engine],
   },
   {
     title: "Address",

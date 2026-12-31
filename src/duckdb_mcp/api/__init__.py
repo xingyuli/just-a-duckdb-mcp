@@ -18,6 +18,7 @@ from duckdb_mcp.connections.database.settings import (
     create_connection as save_database_connection,
     create_settings as create_database_settings,
     delete_connection as delete_database_connection,
+    get_saved_connection as get_database_connection,
     update_connection as update_database_connection,
     update_settings as update_database_settings,
 )
@@ -244,15 +245,18 @@ def create_api_router(
     async def list_connections(request: Request):
         """List all connections. Includes ``password_env``, omits the password value."""
         _check_cookie(request)
-        connections = []
-        for connection in catalog.list_connections():
-            if catalog.connection_type(connection) == "nacos":
-                saved = nacos_settings.browser_connection(connection)
-            else:
-                saved = database_browser_connection(connection)
-            if saved is not None:
-                connections.append(saved)
-        return connections
+        def read(db):
+            connections = []
+            for connection in catalog.list_connections(db=db):
+                if connection["connection_type"] == "nacos":
+                    saved = nacos_settings.browser_connection(db, connection)
+                else:
+                    saved = database_browser_connection(db, connection)
+                if saved is not None:
+                    connections.append(saved)
+            return connections
+
+        return catalog.transaction(read)
 
     @router.post("/connections")
     async def create_connection(
@@ -272,14 +276,6 @@ def create_api_router(
             settings = create_database_settings(body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        # --- Unique name ---------------------------------------------------
-        for existing in catalog.list_connections():
-            if existing["name"] == body.name:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"A connection named '{body.name}' already exists.",
-                )
 
         try:
             conn = save_database_connection(settings)
@@ -316,7 +312,7 @@ def create_api_router(
         if existing is None:
             raise HTTPException(status_code=404, detail="Connection not found")
 
-        is_nacos = catalog.connection_type(existing) == "nacos"
+        is_nacos = existing["connection_type"] == "nacos"
         if isinstance(body, nacos_settings.UpdateNacosConnectionRequest):
             if not is_nacos:
                 raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
@@ -333,20 +329,13 @@ def create_api_router(
         if is_nacos:
             raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
 
-        current = database_browser_connection(existing)
+        current = get_database_connection(conn_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="Connection not found")
         try:
             settings = update_database_settings(body, current)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        # --- Unique name check when renaming ------------------------------
-        if body.name is not None and body.name != current["name"]:
-            for conn in catalog.list_connections():
-                if conn["id"] != conn_id and conn["name"] == body.name:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"A connection named '{body.name}' already exists.",
-                    )
 
         try:
             updated = update_database_connection(conn_id, settings)
@@ -365,7 +354,7 @@ def create_api_router(
         """Delete a saved connection using its connection module."""
         _check_cookie(request)
         existing = catalog.get_connection_by_id(conn_id)
-        is_nacos = existing is not None and catalog.connection_type(existing) == "nacos"
+        is_nacos = existing is not None and existing["connection_type"] == "nacos"
         try:
             deleted = (
                 nacos_settings.delete_connection(conn_id) if is_nacos

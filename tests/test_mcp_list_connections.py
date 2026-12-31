@@ -11,19 +11,21 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
+from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.app import main
 from duckdb_mcp.connections.database import mcp_tools as database_tools
 from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.database import sql as database_sql
+from duckdb_mcp.connections.nacos import settings as nacos_settings
 from duckdb_mcp.tools import list_connections
-from mcp_test_support import bearer_context
+from mcp_test_support import bearer_context, create_database_connection
 
 
 def _setup_catalog(db_path: str) -> str:
     """Initialise a fresh catalog and return a valid bearer token."""
     catalog.init(db_path)
     catalog.ensure_tokens_table()
-    catalog.ensure_connections_table()
+    module_rows.migrate_open_catalog()
 
     token = catalog.create_token("test-token")
     return token["secret"]
@@ -31,7 +33,7 @@ def _setup_catalog(db_path: str) -> str:
 
 def _create_connection(name: str = "my_conn", username: str = "root"):
     """Insert a connection and return its full row from the catalog."""
-    return catalog.create_connection(
+    return create_database_connection(
         name=name,
         host="db.example.com",
         port=3306,
@@ -109,7 +111,7 @@ class TestMCPListConnections:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog(db_path)
-            connection = catalog.create_connection(
+            connection = create_database_connection(
                 name="qimiolab",
                 host="db.example.com",
                 port=3306,
@@ -135,7 +137,7 @@ class TestMCPListConnections:
                 "qimiolab_uc_prod",
             ]
             assert "default_schema" not in entry
-            assert catalog.get_connection_by_id(connection["id"])["default_schema"] == "qimiolab_uc_prod"
+            assert database_settings.get_saved_connection(connection["id"])["default_schema"] == "qimiolab_uc_prod"
 
     def test_omits_password_fields(self):
         """The tool result excludes login and endpoint settings."""
@@ -385,7 +387,7 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
 
     def verify(app, **kwargs):
         token = catalog.create_token("test-token")
-        saved = catalog.create_connection(
+        saved = create_database_connection(
             name="saved_mysql",
             host="mysql.example.test",
             port=3306,
@@ -395,10 +397,9 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
             username="mysql_user",
             prod=True,
         )
-        other = _create_connection(name="other")
-        catalog.execute(
-            "UPDATE duckdb_mcp.connections SET connection_type = 'nacos' WHERE id = ?",
-            [other["id"]],
+        other = nacos_settings.save_settings(
+            "other", "https://nacos.example.test/console", "reader", "NACOS_PASSWORD",
+            readonly=False, prod=False, namespaces={},
         )
 
         read_sql = "SELECT id FROM saved_mysql.orders.items ORDER BY id"

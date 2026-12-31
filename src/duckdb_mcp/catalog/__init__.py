@@ -2,7 +2,6 @@
 
 import re
 import threading
-import uuid
 from typing import Literal
 
 import duckdb
@@ -498,242 +497,74 @@ def is_plain_identifier(s: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _migrate_default_schema() -> None:
-    """Backfill the explicit default once from catalogs that stored it first."""
-    with _lock:
-        db = get_connection()
-        if _column_exists("connections", "default_schema", db=db):
-            return
-
-        db.execute("BEGIN TRANSACTION")
-        try:
-            db.execute("ALTER TABLE duckdb_mcp.connections ADD COLUMN default_schema TEXT")
-            db.execute(
-                "UPDATE duckdb_mcp.connections "
-                "SET default_schema = json_extract_string(allowed_databases, '$[0]') "
-                "WHERE connection_type IN ('mysql', 'database')"
-            )
-            db.execute("COMMIT")
-        except Exception:
-            db.execute("ROLLBACK")
-            raise
+_CONNECTION_FIELDS = (
+    "id", "name", "connection_type", "username", "password_env",
+    "readonly", "prod", "created_at",
+)
+_CONNECTION_SELECT = f"SELECT {', '.join(_CONNECTION_FIELDS)} FROM duckdb_mcp.connections"
+_CONNECTION_EDIT_FIELDS = ("name", "username", "password_env", "readonly", "prod")
 
 
-def ensure_connections_table() -> None:
-    """Create the connections table if it does not exist."""
-    execute(
-        "CREATE TABLE IF NOT EXISTS duckdb_mcp.connections ("
-        "  id TEXT PRIMARY KEY,"
-        "  name TEXT NOT NULL UNIQUE,"
-        "  username TEXT NOT NULL DEFAULT '',"
-        "  host TEXT,"
-        "  port INTEGER DEFAULT 3306,"
-        "  password_env TEXT NOT NULL,"
-        "  allowed_databases TEXT,"
-        "  default_schema TEXT,"
-        "  readonly BOOLEAN NOT NULL DEFAULT false,"
-        "  prod BOOLEAN NOT NULL DEFAULT false,"
-        "  connection_type TEXT NOT NULL DEFAULT 'mysql',"
-        "  endpoint TEXT,"
-        "  endpoint_revision TEXT,"
-        "  created_at TIMESTAMP NOT NULL DEFAULT now()"
-        ")"
-    )
-    if not _column_exists("connections", "username"):
-        execute(
-            "ALTER TABLE duckdb_mcp.connections "
-            "ADD COLUMN username TEXT NOT NULL DEFAULT ''"
+def _ensure_connections_table(db) -> None:
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS duckdb_mcp.connections (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            connection_type TEXT NOT NULL,
+            username TEXT NOT NULL DEFAULT '',
+            password_env TEXT,
+            readonly BOOLEAN NOT NULL DEFAULT false,
+            prod BOOLEAN NOT NULL DEFAULT false,
+            created_at TIMESTAMP NOT NULL DEFAULT now()
         )
-    if not _column_exists("connections", "endpoint"):
-        execute("ALTER TABLE duckdb_mcp.connections ADD COLUMN endpoint TEXT")
-    if not _column_exists("connections", "endpoint_revision"):
-        execute("ALTER TABLE duckdb_mcp.connections ADD COLUMN endpoint_revision TEXT")
-    _migrate_default_schema()
-    for (column,) in execute(
-        "SELECT column_name FROM information_schema.columns "
-        "WHERE table_catalog = 'duckdb_mcp' AND table_name = 'connections' "
-        "AND column_name IN ('host', 'port', 'allowed_databases') AND is_nullable = 'NO'"
-    ).fetchall():
-        execute(f"ALTER TABLE duckdb_mcp.connections ALTER COLUMN {column} DROP NOT NULL")
-    execute(
-        "CREATE TABLE IF NOT EXISTS duckdb_mcp.nacos_namespace_selections ("
-        "  connection_id TEXT NOT NULL,"
-        "  namespace_id TEXT NOT NULL,"
-        "  namespace_name TEXT NOT NULL,"
-        "  selection_id TEXT NOT NULL,"
-        "  PRIMARY KEY (connection_id, namespace_id)"
-        ")"
-    )
+    """)
 
 
-_CONNECTION_SELECT = """
-    SELECT id, name, username, host, port, password_env, allowed_databases,
-           readonly, prod, connection_type, created_at, default_schema, endpoint, endpoint_revision,
-           (
-               SELECT list(struct_pack(
-                   namespace_id := n.namespace_id,
-                   namespace_name := n.namespace_name,
-                   selection_id := n.selection_id
-               ) ORDER BY n.namespace_id)
-               FROM duckdb_mcp.nacos_namespace_selections n
-               WHERE n.connection_id = c.id
-           )
-    FROM duckdb_mcp.connections c
-"""
+def list_connections(*, db=None) -> list[dict]:
+    """Return the shared connection rows ordered by newest first."""
+    if db is None:
+        with _lock:
+            return list_connections(db=get_connection())
+    rows = db.execute(_CONNECTION_SELECT + " ORDER BY created_at DESC").fetchall()
+    return [dict(zip(_CONNECTION_FIELDS, row)) for row in rows]
 
 
-def _row_to_connection(row) -> dict:
-    """Convert a DuckDB row tuple into a connection dict."""
-    import json
-
-    if row[9] == "nacos":
-        return {
-            "id": row[0],
-            "name": row[1],
-            "username": row[2],
-            "password_env": row[5],
-            "readonly": row[7],
-            "prod": row[8],
-            "connection_type": row[9],
-            "created_at": row[10],
-            "endpoint": row[12],
-            "endpoint_revision": row[13],
-            "allowed_namespaces": row[14] or [],
-        }
-
-    return {
-        "id": row[0],
-        "name": row[1],
-        "username": row[2],
-        "host": row[3],
-        "port": row[4],
-        "password_env": row[5],
-        "allowed_databases": sorted(json.loads(row[6])),
-        "default_schema": row[11],
-        "readonly": row[7],
-        "prod": row[8],
-        "connection_type": row[9],
-        "created_at": row[10],
-    }
+def get_connection_by_id(connection_id: str, *, db=None) -> dict | None:
+    """Return the shared row for one connection."""
+    if db is None:
+        with _lock:
+            return get_connection_by_id(connection_id, db=get_connection())
+    row = db.execute(_CONNECTION_SELECT + " WHERE id = ?", [connection_id]).fetchone()
+    return dict(zip(_CONNECTION_FIELDS, row)) if row is not None else None
 
 
-def connection_type(connection: dict) -> str:
-    """Resolve the connection package for a catalog row."""
-    stored_type = connection["connection_type"]
-    return "database" if stored_type == "mysql" else stored_type
-
-
-def create_connection(
-    name: str,
-    host: str,
-    port: int,
-    password_env: str,
-    allowed_databases: list[str],
-    username: str = "",
-    readonly: bool = False,
-    prod: bool = False,
-    *,
-    default_schema: str,
-) -> dict:
-    """Insert a new connection row and return it."""
-    import json
-
-    conn_id = str(uuid.uuid4())
-    allowed_json = json.dumps(allowed_databases)
-
-    execute(
+def insert_connection(db, connection_id: str, connection_type: str, fields: dict) -> None:
+    """Insert the shared row inside the module's settings transaction."""
+    db.execute(
         "INSERT INTO duckdb_mcp.connections "
-        "(id, name, username, host, port, password_env, allowed_databases, default_schema, readonly, prod) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [conn_id, name, username, host, port, password_env, allowed_json, default_schema, readonly, prod],
+        "(id, connection_type, name, username, password_env, readonly, prod) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [connection_id, connection_type, *(fields[key] for key in _CONNECTION_EDIT_FIELDS)],
     )
 
-    connection = get_connection_by_id(conn_id)
-    assert connection is not None
-    return connection
+
+def update_connection(db, connection_id: str, fields: dict) -> None:
+    """Update the supplied shared fields inside the module's settings transaction."""
+    keys = [key for key in _CONNECTION_EDIT_FIELDS if key in fields]
+    if keys:
+        assignments = ", ".join(f"{key} = ?" for key in keys)
+        db.execute(
+            f"UPDATE duckdb_mcp.connections SET {assignments} WHERE id = ?",
+            [*(fields[key] for key in keys), connection_id],
+        )
 
 
-def list_connections() -> list[dict]:
-    """Return all connection rows ordered by created_at DESC."""
-    with _lock:
-        rows = get_connection().execute(_CONNECTION_SELECT + " ORDER BY created_at DESC").fetchall()
-    return [_row_to_connection(row) for row in rows]
-
-
-def get_connection_by_id(conn_id: str) -> dict | None:
-    """Return a single connection by id, or None."""
-    with _lock:
-        return _get_connection_by_id(get_connection(), conn_id)
-
-
-def _get_connection_by_id(db: duckdb.DuckDBPyConnection, conn_id: str) -> dict | None:
-    row = db.execute(_CONNECTION_SELECT + " WHERE id = ?", [conn_id]).fetchone()
-    return _row_to_connection(row) if row is not None else None
-
-
-def update_connection(
-    conn_id: str,
-    name: str | None = None,
-    username: str | None = None,
-    host: str | None = None,
-    port: int | None = None,
-    password_env: str | None = None,
-    allowed_databases: list[str] | None = None,
-    readonly: bool | None = None,
-    prod: bool | None = None,
-    *,
-    default_schema: str | None = None,
-) -> dict | None:
-    """Update fields on an existing connection. Returns the updated row or None."""
-    import json
-
-    sets: list[str] = []
-    params: list = []
-
-    if name is not None:
-        sets.append("name = ?")
-        params.append(name)
-    if username is not None:
-        sets.append("username = ?")
-        params.append(username)
-    if host is not None:
-        sets.append("host = ?")
-        params.append(host)
-    if port is not None:
-        sets.append("port = ?")
-        params.append(port)
-    if password_env is not None:
-        sets.append("password_env = ?")
-        params.append(password_env)
-    if allowed_databases is not None:
-        sets.append("allowed_databases = ?")
-        params.append(json.dumps(allowed_databases))
-    if default_schema is not None:
-        sets.append("default_schema = ?")
-        params.append(default_schema)
-    if readonly is not None:
-        sets.append("readonly = ?")
-        params.append(readonly)
-    if prod is not None:
-        sets.append("prod = ?")
-        params.append(prod)
-
-    if not sets:
-        return get_connection_by_id(conn_id)
-
-    params.append(conn_id)
-
-    row = execute(
-        f"UPDATE duckdb_mcp.connections SET {', '.join(sets)} WHERE id = ? "
-        "RETURNING id, name, username, host, port, password_env, allowed_databases, "
-        "readonly, prod, connection_type, created_at, default_schema",
-        params,
-    ).fetchone()
-
-    if row is None:
-        return None
-
-    return _row_to_connection(row)
+def delete_connection(db, connection_id: str, connection_type: str) -> bool:
+    """Delete the shared row inside the module's settings transaction."""
+    return db.execute(
+        "DELETE FROM duckdb_mcp.connections WHERE id = ? AND connection_type = ? RETURNING id",
+        [connection_id, connection_type],
+    ).fetchone() is not None
 
 
 # ---------------------------------------------------------------------------

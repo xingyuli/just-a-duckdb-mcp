@@ -4,9 +4,12 @@ import asyncio
 import threading
 from collections.abc import Callable, Mapping
 
+from duckdb import DuckDBPyConnection
 from mcp.server.mcpserver import Context, MCPServer
 
 from duckdb_mcp import catalog
+
+ConnectionResources = Mapping[str, Callable[[DuckDBPyConnection, dict], dict | None]]
 
 # Set at startup by app.py before any tool is called.
 wait_registry: dict[str, threading.Event] = {}
@@ -25,34 +28,33 @@ def require_token(ctx: Context) -> str:
 
 
 def list_connections(
-    ctx: Context, connection_resources: Mapping[str, Callable[[dict], dict | None]]
+    ctx: Context, connection_resources: ConnectionResources
 ) -> list[dict]:
     require_token(ctx)
 
-    entries = []
-    for connection in catalog.list_connections():
-        if connection["name"] == catalog.CATALOG_DB_NAME:
-            continue
-        connection_type = catalog.connection_type(connection)
-        describe_resources = connection_resources.get(connection_type)
-        if describe_resources is None:
-            continue
-        resources = describe_resources(connection)
-        if resources is None:
-            continue
-        entries.append({
-            "id": connection["id"],
-            "name": connection["name"],
-            "connection_type": connection_type,
-            "readonly": connection["readonly"],
-            "prod": connection["prod"],
-            **resources,
-        })
-    return entries
+    def read(db):
+        entries = []
+        for connection in catalog.list_connections(db=db):
+            if connection["name"] == catalog.CATALOG_DB_NAME:
+                continue
+            connection_type = connection["connection_type"]
+            describe_resources = connection_resources.get(connection_type)
+            if describe_resources is None:
+                continue
+            resources = describe_resources(db, connection)
+            if resources is None:
+                continue
+            entries.append({
+                **{key: connection[key] for key in ("id", "name", "connection_type", "readonly", "prod")},
+                **resources,
+            })
+        return entries
+
+    return catalog.transaction(read)
 
 
 def create_mcp_server(
-    connection_resources: Mapping[str, Callable[[dict], dict | None]],
+    connection_resources: ConnectionResources,
 ) -> MCPServer:
     server = MCPServer("duckdb-mcp")
 

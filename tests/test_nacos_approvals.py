@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import app, catalog
-from duckdb_mcp.catalog import module_rows, nacos_proposals
+from duckdb_mcp.catalog import nacos_proposals
 from duckdb_mcp.connections.nacos import review, settings
 from test_mcp_list_connections import _mcp_session, _rpc
 from test_nacos_connections import (
@@ -20,6 +20,7 @@ from test_nacos_connections import (
     _TARGET, _UPSTREAM_TOKEN,
     console,
 )
+from mcp_test_support import create_database_connection
 
 _REPLACEMENT = "timeout_seconds: 30\r\nmessage: café  \r\n# proposed\t \n"
 _QUEUE = "/api/approvals"
@@ -104,7 +105,7 @@ def _pending(web, headers, connection, *, replacement=_REPLACEMENT, raw_response
 def test_review_decline_and_keep_only_metadata(service, console, caplog, action):
     caplog.set_level("INFO")
     web, headers, connection, token = service
-    mysql = catalog.create_connection(
+    mysql = create_database_connection(
         "mysql_live", "db.example.test", 3306, "SQL_PASSWORD", ["orders"], default_schema="orders"
     )
     script = catalog.create_script([mysql["id"]], "UPDATE mysql_live.orders.items SET enabled = true", False)
@@ -570,7 +571,7 @@ def test_approval_claim_rechecks_bindings_under_the_catalog_lock(service, consol
                 "token": ("UPDATE duckdb_mcp.tokens SET revoked_at = now() WHERE id = ?", token["id"]),
                 "endpoint": ("UPDATE duckdb_mcp.nacos_connections SET endpoint = 'https://different.test' WHERE connection_id = ?", connection["id"]),
                 "namespace": ("DELETE FROM duckdb_mcp.nacos_namespace_selections WHERE connection_id = ?", connection["id"]),
-                "readonly": (f"UPDATE {module_rows.MODULE_CONNECTIONS} SET readonly = true WHERE id = ?", connection["id"]),
+                "readonly": ("UPDATE duckdb_mcp.connections SET readonly = true WHERE id = ?", connection["id"]),
             }[change]
             catalog.execute(sql, [key])
 

@@ -10,7 +10,8 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from duckdb_mcp import catalog
-from mcp_test_support import bearer_context
+from duckdb_mcp.catalog import module_rows
+from mcp_test_support import bearer_context, create_database_connection
 
 
 # ---------------------------------------------------------------------------
@@ -27,12 +28,12 @@ def _setup_catalog_with_connections(
     """
     catalog.init(db_path)
     catalog.ensure_tokens_table()
-    catalog.ensure_connections_table()
+    module_rows.migrate_open_catalog()
     catalog.ensure_scripts_table()
 
     token = catalog.create_token("test-token")
 
-    conn_a = catalog.create_connection(
+    conn_a = create_database_connection(
         name="srv1",
         host="localhost",
         port=3306,
@@ -41,7 +42,7 @@ def _setup_catalog_with_connections(
         default_schema="mydb",
         username="root",
     )
-    conn_b = catalog.create_connection(
+    conn_b = create_database_connection(
         name="srv2",
         host="localhost",
         port=3306,
@@ -60,12 +61,12 @@ def _setup_catalog_with_readonly_connections(
     """Initialise a fresh catalog with two READ-ONLY connections."""
     catalog.init(db_path)
     catalog.ensure_tokens_table()
-    catalog.ensure_connections_table()
+    module_rows.migrate_open_catalog()
     catalog.ensure_scripts_table()
 
     token = catalog.create_token("test-token")
 
-    conn_ro_a = catalog.create_connection(
+    conn_ro_a = create_database_connection(
         name="srv_ro1",
         host="localhost",
         port=3306,
@@ -75,7 +76,7 @@ def _setup_catalog_with_readonly_connections(
         username="root",
         readonly=True,
     )
-    conn_ro_b = catalog.create_connection(
+    conn_ro_b = create_database_connection(
         name="srv_ro2",
         host="localhost",
         port=3306,
@@ -410,14 +411,14 @@ class TestNotAllReadOnlySucceeds:
             db_path = str(Path(tmpdir) / "test.duckdb")
             catalog.init(db_path)
             catalog.ensure_tokens_table()
-            catalog.ensure_connections_table()
+            module_rows.migrate_open_catalog()
             catalog.ensure_scripts_table()
 
             token = catalog.create_token("test-token")
             secret = token["secret"]
 
             # One read-only, one writable.
-            conn_ro = catalog.create_connection(
+            conn_ro = create_database_connection(
                 name="srv_ro",
                 host="localhost",
                 port=3306,
@@ -427,7 +428,7 @@ class TestNotAllReadOnlySucceeds:
                 username="root",
                 readonly=True,
             )
-            conn_rw = catalog.create_connection(
+            conn_rw = create_database_connection(
                 name="srv_rw",
                 host="localhost",
                 port=3306,

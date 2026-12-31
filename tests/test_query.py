@@ -11,6 +11,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from duckdb_mcp import catalog
+from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.connections.database.sql import (
     _extract_connection_names,
     _run_and_cap,
@@ -29,7 +30,7 @@ def _setup_catalog(db_path: str) -> str:
     """Initialise a fresh catalog and return a valid bearer token."""
     catalog.init(db_path)
     catalog.ensure_tokens_table()
-    catalog.ensure_connections_table()
+    module_rows.migrate_open_catalog()
 
     token = catalog.create_token("test-token")
     return token["secret"]

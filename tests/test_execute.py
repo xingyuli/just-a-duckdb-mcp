@@ -16,8 +16,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
+from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.api import create_api_router
-from mcp_test_support import bearer_context, mcp_app
+from mcp_test_support import bearer_context, create_database_connection, mcp_app
 
 
 # ---------------------------------------------------------------------------
@@ -43,7 +44,7 @@ def _build_app(
     if catalog_path is not None:
         catalog.init(catalog_path)
         catalog.ensure_tokens_table()
-        catalog.ensure_connections_table()
+        module_rows.migrate_open_catalog()
         catalog.ensure_scripts_table()
 
     # Wire into tools module.
@@ -80,7 +81,7 @@ def _setup_catalog_and_token(db_path: str) -> str:
     """Initialise a fresh catalog and return a valid bearer token."""
     catalog.init(db_path)
     catalog.ensure_tokens_table()
-    catalog.ensure_connections_table()
+    module_rows.migrate_open_catalog()
     catalog.ensure_scripts_table()
 
     token = catalog.create_token("test-token")
@@ -112,7 +113,7 @@ def _call_execute_tool(
 
 def _create_test_connection(name: str = "test_conn", prod: bool = False) -> dict:
     """Create a connection in the catalog for testing."""
-    return catalog.create_connection(
+    return create_database_connection(
         name=name,
         host="localhost",
         port=3306,
@@ -1084,7 +1085,7 @@ class TestScriptsList:
             db_path = str(Path(tmpdir) / "test.duckdb")
             catalog.init(db_path)
             catalog.ensure_tokens_table()
-            catalog.ensure_connections_table()
+            module_rows.migrate_open_catalog()
             catalog.ensure_scripts_table()
 
             # Create scripts directly in the catalog.

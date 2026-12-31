@@ -1,69 +1,67 @@
-"""Copy the current catalog rows into the module tables once.
-
-The open catalog is the only input. Startup calls this after the existing
-recovery so the copy matches those rows. Later tickets switch readers.
-"""
+"""Upgrade connections and stage legacy proposals in the open catalog."""
 
 import json
 
 from duckdb_mcp import catalog
-
-# #27 replaces duckdb_mcp.connections with this shared row.
-MODULE_CONNECTIONS = "duckdb_mcp.module_connections"
+from duckdb_mcp.connections.database import settings as database_settings
+from duckdb_mcp.connections.nacos import settings as nacos_settings
 
 _MARKERS = "duckdb_mcp.migration_markers"
 COPY_MARKER = "copy_connections_and_proposals"
-_NACOS_CONNECTIONS_MARKER = "serve_nacos_connections"
 
 
 def migrate_open_catalog() -> None:
-    """Copy connections and proposals from the open catalog, once.
-
-    There is no profile name and no catalog path. The marker is written in
-    the same transaction as the rows, so a crash leaves the next startup
-    able to copy again and a second startup does not insert duplicates.
-    """
-    catalog.transaction(_copy_once)
+    """Migrate the open catalog in one transaction after startup recovery."""
+    catalog.transaction(_migrate)
 
 
-def _copy_once(db) -> None:
-    _ensure_module_tables(db)
+def _migrate(db) -> None:
+    _migrate_connections(db)
+    _ensure_proposal_tables(db)
     if _marker_recorded(db):
         return
-    _copy_connections(db)
     _copy_scripts(db)
     _copy_nacos_proposals(db)
     db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [COPY_MARKER])
 
 
-def migrate_nacos_connections() -> None:
-    """Bring the Nacos module rows up to date before they become authoritative."""
-    def refresh(db):
-        if _marker_recorded(db, _NACOS_CONNECTIONS_MARKER):
-            return
-        # Between the initial copy and this switch, Nacos saves only wrote the
-        # wide row. Recopy those settings without touching namespace selections.
-        db.execute("DELETE FROM duckdb_mcp.nacos_connections")
-        db.execute(f"DELETE FROM {MODULE_CONNECTIONS} WHERE connection_type = 'nacos'")
-        _copy_nacos_connections(db)
-        db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [_NACOS_CONNECTIONS_MARKER])
+def _migrate_connections(db) -> None:
+    wide = catalog._column_exists("connections", "host", db=db)
+    if wide:
+        unknown = db.execute(
+            "SELECT DISTINCT connection_type FROM duckdb_mcp.connections "
+            "WHERE connection_type NOT IN ('mysql', 'database', 'nacos') "
+            "ORDER BY connection_type"
+        ).fetchall()
+        if unknown:
+            found = ", ".join(repr(row[0]) for row in unknown)
+            raise RuntimeError(f"Cannot copy connection type {found}.")
 
-    catalog.transaction(refresh)
+        # The old parent was a one-time copy and may still have names the wide
+        # rows no longer use. Rebuild from the current rows to keep those names
+        # available, and refresh both extensions from that same snapshot.
+        db.execute("ALTER TABLE duckdb_mcp.connections RENAME TO legacy_connections")
+        db.execute("DROP TABLE IF EXISTS duckdb_mcp.module_connections")
 
+    catalog._ensure_connections_table(db)
+    if not wide:
+        database_settings.ensure_settings_table(db)
+        nacos_settings.ensure_settings_tables(db)
+        return
 
-def _ensure_module_tables(db) -> None:
+    username = "username" if catalog._column_exists("legacy_connections", "username", db=db) else "''"
     db.execute(
-        f"CREATE TABLE IF NOT EXISTS {MODULE_CONNECTIONS} ("
-        "  id TEXT PRIMARY KEY,"
-        "  name TEXT NOT NULL UNIQUE,"
-        "  connection_type TEXT NOT NULL,"
-        "  username TEXT NOT NULL DEFAULT '',"
-        "  password_env TEXT,"
-        "  readonly BOOLEAN NOT NULL DEFAULT false,"
-        "  prod BOOLEAN NOT NULL DEFAULT false,"
-        "  created_at TIMESTAMP NOT NULL DEFAULT now()"
-        ")"
+        "INSERT INTO duckdb_mcp.connections "
+        "(id, name, connection_type, username, password_env, readonly, prod, created_at) "
+        "SELECT id, name, CASE WHEN connection_type = 'mysql' THEN 'database' ELSE connection_type END, "
+        f"{username}, password_env, readonly, prod, created_at FROM duckdb_mcp.legacy_connections"
     )
+    database_settings.migrate_legacy_settings(db)
+    nacos_settings.migrate_legacy_settings(db)
+    db.execute("DROP TABLE duckdb_mcp.legacy_connections")
+
+
+def _ensure_proposal_tables(db) -> None:
     db.execute(
         "CREATE TABLE IF NOT EXISTS duckdb_mcp.proposals ("
         "  id TEXT PRIMARY KEY,"
@@ -78,16 +76,6 @@ def _ensure_module_tables(db) -> None:
         ")"
     )
     db.execute(
-        "CREATE TABLE IF NOT EXISTS duckdb_mcp.database_connections ("
-        "  connection_id TEXT PRIMARY KEY,"
-        "  engine TEXT NOT NULL,"
-        "  host TEXT NOT NULL,"
-        "  port INTEGER NOT NULL,"
-        "  allowed_databases TEXT NOT NULL,"
-        "  default_schema TEXT NOT NULL"
-        ")"
-    )
-    db.execute(
         "CREATE TABLE IF NOT EXISTS duckdb_mcp.database_scripts ("
         "  proposal_id TEXT PRIMARY KEY,"
         "  sql TEXT NOT NULL,"
@@ -99,13 +87,6 @@ def _ensure_module_tables(db) -> None:
         "  proposal_id TEXT NOT NULL,"
         "  connection_id TEXT NOT NULL,"
         "  PRIMARY KEY (proposal_id, connection_id)"
-        ")"
-    )
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS duckdb_mcp.nacos_connections ("
-        "  connection_id TEXT PRIMARY KEY,"
-        "  endpoint TEXT NOT NULL,"
-        "  endpoint_revision TEXT NOT NULL"
         ")"
     )
     db.execute(
@@ -127,60 +108,10 @@ def _ensure_module_tables(db) -> None:
     )
 
 
-def _marker_recorded(db, marker: str = COPY_MARKER) -> bool:
+def _marker_recorded(db) -> bool:
     return db.execute(
-        f"SELECT 1 FROM {_MARKERS} WHERE name = ?", [marker],
+        f"SELECT 1 FROM {_MARKERS} WHERE name = ?", [COPY_MARKER],
     ).fetchone() is not None
-
-
-def _copy_connections(db) -> None:
-    if not catalog._table_exists(db, "connections"):
-        return
-    unknown = db.execute(
-        "SELECT DISTINCT connection_type FROM duckdb_mcp.connections "
-        "WHERE connection_type NOT IN ('mysql', 'database', 'nacos') "
-        "ORDER BY connection_type"
-    ).fetchall()
-    if unknown:
-        found = ", ".join(repr(row[0]) for row in unknown)
-        raise RuntimeError(f"Cannot copy connection type {found}.")
-
-    db.execute(
-        f"INSERT INTO {MODULE_CONNECTIONS} ("
-        "  id, name, connection_type, username, password_env, readonly, prod, created_at"
-        ") "
-        "SELECT id, name, 'database', username, password_env, readonly, prod, created_at "
-        "FROM duckdb_mcp.connections "
-        "WHERE connection_type IN ('mysql', 'database')"
-    )
-    db.execute(
-        "INSERT INTO duckdb_mcp.database_connections ("
-        "  connection_id, engine, host, port, allowed_databases, default_schema"
-        ") "
-        "SELECT id, 'mysql', host, port, allowed_databases, default_schema "
-        "FROM duckdb_mcp.connections "
-        "WHERE connection_type IN ('mysql', 'database')"
-    )
-    _copy_nacos_connections(db)
-
-
-def _copy_nacos_connections(db) -> None:
-    db.execute(
-        f"INSERT INTO {MODULE_CONNECTIONS} ("
-        "  id, name, connection_type, username, password_env, readonly, prod, created_at"
-        ") "
-        "SELECT id, name, 'nacos', username, password_env, readonly, prod, created_at "
-        "FROM duckdb_mcp.connections "
-        "WHERE connection_type = 'nacos'"
-    )
-    db.execute(
-        "INSERT INTO duckdb_mcp.nacos_connections ("
-        "  connection_id, endpoint, endpoint_revision"
-        ") "
-        "SELECT id, endpoint, endpoint_revision "
-        "FROM duckdb_mcp.connections "
-        "WHERE connection_type = 'nacos'"
-    )
 
 
 def _copy_scripts(db) -> None:

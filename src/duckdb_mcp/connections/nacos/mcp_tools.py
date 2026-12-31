@@ -112,7 +112,7 @@ async def read_config(
 
 def _is_other_connection_type(connection_id: str) -> bool:
     connection = catalog.get_connection_by_id(connection_id)
-    return connection is not None and catalog.connection_type(connection) != "nacos"
+    return connection is not None and connection["connection_type"] != "nacos"
 
 
 async def _open_proposal(

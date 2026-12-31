@@ -12,7 +12,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
+from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.api import create_api_router
+from duckdb_mcp.connections.database import settings as database_settings
 from mcp_test_support import mcp_app
 
 
@@ -33,7 +35,7 @@ def _build_app(
     if catalog_path is not None:
         catalog.init(catalog_path)
         catalog.ensure_tokens_table()
-        catalog.ensure_connections_table()
+        module_rows.migrate_open_catalog()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -106,7 +108,8 @@ class TestCreateConnection:
             assert data["default_schema"] == data["allowed_databases"][0]
             assert data["readonly"] is False
             assert data["prod"] is False
-            assert data["connection_type"] == "mysql"
+            assert data["connection_type"] == "database"
+            assert data["engine"] == "mysql"
             assert "id" in data
             assert "created_at" in data
             # Password value is never present.
@@ -379,7 +382,7 @@ class TestAllowedDatabaseOrder:
             assert body["allowed_databases"] == _QIMIOLAB_SORTED
             assert body["default_schema"] == payload["default_schema"]
             stored, default = catalog.execute(
-                "SELECT allowed_databases, default_schema FROM duckdb_mcp.connections WHERE id = ?",
+                "SELECT allowed_databases, default_schema FROM duckdb_mcp.database_connections WHERE connection_id = ?",
                 [body["id"]],
             ).fetchone()
             assert json.loads(stored) == payload["allowed_databases"]
@@ -450,7 +453,7 @@ class TestAllowedDatabaseOrder:
             assert body["default_schema"] == "qimiolab_device_prod"
             assert body["name"] == "my_conn"
             stored, default = catalog.execute(
-                "SELECT allowed_databases, default_schema FROM duckdb_mcp.connections WHERE id = ?",
+                "SELECT allowed_databases, default_schema FROM duckdb_mcp.database_connections WHERE connection_id = ?",
                 [conn_id],
             ).fetchone()
             assert json.loads(stored) == _QIMIOLAB
@@ -460,7 +463,7 @@ class TestAllowedDatabaseOrder:
             patched = client.patch(f"/api/connections/{conn_id}", json={"allowed_databases": reordered})
             assert patched.raise_for_status().json()["default_schema"] == default
             stored = catalog.execute(
-                "SELECT allowed_databases FROM duckdb_mcp.connections WHERE id = ?", [conn_id]
+                "SELECT allowed_databases FROM duckdb_mcp.database_connections WHERE connection_id = ?", [conn_id]
             ).fetchone()[0]
             assert json.loads(stored) == reordered
         finally:
@@ -536,31 +539,35 @@ def test_catalog_migrates_legacy_default_schema_once(tmp_path):
             id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, username TEXT NOT NULL,
             host TEXT, port INTEGER, password_env TEXT NOT NULL, allowed_databases TEXT,
             readonly BOOLEAN DEFAULT false, prod BOOLEAN DEFAULT false,
-            connection_type TEXT NOT NULL, created_at TIMESTAMP DEFAULT now()
+            connection_type TEXT NOT NULL, endpoint TEXT, endpoint_revision TEXT,
+            created_at TIMESTAMP DEFAULT now()
         )
     """)
     stored = '["z_default", "a_archive", "b_current"]'
     catalog.execute("""
         INSERT INTO duckdb_mcp.connections
-            (id, name, username, password_env, allowed_databases, connection_type)
-        VALUES ('mysql-id', 'mysql_fixture', 'reader', 'DB_PASSWORD', ?, 'mysql'),
-               ('nacos-id', 'nacos_fixture', 'reader', 'NACOS_PASSWORD', NULL, 'nacos')
+            (id, name, username, password_env, host, port, allowed_databases,
+             connection_type, endpoint, endpoint_revision)
+        VALUES ('mysql-id', 'mysql_fixture', 'reader', 'DB_PASSWORD', 'db.example.com', 3306, ?,
+                'mysql', NULL, NULL),
+               ('nacos-id', 'nacos_fixture', 'reader', 'NACOS_PASSWORD', NULL, NULL, NULL,
+                'nacos', 'https://nacos.example.test/console', 'old-revision')
     """, [stored])
 
-    catalog.ensure_connections_table()
-    mysql = catalog.get_connection_by_id("mysql-id")
+    module_rows.migrate_open_catalog()
+    mysql = database_settings.get_saved_connection("mysql-id")
     assert mysql["default_schema"] == "z_default"
     assert mysql["allowed_databases"] == ["a_archive", "b_current", "z_default"]
     assert catalog.execute(
-        "SELECT default_schema FROM duckdb_mcp.connections WHERE id = 'nacos-id'"
-    ).fetchone() == (None,)
+        "SELECT default_schema FROM duckdb_mcp.database_connections WHERE connection_id = 'nacos-id'"
+    ).fetchone() is None
 
-    catalog.update_connection("mysql-id", default_schema="b_current")
-    catalog.ensure_connections_table()
+    database_settings.update_connection("mysql-id", {"default_schema": "b_current"})
+    module_rows.migrate_open_catalog()
     assert catalog.execute("""
-        SELECT allowed_databases, default_schema FROM duckdb_mcp.connections WHERE id = 'mysql-id'
+        SELECT allowed_databases, default_schema FROM duckdb_mcp.database_connections WHERE connection_id = 'mysql-id'
     """).fetchone() == (stored, "b_current")
-    assert catalog.get_connection_by_id("mysql-id")["default_schema"] == "b_current"
+    assert database_settings.get_saved_connection("mysql-id")["default_schema"] == "b_current"
 
 
 # ---------------------------------------------------------------------------

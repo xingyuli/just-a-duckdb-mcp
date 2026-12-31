@@ -8,29 +8,57 @@ import duckdb
 from pydantic import BaseModel
 
 from duckdb_mcp import catalog
-from duckdb_mcp.catalog import module_rows, nacos_proposals
+from duckdb_mcp.catalog import nacos_proposals
 
 from . import client
 
 _ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-_SAVED_FIELDS = (
-    "id", "name", "connection_type", "username", "password_env", "readonly",
-    "prod", "created_at", "endpoint", "endpoint_revision", "allowed_namespaces",
-)
-_SAVED_SQL = f"""
-    SELECT c.id, c.name, c.connection_type, c.username, c.password_env, c.readonly,
-           c.prod, c.created_at, e.endpoint, e.endpoint_revision,
+_SETTINGS_FIELDS = ("endpoint", "endpoint_revision", "allowed_namespaces")
+_SETTINGS_SQL = """
+    SELECT e.endpoint, e.endpoint_revision,
            ARRAY(SELECT struct_pack(
                       namespace_id := n.namespace_id,
                       namespace_name := n.namespace_name,
                       selection_id := n.selection_id
                   ) FROM duckdb_mcp.nacos_namespace_selections n
-                  WHERE n.connection_id = c.id ORDER BY n.namespace_id)
-    FROM {module_rows.MODULE_CONNECTIONS} c
-    JOIN duckdb_mcp.nacos_connections e ON e.connection_id = c.id
-    WHERE c.id = ? AND c.connection_type = 'nacos'
+                  WHERE n.connection_id = e.connection_id ORDER BY n.namespace_id)
+    FROM duckdb_mcp.nacos_connections e
+    WHERE e.connection_id = ?
 """
+
+
+def ensure_settings_tables(db) -> None:
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS duckdb_mcp.nacos_connections (
+            connection_id TEXT PRIMARY KEY,
+            endpoint TEXT NOT NULL,
+            endpoint_revision TEXT NOT NULL
+        )
+    """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS duckdb_mcp.nacos_namespace_selections (
+            connection_id TEXT NOT NULL,
+            namespace_id TEXT NOT NULL,
+            namespace_name TEXT NOT NULL,
+            selection_id TEXT NOT NULL,
+            PRIMARY KEY (connection_id, namespace_id)
+        )
+    """)
+
+
+def migrate_legacy_settings(db) -> None:
+    db.execute("DROP TABLE IF EXISTS duckdb_mcp.nacos_connections")
+    ensure_settings_tables(db)
+    endpoint, revision = (
+        column if catalog._column_exists("legacy_connections", column, db=db) else "NULL"
+        for column in ("endpoint", "endpoint_revision")
+    )
+    db.execute(
+        "INSERT INTO duckdb_mcp.nacos_connections (connection_id, endpoint, endpoint_revision) "
+        f"SELECT id, {endpoint}, {revision} FROM duckdb_mcp.legacy_connections "
+        "WHERE connection_type = 'nacos'"
+    )
 
 
 class NamespaceDiscoveryRequest(BaseModel):
@@ -84,45 +112,42 @@ async def test_connection(request: NamespaceDiscoveryRequest) -> dict:
     return await client.test_console(**_settings(**request.model_dump()))
 
 
+def _read_settings(db, connection_id: str) -> dict | None:
+    row = db.execute(_SETTINGS_SQL, [connection_id]).fetchone()
+    return dict(zip(_SETTINGS_FIELDS, row)) if row is not None else None
+
+
 def _read_saved(db, connection_id: str) -> dict | None:
-    row = db.execute(_SAVED_SQL, [connection_id]).fetchone()
-    return dict(zip(_SAVED_FIELDS, row)) if row is not None else None
+    connection = catalog.get_connection_by_id(connection_id, db=db)
+    if connection is None or connection["connection_type"] != "nacos":
+        return None
+    settings = _read_settings(db, connection_id)
+    return {**connection, **settings} if settings is not None else None
 
 
 def get_saved_connection(connection_id: str) -> dict | None:
     return catalog.transaction(lambda db: _read_saved(db, connection_id))
 
 
-def _public_namespaces(connection: dict) -> list[dict]:
+def _public_namespaces(settings: dict) -> list[dict]:
     return [
         {"namespace_id": row["namespace_id"], "namespace_name": row["namespace_name"]}
-        for row in connection["allowed_namespaces"]
+        for row in settings["allowed_namespaces"]
     ]
 
 
-def describe_resources(connection: dict) -> dict | None:
-    saved = get_saved_connection(connection["id"])
-    if saved is None:
-        return None
-    return {
-        **{key: saved[key] for key in ("name", "readonly", "prod")},
-        "allowed_namespaces": _public_namespaces(saved),
-    }
+def describe_resources(db, connection: dict) -> dict | None:
+    settings = _read_settings(db, connection["id"])
+    return {"allowed_namespaces": _public_namespaces(settings)} if settings is not None else None
 
 
 def _browser(saved: dict) -> dict:
-    return {
-        **{key: saved[key] for key in (
-            "id", "name", "connection_type", "endpoint", "username", "password_env",
-            "readonly", "prod", "created_at",
-        )},
-        "allowed_namespaces": _public_namespaces(saved),
-    }
+    return {**saved, "allowed_namespaces": _public_namespaces(saved)}
 
 
-def browser_connection(connection: dict) -> dict | None:
-    saved = get_saved_connection(connection["id"])
-    return _browser(saved) if saved is not None else None
+def browser_connection(db, connection: dict) -> dict | None:
+    settings = _read_settings(db, connection["id"])
+    return _browser({**connection, **settings}) if settings is not None else None
 
 
 async def save_connection(
@@ -168,7 +193,7 @@ def save_settings(
     name: str, endpoint: str, username: str, password_env: str, readonly: bool,
     prod: bool, namespaces: dict[str, str], *, previous: dict | None = None,
 ) -> dict:
-    """Write module settings and keep the wide row in sync during migration."""
+    """Save the shared fields, endpoint binding, and namespace selections together."""
     connection_id = previous["id"] if previous else str(uuid.uuid4())
 
     def write(db):
@@ -186,31 +211,17 @@ def save_settings(
             row["namespace_id"]: row["selection_id"] for row in current["allowed_namespaces"]
         } if same_endpoint else {}
 
-        identity = [name, username, password_env, readonly, prod]
+        identity = {
+            "name": name,
+            "username": username,
+            "password_env": password_env,
+            "readonly": readonly,
+            "prod": prod,
+        }
         if current is None:
-            db.execute(
-                f"INSERT INTO {module_rows.MODULE_CONNECTIONS} "
-                "(id, connection_type, name, username, password_env, readonly, prod) "
-                "VALUES (?, 'nacos', ?, ?, ?, ?, ?)",
-                [connection_id, *identity],
-            )
-            db.execute(
-                "INSERT INTO duckdb_mcp.connections "
-                "(id, connection_type, port, name, username, password_env, readonly, prod, "
-                "endpoint, endpoint_revision) VALUES (?, 'nacos', NULL, ?, ?, ?, ?, ?, ?, ?)",
-                [connection_id, *identity, endpoint, revision],
-            )
+            catalog.insert_connection(db, connection_id, "nacos", identity)
         else:
-            db.execute(
-                f"UPDATE {module_rows.MODULE_CONNECTIONS} SET name = ?, username = ?, "
-                "password_env = ?, readonly = ?, prod = ? WHERE id = ?",
-                [*identity, connection_id],
-            )
-            db.execute(
-                "UPDATE duckdb_mcp.connections SET name = ?, username = ?, password_env = ?, "
-                "readonly = ?, prod = ?, endpoint = ?, endpoint_revision = ? WHERE id = ?",
-                [*identity, endpoint, revision, connection_id],
-            )
+            catalog.update_connection(db, connection_id, identity)
             db.execute(
                 "DELETE FROM duckdb_mcp.nacos_namespace_selections WHERE connection_id = ?",
                 [connection_id],
@@ -247,19 +258,13 @@ def save_settings(
 
 def delete_connection(connection_id: str) -> bool:
     def delete(db):
-        removed = db.execute(
-            f"DELETE FROM {module_rows.MODULE_CONNECTIONS} "
-            "WHERE id = ? AND connection_type = 'nacos' RETURNING id",
-            [connection_id],
-        ).fetchone()
-        if removed is None:
+        if not catalog.delete_connection(db, connection_id, "nacos"):
             return False
         db.execute("DELETE FROM duckdb_mcp.nacos_connections WHERE connection_id = ?", [connection_id])
         db.execute(
             "DELETE FROM duckdb_mcp.nacos_namespace_selections WHERE connection_id = ?",
             [connection_id],
         )
-        db.execute("DELETE FROM duckdb_mcp.connections WHERE id = ?", [connection_id])
         nacos_proposals.invalidate_waiting(db, connection_id, all_namespaces=True)
         return True
 
