@@ -13,6 +13,11 @@ from .client import NacosError
 from .review import NacosApprovals, outcome
 
 
+def list_legacy_approvals() -> list[dict]:
+    """List Nacos approvals from their operational records during the migration."""
+    return [{"kind": "nacos", **proposal} for proposal in nacos_proposals.list_all()]
+
+
 def register_routes(
     router: APIRouter, check_cookie: Callable[[Request], None], approvals: NacosApprovals | None,
 ) -> None:

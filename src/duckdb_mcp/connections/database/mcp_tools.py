@@ -6,8 +6,9 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
-from duckdb_mcp.tools import require_token, submit_script
+from duckdb_mcp.tools import require_token
 
+from .review import DatabaseApprovals
 from .sql import InvalidDatabaseRequest, read_sql, validate_write_script
 
 DatabaseConnectionIDs = Annotated[
@@ -46,7 +47,8 @@ async def database_read(
 
 
 async def database_propose_change(
-    connection_ids: DatabaseConnectionIDs, request: DatabaseChangeRequest, ctx: Context
+    connection_ids: DatabaseConnectionIDs, request: DatabaseChangeRequest, ctx: Context,
+    approvals: DatabaseApprovals,
 ) -> dict:
     """Submit a database write script and wait for human review and the execution result."""
     token_id = require_token(ctx)
@@ -56,10 +58,16 @@ async def database_propose_change(
         )
     except InvalidDatabaseRequest as exc:
         raise ToolError(str(exc)) from exc
-    return await submit_script(connection_ids, request.sql, prod_involved, token_id)
+    return await approvals.submit(connection_ids, request.sql, prod_involved, token_id)
 
 
-def register_tools(server: MCPServer) -> None:
+def register_tools(server: MCPServer, approvals: DatabaseApprovals) -> None:
     """Register the database read and proposal tools."""
     server.add_tool(database_read, structured_output=True)
-    server.add_tool(database_propose_change, structured_output=True)
+
+    @server.tool(name="database_propose_change", structured_output=True)
+    async def propose(
+        connection_ids: DatabaseConnectionIDs, request: DatabaseChangeRequest, ctx: Context,
+    ) -> dict:
+        """Submit a database write script and wait for human review and the execution result."""
+        return await database_propose_change(connection_ids, request, ctx, approvals)

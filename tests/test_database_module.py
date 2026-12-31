@@ -349,6 +349,6 @@ def test_app_registers_the_database_module_explicitly():
     """Database tools are registered by name, not discovered through a loader."""
     source = Path("src/duckdb_mcp/app.py").read_text()
     assert '"database": database_settings.describe_resources' in source
-    assert "database_tools.register_tools(mcp_app)" in source
+    assert "database_tools.register_tools(mcp_app, database_approvals)" in source
     assert "entry_points" not in source
     assert "pkgutil" not in source

@@ -6,6 +6,8 @@ from typing import Literal
 
 import duckdb
 
+from duckdb_mcp.catalog import proposals
+
 _TOKEN_NAME = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 
 
@@ -244,7 +246,7 @@ def _table_exists(db: duckdb.DuckDBPyConnection, table: str) -> bool:
 def rename_token(token_id: str, name: str) -> dict | None:
     """Rename a token, moving its public id when the new id is free.
 
-    Rewrites ``scripts.token_id`` in the same change. A conflict leaves
+    Rewrites ``proposals.token_id`` in the same change. A conflict leaves
     every row as it was. Returns None when the token does not exist.
     """
     ensure_tokens_table()
@@ -272,9 +274,9 @@ def rename_token(token_id: str, name: str) -> dict | None:
                 "UPDATE duckdb_mcp.tokens SET id = ?, name = ? WHERE id = ?",
                 [new_id, name, token_id],
             )
-            if _table_exists(db, "scripts"):
+            if _table_exists(db, "proposals"):
                 db.execute(
-                    "UPDATE duckdb_mcp.scripts SET token_id = ? WHERE token_id = ?",
+                    "UPDATE duckdb_mcp.proposals SET token_id = ? WHERE token_id = ?",
                     [new_id, token_id],
                 )
             if _table_exists(db, "nacos_proposals"):
@@ -302,6 +304,10 @@ def revoke_token(token_id: str) -> dict | None:
                 "UPDATE duckdb_mcp.tokens SET revoked_at = now() WHERE id = ? RETURNING id",
                 [token_id],
             ).fetchone()
+            if row is not None and _table_exists(db, "proposals"):
+                proposals.transition_waiting(
+                    db, "database", "EXPIRED", "TOKEN_REVOKED", token_id=token_id,
+                )
             if row is not None and _table_exists(db, "nacos_proposals"):
                 db.execute(
                     "UPDATE duckdb_mcp.nacos_proposals "
@@ -565,173 +571,3 @@ def delete_connection(db, connection_id: str, connection_type: str) -> bool:
         "DELETE FROM duckdb_mcp.connections WHERE id = ? AND connection_type = ? RETURNING id",
         [connection_id, connection_type],
     ).fetchone() is not None
-
-
-# ---------------------------------------------------------------------------
-# Scripts CRUD
-# ---------------------------------------------------------------------------
-
-
-def ensure_scripts_table() -> None:
-    """Create the scripts table if it does not exist."""
-    execute(
-        "CREATE TABLE IF NOT EXISTS duckdb_mcp.scripts ("
-        "  id TEXT PRIMARY KEY,"
-        "  connection_ids TEXT NOT NULL,"
-        "  sql TEXT NOT NULL,"
-        "  state TEXT NOT NULL DEFAULT 'WAIT_FOR_APPROVAL',"
-        "  reason TEXT,"
-        "  executed_sql TEXT,"
-        "  prod_involved BOOLEAN NOT NULL DEFAULT false,"
-        "  token_id TEXT,"
-        "  created_at TIMESTAMP NOT NULL DEFAULT now()"
-        ")"
-    )
-    # Migration for existing tables from #9 that lack the token_id column.
-    col_exists = execute(
-        "SELECT COUNT(*) FROM information_schema.columns "
-        "WHERE table_catalog = 'duckdb_mcp' AND table_name = 'scripts' "
-        "AND column_name = 'token_id'"
-    ).fetchone()[0] > 0
-
-    if not col_exists:
-        execute(
-            "ALTER TABLE duckdb_mcp.scripts "
-            "ADD COLUMN token_id TEXT"
-        )
-
-
-def create_script(connection_ids: list[str], sql: str, prod_involved: bool, token_id: str | None = None) -> dict:
-    """Insert a new script row and return id, state, created_at."""
-    import json
-    import uuid
-
-    script_id = str(uuid.uuid4())
-    conn_ids_json = json.dumps(connection_ids)
-
-    execute(
-        "INSERT INTO duckdb_mcp.scripts (id, connection_ids, sql, prod_involved, token_id) "
-        "VALUES (?, ?, ?, ?, ?)",
-        [script_id, conn_ids_json, sql, prod_involved, token_id],
-    )
-
-    row = execute(
-        "SELECT id, state, created_at FROM duckdb_mcp.scripts WHERE id = ?",
-        [script_id],
-    ).fetchone()
-
-    return {
-        "id": row[0],
-        "state": row[1],
-        "created_at": row[2],
-    }
-
-
-def list_scripts() -> list[dict]:
-    """Return all script rows ordered by created_at DESC."""
-    rows = execute(
-        "SELECT id, connection_ids, sql, state, reason, executed_sql, "
-        "prod_involved, created_at "
-        "FROM duckdb_mcp.scripts ORDER BY created_at DESC"
-    ).fetchall()
-
-    import json
-
-    return [
-        {
-            "id": row[0],
-            "connection_ids": json.loads(row[1]),
-            "sql": row[2],
-            "state": row[3],
-            "reason": row[4],
-            "executed_sql": row[5],
-            "prod_involved": row[6],
-            "created_at": row[7],
-        }
-        for row in rows
-    ]
-
-
-def get_script(script_id: str) -> dict | None:
-    """Return a single script by id, or None."""
-    import json
-
-    row = execute(
-        "SELECT id, connection_ids, sql, state, reason, executed_sql, "
-        "prod_involved, token_id, created_at "
-        "FROM duckdb_mcp.scripts WHERE id = ?",
-        [script_id],
-    ).fetchone()
-
-    if row is None:
-        return None
-
-    return {
-        "id": row[0],
-        "connection_ids": json.loads(row[1]),
-        "sql": row[2],
-        "state": row[3],
-        "reason": row[4],
-        "executed_sql": row[5],
-        "prod_involved": row[6],
-        "token_id": row[7],
-        "created_at": row[8],
-    }
-
-
-def update_script_state(script_id: str, state: str, **kwargs) -> dict | None:
-    """Update a script's state and optional fields. Returns the updated row or None."""
-    import json
-
-    sets = ["state = ?"]
-    params = [state]
-
-    for key in ("reason", "executed_sql"):
-        if key in kwargs and kwargs[key] is not None:
-            sets.append(f"{key} = ?")
-            params.append(kwargs[key])
-
-    params.append(script_id)
-
-    row = execute(
-        f"UPDATE duckdb_mcp.scripts SET {', '.join(sets)} WHERE id = ? "
-        "RETURNING id, connection_ids, sql, state, reason, executed_sql, "
-        "prod_involved, created_at",
-        params,
-    ).fetchone()
-
-    if row is None:
-        return None
-
-    return {
-        "id": row[0],
-        "connection_ids": json.loads(row[1]),
-        "sql": row[2],
-        "state": row[3],
-        "reason": row[4],
-        "executed_sql": row[5],
-        "prod_involved": row[6],
-        "created_at": row[7],
-    }
-
-
-def expire_scripts_for_token(token_id: str) -> list[str]:
-    """Set all WAIT_FOR_APPROVAL scripts for *token_id* to EXPIRED.
-
-    Returns the list of script ids that were expired.
-    """
-    rows = execute(
-        "UPDATE duckdb_mcp.scripts SET state = 'EXPIRED' "
-        "WHERE state = 'WAIT_FOR_APPROVAL' AND token_id = ? "
-        "RETURNING id",
-        [token_id],
-    ).fetchall()
-    return [row[0] for row in rows]
-
-
-def expire_all_waiting_scripts() -> None:
-    """Set all WAIT_FOR_APPROVAL scripts to EXPIRED (for startup)."""
-    execute(
-        "UPDATE duckdb_mcp.scripts SET state = 'EXPIRED' "
-        "WHERE state = 'WAIT_FOR_APPROVAL'"
-    )

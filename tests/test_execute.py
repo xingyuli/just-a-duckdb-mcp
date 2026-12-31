@@ -17,6 +17,8 @@ from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
 from duckdb_mcp.catalog import module_rows
+from duckdb_mcp.connections.database import scripts as database_scripts
+from duckdb_mcp.connections.database.review import DatabaseApprovals
 from duckdb_mcp.api import create_api_router
 from mcp_test_support import bearer_context, create_database_connection, mcp_app
 
@@ -30,28 +32,15 @@ def _build_app(
     ui_password: str,
     active_sessions: set[str] | None = None,
     catalog_path: str | None = None,
-    wait_registry: dict[str, threading.Event] | None = None,
-    wait_results: dict[str, dict] | None = None,
+    approvals: DatabaseApprovals | None = None,
 ):
     """Build a FastAPI test app with catalog initialised and all tables."""
     if active_sessions is None:
         active_sessions = set()
-    if wait_registry is None:
-        wait_registry = {}
-    if wait_results is None:
-        wait_results = {}
-
     if catalog_path is not None:
         catalog.init(catalog_path)
         catalog.ensure_tokens_table()
         module_rows.migrate_open_catalog()
-        catalog.ensure_scripts_table()
-
-    # Wire into tools module.
-    import duckdb_mcp.tools as tools_module
-
-    tools_module.wait_registry = wait_registry
-    tools_module.wait_results = wait_results
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -61,7 +50,7 @@ def _build_app(
     app = FastAPI(lifespan=lifespan)
     app.mount("/mcp", mcp_app.streamable_http_app())
     api_router = create_api_router(
-        ui_password, active_sessions, wait_registry, wait_results
+        ui_password, active_sessions, database_approvals=approvals
     )
     app.include_router(api_router, prefix="/api")
     return app
@@ -82,7 +71,6 @@ def _setup_catalog_and_token(db_path: str) -> str:
     catalog.init(db_path)
     catalog.ensure_tokens_table()
     module_rows.migrate_open_catalog()
-    catalog.ensure_scripts_table()
 
     token = catalog.create_token("test-token")
     return token["secret"]
@@ -90,15 +78,9 @@ def _setup_catalog_and_token(db_path: str) -> str:
 
 def _call_execute_tool(
     sql: str, connection_ids: list[str], token: str,
-    wait_registry: dict[str, threading.Event],
-    wait_results: dict[str, dict],
+    approvals: DatabaseApprovals,
 ) -> dict:
     """Run ``database_propose_change`` synchronously."""
-    import duckdb_mcp.tools as tools_module
-
-    tools_module.wait_registry = wait_registry
-    tools_module.wait_results = wait_results
-
     from duckdb_mcp.connections.database.mcp_tools import (
         DatabaseChangeRequest,
         database_propose_change,
@@ -108,6 +90,7 @@ def _call_execute_tool(
         connection_ids=connection_ids,
         request=DatabaseChangeRequest(sql=sql),
         ctx=bearer_context(token),
+        approvals=approvals if approvals is not None else DatabaseApprovals(),
     ))
 
 
@@ -225,12 +208,11 @@ class TestExecuteValidation:
             db_path = str(Path(tmpdir) / "test.duckdb")
             _setup_catalog_and_token(db_path)
 
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
             with pytest.raises(ValueError, match="Invalid or revoked token"):
                 _call_execute_tool(
-                    "INSERT INTO test_conn.testdb.t VALUES (1)", [], "bad-token", wait_reg, wait_res
+                    "INSERT INTO test_conn.testdb.t VALUES (1)", [], "bad-token", approvals
                 )
 
     def test_pure_read_rejected(self):
@@ -242,12 +224,11 @@ class TestExecuteValidation:
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
 
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
             with pytest.raises(ToolError, match="only read statements"):
                 _call_execute_tool(
-                    "SELECT 1", conn_ids, secret, wait_reg, wait_res
+                    "SELECT 1", conn_ids, secret, approvals
                 )
 
     def test_admin_statement_rejected(self):
@@ -259,16 +240,14 @@ class TestExecuteValidation:
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
 
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
             with pytest.raises(ToolError, match="admin statements"):
                 _call_execute_tool(
                     "PRAGMA version; INSERT INTO t VALUES (1)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
     def test_empty_sql_rejected(self):
@@ -280,11 +259,10 @@ class TestExecuteValidation:
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
 
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
             with pytest.raises(ToolError, match="No SQL statements"):
-                _call_execute_tool("", conn_ids, secret, wait_reg, wait_res)
+                _call_execute_tool("", conn_ids, secret, approvals)
 
     def test_nonexistent_connection_raises(self):
         """A non-existent connection_id raises ValueError."""
@@ -292,16 +270,14 @@ class TestExecuteValidation:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog_and_token(db_path)
 
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
             with pytest.raises(ToolError, match="not found"):
                 _call_execute_tool(
                     "INSERT INTO test_conn.testdb.t VALUES (1)",
                     ["nonexistent-id"],
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
 
@@ -324,10 +300,9 @@ class TestExecuteApprove:
             conn_ids = [conn["id"]]
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -340,8 +315,7 @@ class TestExecuteApprove:
                     "CREATE TABLE test_conn.testdb.t (a INTEGER); INSERT INTO test_conn.testdb.t VALUES (42); SELECT * FROM test_conn.testdb.t",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             t = threading.Thread(target=do_execute)
@@ -350,7 +324,7 @@ class TestExecuteApprove:
             # Wait for the script to be created and the event to be registered.
             time.sleep(0.3)
 
-            scripts = catalog.list_scripts()
+            scripts = database_scripts.list_all()
             assert len(scripts) == 1
             script_id = scripts[0]["id"]
             assert scripts[0]["state"] == "WAIT_FOR_APPROVAL"
@@ -378,7 +352,7 @@ class TestExecuteApprove:
             assert result["truncated"] is False
 
             # Verify catalog state.
-            script = catalog.get_script(script_id)
+            script = database_scripts.get(script_id)
             assert script["state"] == "APPROVED"
             assert script["executed_sql"] == scripts[0]["sql"]
             assert script["reason"] is None
@@ -394,10 +368,9 @@ class TestExecuteApprove:
             conn_ids = [conn["id"]]
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -410,8 +383,7 @@ class TestExecuteApprove:
                     "CREATE TABLE test_conn.testdb.t (a INTEGER); INSERT INTO test_conn.testdb.t VALUES (99)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             t = threading.Thread(target=do_execute)
@@ -419,7 +391,7 @@ class TestExecuteApprove:
 
             time.sleep(0.3)
 
-            scripts = catalog.list_scripts()
+            scripts = database_scripts.list_all()
             script_id = scripts[0]["id"]
 
             with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
@@ -451,10 +423,9 @@ class TestExecuteApprove:
             conn_ids = [conn["id"]]
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -466,7 +437,7 @@ class TestExecuteApprove:
 
             def do_execute():
                 result_holder["result"] = _call_execute_tool(
-                    original_sql, conn_ids, secret, wait_reg, wait_res
+                    original_sql, conn_ids, secret, approvals
                 )
 
             t = threading.Thread(target=do_execute)
@@ -474,7 +445,7 @@ class TestExecuteApprove:
 
             time.sleep(0.3)
 
-            scripts = catalog.list_scripts()
+            scripts = database_scripts.list_all()
             script_id = scripts[0]["id"]
 
             # Verify stored sql is the original text.
@@ -491,7 +462,7 @@ class TestExecuteApprove:
             t.join(timeout=5)
 
             # Verify executed_sql is the original text.
-            script = catalog.get_script(script_id)
+            script = database_scripts.get(script_id)
             assert script["executed_sql"] == original_sql
             assert script["state"] == "APPROVED"
 
@@ -506,10 +477,9 @@ class TestExecuteApprove:
             conn_ids = [prod_conn["id"]]
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -522,8 +492,7 @@ class TestExecuteApprove:
                     "INSERT INTO prod_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             t = threading.Thread(target=do_execute)
@@ -568,10 +537,9 @@ class TestExecuteReject:
             conn_ids = [conn["id"]]
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -584,8 +552,7 @@ class TestExecuteReject:
                     "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             t = threading.Thread(target=do_execute)
@@ -593,7 +560,7 @@ class TestExecuteReject:
 
             time.sleep(0.3)
 
-            scripts = catalog.list_scripts()
+            scripts = database_scripts.list_all()
             script_id = scripts[0]["id"]
 
             resp = client.post(
@@ -614,7 +581,7 @@ class TestExecuteReject:
             assert result["reason"] == "Too risky"
 
             # Verify catalog state.
-            script = catalog.get_script(script_id)
+            script = database_scripts.get(script_id)
             assert script["state"] == "REJECTED"
             assert script["reason"] == "Too risky"
             assert script["executed_sql"] is None
@@ -639,10 +606,9 @@ class TestExecuteIgnore:
             conn_ids = [conn["id"]]
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -655,8 +621,7 @@ class TestExecuteIgnore:
                     "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             t = threading.Thread(target=do_execute)
@@ -664,7 +629,7 @@ class TestExecuteIgnore:
 
             time.sleep(0.3)
 
-            scripts = catalog.list_scripts()
+            scripts = database_scripts.list_all()
             script_id = scripts[0]["id"]
 
             resp = client.post(
@@ -682,7 +647,7 @@ class TestExecuteIgnore:
             assert result["state"] == "IGNORED"
 
             # Verify catalog state.
-            script = catalog.get_script(script_id)
+            script = database_scripts.get(script_id)
             assert script["state"] == "IGNORED"
             assert script["executed_sql"] is None
 
@@ -697,10 +662,9 @@ class TestExecuteIgnore:
             conn_ids = [conn["id"]]
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -711,8 +675,7 @@ class TestExecuteIgnore:
                     "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             t = threading.Thread(target=do_execute)
@@ -720,7 +683,7 @@ class TestExecuteIgnore:
 
             time.sleep(0.3)
 
-            scripts = catalog.list_scripts()
+            scripts = database_scripts.list_all()
             script_id = scripts[0]["id"]
 
             # Approve first.
@@ -757,10 +720,9 @@ class TestExecuteFail:
             conn_ids = [conn["id"]]
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -773,8 +735,7 @@ class TestExecuteFail:
                     "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             t = threading.Thread(target=do_execute)
@@ -782,7 +743,7 @@ class TestExecuteFail:
 
             time.sleep(0.3)
 
-            scripts = catalog.list_scripts()
+            scripts = database_scripts.list_all()
             script_id = scripts[0]["id"]
 
             # Delete the connection from the catalog directly.
@@ -818,10 +779,9 @@ class TestExecuteFail:
             conn_ids = [conn["id"]]
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -835,8 +795,7 @@ class TestExecuteFail:
                     "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             t = threading.Thread(target=do_execute)
@@ -844,7 +803,7 @@ class TestExecuteFail:
 
             time.sleep(0.3)
 
-            scripts = catalog.list_scripts()
+            scripts = database_scripts.list_all()
             script_id = scripts[0]["id"]
 
             resp = client.post(
@@ -881,8 +840,7 @@ class TestConcurrentQueryAndExecute:
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
 
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
             os.environ["TEST_DB_PASSWORD"] = "test"
 
@@ -894,8 +852,7 @@ class TestConcurrentQueryAndExecute:
                     "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             def do_query():
@@ -912,12 +869,12 @@ class TestConcurrentQueryAndExecute:
             assert query_result_holder["result"]["rows"] == [[42]]
 
             # Now approve to unblock execute.
-            scripts = catalog.list_scripts()
+            scripts = database_scripts.list_all()
             script_id = scripts[0]["id"]
 
             pw = secrets.token_urlsafe(16)
             active_sessions: set[str] = set()
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -1086,16 +1043,14 @@ class TestScriptsList:
             catalog.init(db_path)
             catalog.ensure_tokens_table()
             module_rows.migrate_open_catalog()
-            catalog.ensure_scripts_table()
 
             # Create scripts directly in the catalog.
-            catalog.create_script(["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False)
-            catalog.create_script(["conn2"], "UPDATE t SET x=1", True)
+            database_scripts.create(["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False)
+            database_scripts.create(["conn2"], "UPDATE t SET x=1", True)
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            approvals = DatabaseApprovals()
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 

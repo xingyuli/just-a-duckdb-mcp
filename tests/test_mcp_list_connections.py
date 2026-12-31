@@ -11,6 +11,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
+from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.app import main
 from duckdb_mcp.connections.database import mcp_tools as database_tools
@@ -442,11 +443,11 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
                 "truncated": True,
                 "sql": f"SELECT * FROM ({read_sql}) AS _cap LIMIT 1001",
             }
-            with patch.object(database_tools, "submit_script", side_effect=AssertionError("queued a read")):
+            with patch.object(database_tools.DatabaseApprovals, "submit", side_effect=AssertionError("queued a read")):
                 result = call(20, "database_propose_change", saved["id"], cte_read_sql)
             assert result["isError"]
             assert "only read statements. Use the database_read tool" in result["content"][0]["text"]
-            assert catalog.list_scripts() == []
+            assert database_scripts.list_all() == []
 
             client.post("/api/login", json={"password": "fixture"}).raise_for_status()
             with ThreadPoolExecutor(max_workers=1) as executor:
@@ -466,7 +467,7 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
                     assert script["sql"] == change_sql
                     assert script["connection_ids"] == [saved["id"]]
                     assert script["prod_involved"] is True
-                    assert catalog.get_script(script["id"])["token_id"] == token["id"]
+                    assert database_scripts.get(script["id"])["token_id"] == token["id"]
                     assert not pending.done()
 
                     approval = client.post(f"/api/scripts/{script['id']}/approve")
@@ -481,7 +482,7 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
                     assert history[0]["sql"] == change_sql
                     assert history[0]["executed_sql"] == change_sql
                 finally:
-                    for script in catalog.list_scripts():
+                    for script in database_scripts.list_all():
                         if script["state"] == "WAIT_FOR_APPROVAL":
                             client.post(f"/api/scripts/{script['id']}/reject", json={})
 

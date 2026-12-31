@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from duckdb_mcp import app, catalog
 from duckdb_mcp.catalog import nacos_proposals
+from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.connections.nacos import review, settings
 from test_mcp_list_connections import _mcp_session, _rpc
 from test_nacos_connections import (
@@ -108,7 +109,7 @@ def test_review_decline_and_keep_only_metadata(service, console, caplog, action)
     mysql = create_database_connection(
         "mysql_live", "db.example.test", 3306, "SQL_PASSWORD", ["orders"], default_schema="orders"
     )
-    script = catalog.create_script([mysql["id"]], "UPDATE mysql_live.orders.items SET enabled = true", False)
+    script = database_scripts.create([mysql["id"]], "UPDATE mysql_live.orders.items SET enabled = true", False)
     replacement = _CONTENT.rstrip("\r\n") + "\t "
     with _pending(web, headers, connection, replacement=replacement) as (proposal, waiting):
         url = f"{_QUEUE}/nacos/{proposal['id']}"

@@ -11,6 +11,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from duckdb_mcp import catalog
 from duckdb_mcp.catalog import module_rows
+from duckdb_mcp.connections.database import scripts as database_scripts
+from duckdb_mcp.connections.database.review import DatabaseApprovals
 from mcp_test_support import bearer_context, create_database_connection
 
 
@@ -29,7 +31,6 @@ def _setup_catalog_with_connections(
     catalog.init(db_path)
     catalog.ensure_tokens_table()
     module_rows.migrate_open_catalog()
-    catalog.ensure_scripts_table()
 
     token = catalog.create_token("test-token")
 
@@ -62,7 +63,6 @@ def _setup_catalog_with_readonly_connections(
     catalog.init(db_path)
     catalog.ensure_tokens_table()
     module_rows.migrate_open_catalog()
-    catalog.ensure_scripts_table()
 
     token = catalog.create_token("test-token")
 
@@ -94,20 +94,9 @@ def _call_execute_tool(
     sql: str,
     connection_ids: list[str],
     token: str,
-    wait_registry: dict[str, threading.Event] | None = None,
-    wait_results: dict[str, dict] | None = None,
+    approvals: DatabaseApprovals | None = None,
 ) -> dict:
     """Run ``database_propose_change`` synchronously."""
-    import duckdb_mcp.tools as tools_module
-
-    if wait_registry is None:
-        wait_registry = {}
-    if wait_results is None:
-        wait_results = {}
-
-    tools_module.wait_registry = wait_registry
-    tools_module.wait_results = wait_results
-
     from duckdb_mcp.connections.database.mcp_tools import (
         DatabaseChangeRequest,
         database_propose_change,
@@ -117,13 +106,14 @@ def _call_execute_tool(
         connection_ids=connection_ids,
         request=DatabaseChangeRequest(sql=sql),
         ctx=bearer_context(token),
+        approvals=approvals if approvals is not None else DatabaseApprovals(),
     ))
 
 
 def _count_catalog_rows(db_path: str) -> dict:
     """Count rows in catalog tables for change detection."""
     counts = {}
-    for table in ("connections", "tokens", "scripts"):
+    for table in ("connections", "tokens", "proposals", "database_scripts", "database_script_connections"):
         rows = catalog.execute(
             f"SELECT COUNT(*) FROM duckdb_mcp.{table}"
         ).fetchone()
@@ -147,7 +137,7 @@ class TestPureReadRefusal:
         async def unexpected_submit(*args):
             pytest.fail("A read-only script reached the approval queue")
 
-        monkeypatch.setattr("duckdb_mcp.connections.database.mcp_tools.submit_script", unexpected_submit)
+        monkeypatch.setattr("duckdb_mcp.connections.database.review.DatabaseApprovals.submit", unexpected_submit)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
@@ -395,8 +385,9 @@ class TestAllReadOnlyRefusal:
 class TestNotAllReadOnlySucceeds:
     """When at least one connection is writable, the execute proceeds."""
 
-    def test_one_writable_succeeds(self):
+    def test_one_writable_succeeds(self, monkeypatch):
         """One read-only, one writable — INSERT stores a script in WAIT_FOR_APPROVAL."""
+        monkeypatch.setenv("TEST_DB_PASSWORD", "fixture")
         import secrets as secrets_module
         from contextlib import asynccontextmanager
 
@@ -412,7 +403,6 @@ class TestNotAllReadOnlySucceeds:
             catalog.init(db_path)
             catalog.ensure_tokens_table()
             module_rows.migrate_open_catalog()
-            catalog.ensure_scripts_table()
 
             token = catalog.create_token("test-token")
             secret = token["secret"]
@@ -439,8 +429,7 @@ class TestNotAllReadOnlySucceeds:
                 readonly=False,
             )
 
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
             result_holder: dict = {}
 
@@ -449,8 +438,7 @@ class TestNotAllReadOnlySucceeds:
                     "INSERT INTO srv_rw.rw_db.t VALUES (1)",
                     [conn_ro["id"], conn_rw["id"]],
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             t = threading.Thread(target=do_execute)
@@ -460,7 +448,7 @@ class TestNotAllReadOnlySucceeds:
             time.sleep(0.3)
 
             # Verify a script was stored.
-            scripts = catalog.list_scripts()
+            scripts = database_scripts.list_all()
             assert len(scripts) == 1
             assert scripts[0]["state"] == "WAIT_FOR_APPROVAL"
             assert scripts[0]["sql"] == "INSERT INTO srv_rw.rw_db.t VALUES (1)"
@@ -477,7 +465,7 @@ class TestNotAllReadOnlySucceeds:
             app = FastAPI(lifespan=lifespan)
             app.mount("/mcp", mcp_app.streamable_http_app())
             api_router = create_api_router(
-                pw, active_sessions, wait_reg, wait_res
+                pw, active_sessions, database_approvals=approvals
             )
             app.include_router(api_router, prefix="/api")
 

@@ -9,6 +9,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
+from duckdb_mcp.catalog import module_rows
+from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.api import create_api_router
 from mcp_test_support import mcp_app
 
@@ -30,7 +32,7 @@ def _build_app(
     if catalog_path is not None:
         catalog.init(catalog_path)
         catalog.ensure_tokens_table()
-        catalog.ensure_scripts_table()
+        module_rows.migrate_open_catalog()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -420,7 +422,7 @@ def test_delete_only_removes_revoked_token(tmp_path):
     client = TestClient(_build_app("fixture", catalog_path=str(tmp_path / "test.duckdb")))
     token = catalog.create_token("delete-me")
     token_id = token["id"]
-    script = catalog.create_script([], "UPDATE example SET value = 1", False, token_id=token_id)
+    script = database_scripts.create([], "UPDATE example SET value = 1", False, token_id=token_id)
     url = f"/api/tokens/{token_id}"
 
     assert client.delete(url).status_code == 401
@@ -433,7 +435,7 @@ def test_delete_only_removes_revoked_token(tmp_path):
     assert response.content == b""
     assert client.get("/api/tokens").json() == []
     assert catalog.validate_bearer_token(token["secret"]) is None
-    assert catalog.get_script(script["id"])["state"] == "EXPIRED"
+    assert database_scripts.get(script["id"])["state"] == "EXPIRED"
     assert client.delete(url).status_code == 404
 
 

@@ -4,8 +4,10 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
+from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.app import main
 from duckdb_mcp.catalog import module_rows, nacos_proposals
 from duckdb_mcp.connections.nacos import settings as nacos_settings
@@ -506,11 +508,10 @@ def test_two_open_catalogs_copy_separate_files(tmp_path):
     ) == [("database",)]
 
 
-def test_fresh_catalog_saves_connections_to_extensions(tmp_path):
-    """A repeat startup keeps saved settings and leaves later proposals on their legacy tables."""
+def test_fresh_catalog_saves_database_rows_to_connections_and_proposals(tmp_path):
+    """Database rows go to the module tables while Nacos proposals use their legacy records."""
     _open(tmp_path / "fresh.duckdb")
     catalog.ensure_tokens_table()
-    catalog.ensure_scripts_table()
     nacos_proposals.initialize()
     module_rows.migrate_open_catalog()
 
@@ -543,7 +544,7 @@ def test_fresh_catalog_saves_connections_to_extensions(tmp_path):
         username="root",
         prod=True,
     )
-    catalog.create_script([database["id"]], "SELECT 1", True, None)
+    database_scripts.create([database["id"]], "SELECT 1", True, None)
     nacos = nacos_settings.save_settings(
         "nacos_main", "https://nacos.example.test/console", "reader", "NACOS_PASSWORD",
         readonly=False, prod=False, namespaces={"public": "Public"},
@@ -560,16 +561,16 @@ def test_fresh_catalog_saves_connections_to_extensions(tmp_path):
 
     module_rows.migrate_open_catalog()
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.connections") == [(2,)]
-    assert _query("SELECT COUNT(*) FROM duckdb_mcp.proposals") == [(0,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.proposals") == [(1,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_connections") == [(1,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_connections") == [(1,)]
-    assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_scripts") == [(0,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_scripts") == [(1,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_proposal_targets") == [(0,)]
     assert catalog.get_connection_by_id(database["id"])["connection_type"] == "database"
     assert database["allowed_databases"] == ["a", "z"]
     assert database["default_schema"] == "a"
     assert nacos_settings.get_saved_connection(nacos["id"]) == nacos
-    assert catalog.get_script(catalog.list_scripts()[0]["id"])["token_id"] is None
+    assert database_scripts.get(database_scripts.list_all()[0]["id"])["token_id"] is None
     assert nacos_proposals.get("prop-after")["state"] == "WAIT_FOR_APPROVAL"
 
 
@@ -598,15 +599,15 @@ def test_startup_copies_each_profile_catalog_after_recovery(monkeypatch, tmp_pat
         "SELECT id FROM duckdb_mcp.connections WHERE id = 'live-conn'"
     ) == []
     assert _query(
-        "SELECT state, completed_at IS NULL FROM duckdb_mcp.proposals WHERE id = 'debug-script'"
-    ) == [("EXPIRED", True)]
+        "SELECT state, reason, completed_at IS NOT NULL FROM duckdb_mcp.proposals WHERE id = 'debug-script'"
+    ) == [("EXPIRED", "DEADLINE", True)]
     assert _query(
         "SELECT deadline_at = created_at + INTERVAL 900 SECOND FROM duckdb_mcp.proposals "
         "WHERE id = 'debug-script'"
     ) == [(True,)]
     assert _query(
         "SELECT state FROM duckdb_mcp.scripts WHERE id = 'debug-script'"
-    ) == [("EXPIRED",)]
+    ) == [("WAIT_FOR_APPROVAL",)]
     recovered = _query(
         "SELECT id, state, reason, completed_at IS NOT NULL FROM duckdb_mcp.proposals "
         "WHERE connection_type = 'nacos' ORDER BY id"
@@ -687,3 +688,50 @@ def _seed_waiting_recovery(path: Path) -> None:
         )
     finally:
         db.close()
+
+
+def test_first_start_refreshes_scripts_written_after_staged_copy(tmp_path, monkeypatch):
+    path = tmp_path / "staged.duckdb"
+    _seed_populated(path)
+    _open(path)
+    module_rows.migrate_open_catalog()
+    catalog.execute("""
+        UPDATE duckdb_mcp.scripts SET state = 'EXPIRED', reason = 'CALL_CANCELLED'
+        WHERE id = 'script-wait'
+    """)
+    catalog.execute("""
+        INSERT INTO duckdb_mcp.scripts (id, connection_ids, sql, state, reason, executed_sql,
+                                       prod_involved, token_id, created_at)
+        VALUES ('later-waiting', '["mysql-1", "db-2"]', 'UPDATE t SET a = 2', 'WAIT_FOR_APPROVAL',
+                NULL, NULL, true, NULL, now()),
+               ('later-approved', '["db-2"]', 'UPDATE t SET a = 3', 'APPROVED',
+                NULL, 'UPDATE t SET a = 3', false, 'writer-g', now())
+    """)
+
+    monkeypatch.setenv("UI_PASSWORD", "fixture")
+    applications = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **_: applications.append(app))
+    main(["--catalog", str(path), "--theme", "ruby", "--profile", "live"])
+    with TestClient(applications[-1]) as client:
+        client.post("/api/login", json={"password": "fixture"}).raise_for_status()
+        queue = {row["id"]: row for row in client.get("/api/approvals").raise_for_status().json()}
+        pending = queue["later-waiting"]
+        assert pending["state"] == "WAIT_FOR_APPROVAL"
+        assert pending["sql"] == "UPDATE t SET a = 2"
+        assert pending["connection_ids"] == ["mysql-1", "db-2"]
+        assert pending["connection_names"] == ["billing", "archive"]
+        assert pending["prod_involved"] is True
+        assert pending["completed_at"] is None
+        assert client.post("/api/scripts/later-waiting/ignore").status_code == 409
+        assert client.post("/api/scripts/later-waiting/reject", json={"reason": "reviewed"}).json() == {
+            "state": "REJECTED", "reason": "reviewed",
+        }
+        assert queue["later-approved"]["state"] == "APPROVED"
+        assert queue["later-approved"]["executed_sql"] == "UPDATE t SET a = 3"
+        assert queue["later-approved"]["completed_at"] is None
+        assert queue["script-wait"]["state"] == "EXPIRED"
+        assert queue["script-wait"]["reason"] == "CALL_CANCELLED"
+
+    main(["--catalog", str(path), "--theme", "ruby", "--profile", "live"])
+    assert database_scripts.get("later-waiting")["state"] == "REJECTED"
+    assert database_scripts.get("later-approved")["token_id"] == "writer-g"

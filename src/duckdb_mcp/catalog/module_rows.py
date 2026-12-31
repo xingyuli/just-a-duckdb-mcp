@@ -1,28 +1,40 @@
 """Upgrade connections and stage legacy proposals in the open catalog."""
 
-import json
-
 from duckdb_mcp import catalog
+from duckdb_mcp.connections.database import scripts
 from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.nacos import settings as nacos_settings
 
 _MARKERS = "duckdb_mcp.migration_markers"
 COPY_MARKER = "copy_connections_and_proposals"
+_DATABASE_SCRIPTS_MARKER = "serve_database_proposals"
 
 
 def migrate_open_catalog() -> None:
-    """Migrate the open catalog in one transaction after startup recovery."""
+    """Migrate connection settings and stage the legacy proposal rows."""
     catalog.transaction(_migrate)
 
 
 def _migrate(db) -> None:
     _migrate_connections(db)
     _ensure_proposal_tables(db)
-    if _marker_recorded(db):
+    if _marker_recorded(db, COPY_MARKER):
         return
-    _copy_scripts(db)
+    scripts.copy_legacy(db)
     _copy_nacos_proposals(db)
     db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [COPY_MARKER])
+
+
+def initialize_database_proposals() -> None:
+    """Refresh the old script snapshot once, then recover on subsequent starts."""
+    def initialize(db):
+        first_start = not _marker_recorded(db, _DATABASE_SCRIPTS_MARKER)
+        if first_start:
+            scripts.copy_legacy(db)
+            db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [_DATABASE_SCRIPTS_MARKER])
+        scripts.recover(db, after_upgrade=first_start)
+
+    catalog.transaction(initialize)
 
 
 def _migrate_connections(db) -> None:
@@ -75,20 +87,7 @@ def _ensure_proposal_tables(db) -> None:
         "  completed_at TIMESTAMP"
         ")"
     )
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS duckdb_mcp.database_scripts ("
-        "  proposal_id TEXT PRIMARY KEY,"
-        "  sql TEXT NOT NULL,"
-        "  executed_sql TEXT"
-        ")"
-    )
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS duckdb_mcp.database_script_connections ("
-        "  proposal_id TEXT NOT NULL,"
-        "  connection_id TEXT NOT NULL,"
-        "  PRIMARY KEY (proposal_id, connection_id)"
-        ")"
-    )
+    scripts.ensure_tables(db)
     db.execute(
         "CREATE TABLE IF NOT EXISTS duckdb_mcp.nacos_proposal_targets ("
         "  proposal_id TEXT PRIMARY KEY,"
@@ -108,59 +107,10 @@ def _ensure_proposal_tables(db) -> None:
     )
 
 
-def _marker_recorded(db) -> bool:
+def _marker_recorded(db, marker: str) -> bool:
     return db.execute(
-        f"SELECT 1 FROM {_MARKERS} WHERE name = ?", [COPY_MARKER],
+        f"SELECT 1 FROM {_MARKERS} WHERE name = ?", [marker],
     ).fetchone() is not None
-
-
-def _copy_scripts(db) -> None:
-    if not catalog._table_exists(db, "scripts"):
-        return
-    # A script token can be null. proposals.token_id is NOT NULL, so store ''.
-    # Copied scripts have no completion time. The deadline is created_at plus 900 seconds.
-    db.execute(
-        "INSERT INTO duckdb_mcp.proposals ("
-        "  id, connection_type, token_id, prod_involved, state, reason,"
-        "  created_at, deadline_at, completed_at"
-        ") "
-        "SELECT id, 'database', COALESCE(token_id, ''), prod_involved, state, reason,"
-        "       created_at, created_at + INTERVAL 900 SECOND, NULL "
-        "FROM duckdb_mcp.scripts"
-    )
-    db.execute(
-        "INSERT INTO duckdb_mcp.database_scripts (proposal_id, sql, executed_sql) "
-        "SELECT id, sql, executed_sql FROM duckdb_mcp.scripts"
-    )
-    rows = db.execute("SELECT id, connection_ids FROM duckdb_mcp.scripts").fetchall()
-    links = [
-        (script_id, connection_id)
-        for script_id, raw in rows
-        for connection_id in _script_connection_ids(raw)
-    ]
-    if links:
-        db.executemany(
-            "INSERT INTO duckdb_mcp.database_script_connections "
-            "(proposal_id, connection_id) VALUES (?, ?)",
-            links,
-        )
-
-
-def _script_connection_ids(raw: str | None) -> list[str]:
-    """Return ids from a JSON list. An empty or unreadable value adds no rows."""
-    try:
-        parsed = json.loads(raw)
-    except (TypeError, json.JSONDecodeError):
-        return []
-    if not isinstance(parsed, list):
-        return []
-    seen: set[str] = set()
-    ids: list[str] = []
-    for item in parsed:
-        if isinstance(item, str) and item not in seen:
-            seen.add(item)
-            ids.append(item)
-    return ids
 
 
 def _copy_nacos_proposals(db) -> None:

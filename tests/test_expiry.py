@@ -13,7 +13,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
-from duckdb_mcp.catalog import module_rows
+from duckdb_mcp.catalog import module_rows, proposals
+from duckdb_mcp.connections.database import scripts as database_scripts
+from duckdb_mcp.connections.database.mcp_tools import DatabaseChangeRequest, database_propose_change
+from duckdb_mcp.connections.database.review import DatabaseApprovals
 from duckdb_mcp.api import create_api_router
 from mcp_test_support import bearer_context, create_database_connection, mcp_app
 
@@ -27,28 +30,15 @@ def _build_app(
     ui_password: str,
     active_sessions: set[str] | None = None,
     catalog_path: str | None = None,
-    wait_registry: dict[str, threading.Event] | None = None,
-    wait_results: dict[str, dict] | None = None,
+    approvals: DatabaseApprovals | None = None,
 ):
     """Build a FastAPI test app with catalog initialised and all tables."""
     if active_sessions is None:
         active_sessions = set()
-    if wait_registry is None:
-        wait_registry = {}
-    if wait_results is None:
-        wait_results = {}
-
     if catalog_path is not None:
         catalog.init(catalog_path)
         catalog.ensure_tokens_table()
         module_rows.migrate_open_catalog()
-        catalog.ensure_scripts_table()
-
-    # Wire into tools module.
-    import duckdb_mcp.tools as tools_module
-
-    tools_module.wait_registry = wait_registry
-    tools_module.wait_results = wait_results
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -58,7 +48,7 @@ def _build_app(
     app = FastAPI(lifespan=lifespan)
     app.mount("/mcp", mcp_app.streamable_http_app())
     api_router = create_api_router(
-        ui_password, active_sessions, wait_registry, wait_results
+        ui_password, active_sessions, database_approvals=approvals
     )
     app.include_router(api_router, prefix="/api")
     return app
@@ -79,7 +69,6 @@ def _setup_catalog_and_token(db_path: str) -> str:
     catalog.init(db_path)
     catalog.ensure_tokens_table()
     module_rows.migrate_open_catalog()
-    catalog.ensure_scripts_table()
 
     token = catalog.create_token("test-token")
     return token["secret"]
@@ -102,24 +91,14 @@ def _create_test_connection(name: str = "test_conn", prod: bool = False) -> dict
 
 def _call_execute_tool(
     sql: str, connection_ids: list[str], token: str,
-    wait_registry: dict[str, threading.Event],
-    wait_results: dict[str, dict],
+    approvals: DatabaseApprovals,
 ) -> dict:
     """Run ``database_propose_change`` synchronously."""
-    import duckdb_mcp.tools as tools_module
-
-    tools_module.wait_registry = wait_registry
-    tools_module.wait_results = wait_results
-
-    from duckdb_mcp.connections.database.mcp_tools import (
-        DatabaseChangeRequest,
-        database_propose_change,
-    )
-
     return asyncio.run(database_propose_change(
         connection_ids=connection_ids,
         request=DatabaseChangeRequest(sql=sql),
         ctx=bearer_context(token),
+        approvals=approvals if approvals is not None else DatabaseApprovals(),
     ))
 
 
@@ -132,36 +111,46 @@ class TestStartupExpiry:
     """A script still WAIT_FOR_APPROVAL when the process starts becomes EXPIRED."""
 
     def test_startup_expires_waiting_scripts(self):
-        """After expire_all_waiting_scripts, WAIT_FOR_APPROVAL scripts become EXPIRED."""
+        """After restart, a waiting script expires and an approved script stays approved."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             catalog.init(db_path)
             catalog.ensure_tokens_table()
             module_rows.migrate_open_catalog()
-            catalog.ensure_scripts_table()
+
+            module_rows.initialize_database_proposals()
 
             # Create a script that is WAIT_FOR_APPROVAL.
-            script = catalog.create_script(
+            script = database_scripts.create(
                 ["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False,
-                token_id="some-token",
             )
             assert script["state"] == "WAIT_FOR_APPROVAL"
 
             # Also create a script that is not WAIT_FOR_APPROVAL.
-            script2 = catalog.create_script(
-                ["conn2"], "UPDATE t SET x=1", False, token_id="other-token",
+            script2 = database_scripts.create(
+                ["conn2"], "UPDATE t SET x=1", False,
             )
-            catalog.update_script_state(script2["id"], "APPROVED")
+            database_scripts.decide(script2["id"], "EXECUTING")
+            database_scripts.finish_execution(script2["id"], "APPROVED")
+            interrupted = database_scripts.create(["conn1"], "UPDATE t SET x=2", False)
+            database_scripts.decide(interrupted["id"], "EXECUTING")
 
             # Run startup expiry.
-            catalog.expire_all_waiting_scripts()
+            module_rows.initialize_database_proposals()
 
             # The waiting script is now EXPIRED.
-            s1 = catalog.get_script(script["id"])
+            s1 = database_scripts.get(script["id"])
             assert s1["state"] == "EXPIRED"
+            assert s1["reason"] == "RESTART"
+
+            failed = database_scripts.get(interrupted["id"])
+            assert failed["state"] == "FAILED"
+            assert failed["completed_at"] is not None
+            assert failed["executed_sql"] is None
+            assert "outcome is unknown" in failed["reason"]
 
             # The approved script is unchanged.
-            s2 = catalog.get_script(script2["id"])
+            s2 = database_scripts.get(script2["id"])
             assert s2["state"] == "APPROVED"
 
 
@@ -173,8 +162,9 @@ class TestStartupExpiry:
 class TestTimeout:
     """When the 900-second timeout fires, the agent receives EXPIRED."""
 
-    def test_timeout_agent_receives_expired(self):
+    def test_timeout_agent_receives_expired(self, monkeypatch):
         """Agent receives {"state": "EXPIRED"} when the script times out."""
+        monkeypatch.setattr(database_scripts, "WAIT_SECONDS", 1)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog_and_token(db_path)
@@ -182,8 +172,7 @@ class TestTimeout:
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
 
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
             result_holder: dict = {}
 
@@ -192,26 +181,11 @@ class TestTimeout:
                     "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             t = threading.Thread(target=do_execute)
             t.start()
-
-            # Wait for the script to be created.
-            time.sleep(0.3)
-
-            scripts = catalog.list_scripts()
-            assert len(scripts) == 1
-            script_id = scripts[0]["id"]
-
-            # Simulate a timeout: set catalog state to EXPIRED and set the event.
-            catalog.update_script_state(script_id, "EXPIRED")
-
-            event = wait_reg.get(script_id)
-            assert event is not None
-            event.set()
 
             t.join(timeout=5)
             assert not t.is_alive()
@@ -219,8 +193,8 @@ class TestTimeout:
             result = result_holder.get("result", {})
             assert result["state"] == "EXPIRED"
 
-            # executed_sql stays empty after expiry.
-            script = catalog.get_script(script_id)
+            [script] = database_scripts.list_all()
+            assert script["reason"] == "DEADLINE"
             assert script["executed_sql"] is None
 
 
@@ -243,10 +217,9 @@ class TestRevokeExpiresScripts:
             conn_ids = [conn["id"]]
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -257,8 +230,7 @@ class TestRevokeExpiresScripts:
                     "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
             t = threading.Thread(target=do_execute)
@@ -266,7 +238,7 @@ class TestRevokeExpiresScripts:
 
             time.sleep(0.3)
 
-            scripts = catalog.list_scripts()
+            scripts = database_scripts.list_all()
             assert len(scripts) == 1
             script_id = scripts[0]["id"]
 
@@ -292,7 +264,7 @@ class TestRevokeExpiresScripts:
             assert result["state"] == "EXPIRED"
 
             # Catalog shows EXPIRED.
-            script = catalog.get_script(script_id)
+            script = database_scripts.get(script_id)
             assert script["state"] == "EXPIRED"
             assert script["executed_sql"] is None
 
@@ -310,16 +282,14 @@ class TestRevokeExpiresScripts:
             token_id = tokens[0]["id"]
             catalog.revoke_token(token_id)
 
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
+            approvals = DatabaseApprovals()
 
             with pytest.raises(ValueError, match="Invalid or revoked token"):
                 _call_execute_tool(
                     "INSERT INTO test_conn.testdb.t VALUES (1)",
                     conn_ids,
                     secret,
-                    wait_reg,
-                    wait_res,
+                    approvals,
                 )
 
 
@@ -339,20 +309,18 @@ class TestLateApproveRejected:
             catalog.init(db_path)
             catalog.ensure_tokens_table()
             module_rows.migrate_open_catalog()
-            catalog.ensure_scripts_table()
 
-            script = catalog.create_script(
+            script = database_scripts.create(
                 ["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False,
             )
             script_id = script["id"]
 
             # Set to EXPIRED.
-            catalog.update_script_state(script_id, "EXPIRED")
+            database_scripts.decide(script_id, "EXPIRED")
 
             active_sessions: set[str] = set()
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
-            app = _build_app(pw, active_sessions, db_path, wait_reg, wait_res)
+            approvals = DatabaseApprovals()
+            app = _build_app(pw, active_sessions, db_path, approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -365,7 +333,7 @@ class TestLateApproveRejected:
             assert "EXPIRED" in data["detail"]
 
             # executed_sql stays empty.
-            script = catalog.get_script(script_id)
+            script = database_scripts.get(script_id)
             assert script["state"] == "EXPIRED"
             assert script["executed_sql"] is None
 
@@ -385,18 +353,16 @@ class TestExecutedSqlEmpty:
             catalog.init(db_path)
             catalog.ensure_tokens_table()
             module_rows.migrate_open_catalog()
-            catalog.ensure_scripts_table()
 
-            script = catalog.create_script(
+            script = database_scripts.create(
                 ["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False,
-                token_id="some-token",
             )
             script_id = script["id"]
 
             # Simulate expiry.
-            catalog.update_script_state(script_id, "EXPIRED")
+            database_scripts.decide(script_id, "EXPIRED")
 
-            s = catalog.get_script(script_id)
+            s = database_scripts.get(script_id)
             assert s["state"] == "EXPIRED"
             assert s["executed_sql"] is None
 
@@ -407,20 +373,18 @@ class TestExecutedSqlEmpty:
             catalog.init(db_path)
             catalog.ensure_tokens_table()
             module_rows.migrate_open_catalog()
-            catalog.ensure_scripts_table()
 
             token = catalog.create_token("my-token")
-            script = catalog.create_script(
+            script = database_scripts.create(
                 ["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False,
                 token_id=token["id"],
             )
             script_id = script["id"]
 
             # Expire via token revoke.
-            expired_ids = catalog.expire_scripts_for_token(token["id"])
-            assert script_id in expired_ids
+            catalog.revoke_token(token["id"])
 
-            s = catalog.get_script(script_id)
+            s = database_scripts.get(script_id)
             assert s["state"] == "EXPIRED"
             assert s["executed_sql"] is None
 
@@ -430,53 +394,141 @@ class TestExecutedSqlEmpty:
 # ---------------------------------------------------------------------------
 
 
-class TestCallDrop:
-    """When the execute connection drops, the script becomes EXPIRED."""
+@pytest.mark.asyncio
+async def test_dropped_call_marks_script_expired(tmp_path):
+    secret = _setup_catalog_and_token(str(tmp_path / "test.duckdb"))
+    connection = _create_test_connection()
+    approvals = DatabaseApprovals()
 
-    def test_dropped_call_marks_script_expired(self):
-        """When the proposal call is dropped before approval, the script becomes EXPIRED."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+    waiting = asyncio.create_task(database_propose_change(
+        [connection["id"]],
+        DatabaseChangeRequest(sql="INSERT INTO test_conn.testdb.t VALUES (1)"),
+        bearer_context(secret),
+        approvals,
+    ))
+    await asyncio.sleep(0)
+    [script] = database_scripts.list_all()
+    assert script["state"] == "WAIT_FOR_APPROVAL"
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
 
-            conn = _create_test_connection()
-            conn_ids = [conn["id"]]
+    script = database_scripts.get(script["id"])
+    assert script["state"] == "EXPIRED"
+    assert script["reason"] == "CALL_CANCELLED"
+    assert script["completed_at"] is not None
+    assert script["executed_sql"] is None
 
-            wait_reg: dict[str, threading.Event] = {}
-            wait_res: dict[str, dict] = {}
 
-            result_holder: dict = {}
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["approve", "reject", "ignore", "revoke"])
+async def test_past_deadline_takes_precedence_while_mcp_waits(tmp_path, action):
+    secret = _setup_catalog_and_token(str(tmp_path / "test.duckdb"))
+    connection = _create_test_connection(prod=True)
 
-            def do_execute():
-                result_holder["result"] = _call_execute_tool(
-                    "INSERT INTO test_conn.testdb.t VALUES (1)",
-                    conn_ids,
-                    secret,
-                    wait_reg,
-                    wait_res,
-                )
+    def run_sql(_script):
+        pytest.fail("An approval past its deadline started executing SQL")
 
-            t = threading.Thread(target=do_execute)
-            t.start()
+    approvals = DatabaseApprovals(run_sql)
+    client = TestClient(_build_app("fixture", approvals=approvals))
+    _login(client, "fixture")
 
-            time.sleep(0.3)
+    waiting = asyncio.create_task(database_propose_change(
+        [connection["id"]], DatabaseChangeRequest(sql="INSERT INTO test_conn.testdb.t VALUES (1)"),
+        bearer_context(secret), approvals,
+    ))
+    await asyncio.sleep(0)
+    [script] = client.get("/api/approvals").raise_for_status().json()
+    assert script["kind"] == "database"
+    assert script["prod_involved"]
+    assert not waiting.done()
+    catalog.execute(
+        "UPDATE duckdb_mcp.proposals SET deadline_at = now() - INTERVAL 1 MICROSECOND WHERE id = ?",
+        [script["id"]],
+    )
+    url = f"/api/scripts/{script['id']}/{action}"
+    if action == "revoke":
+        url = "/api/tokens/test-token-g/revoke"
+    response = client.post(url, json={"reason": "review decision"})
+    response.raise_for_status()
+    if action != "revoke":
+        assert response.json() == {"state": "EXPIRED", "reason": "DEADLINE"}
+    assert await asyncio.wait_for(waiting, timeout=3) == {"state": "EXPIRED"}
 
-            scripts = catalog.list_scripts()
-            assert len(scripts) == 1
-            script_id = scripts[0]["id"]
+    [history] = client.get("/api/approvals").raise_for_status().json()
+    assert history["id"] == script["id"]
+    assert history["state"] == "EXPIRED"
+    assert history["reason"] == "DEADLINE"
+    assert history["completed_at"] is not None
+    assert history["executed_sql"] is None
 
-            # The script should still be WAIT_FOR_APPROVAL.
-            assert scripts[0]["state"] == "WAIT_FOR_APPROVAL"
 
-            # Simulate a dropped call: pop the event and set it to unblock.
-            event = wait_reg.pop(script_id, None)
-            assert event is not None
-            event.set()
+def test_shared_transition_expires_at_exact_deadline(tmp_path):
+    _setup_catalog_and_token(str(tmp_path / "test.duckdb"))
+    script = database_scripts.create([], "UPDATE t SET x = 1", False)
 
-            t.join(timeout=5)
-            assert not t.is_alive()
+    def decide_at_deadline(db):
+        db.execute(
+            "UPDATE duckdb_mcp.proposals SET deadline_at = now() WHERE id = ?", [script["id"]],
+        )
+        return proposals.transition_waiting(
+            db, "database", "EXECUTING", proposal_id=script["id"], completing=False,
+        )
 
-            # After the call ends, the finally block should have set EXPIRED.
-            script = catalog.get_script(script_id)
-            assert script["state"] == "EXPIRED"
-            assert script["executed_sql"] is None
+    [expired] = catalog.transaction(decide_at_deadline)
+    assert expired["state"] == "EXPIRED"
+    assert expired["reason"] == "DEADLINE"
+    assert expired["completed_at"] == expired["deadline_at"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_fails", [False, True])
+async def test_claim_prevents_duplicate_execution_and_releases_waiter(tmp_path, monkeypatch, write_fails):
+    secret = _setup_catalog_and_token(str(tmp_path / "test.duckdb"))
+    connection = _create_test_connection()
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+    sql = "UPDATE test_conn.testdb.t SET x = 1 RETURNING x"
+
+    def run_sql(script):
+        calls.append(script["sql"])
+        started.set()
+        assert release.wait(5)
+        return {"rows": [[1]], "truncated": False}
+
+    if write_fails:
+        def fail_write(*_args):
+            raise OSError("catalog write failed")
+
+        monkeypatch.setattr(database_scripts, "finish_execution", fail_write)
+
+    approvals = DatabaseApprovals(run_sql)
+    client = TestClient(_build_app("fixture", approvals=approvals))
+    _login(client, "fixture")
+    waiting = asyncio.create_task(database_propose_change(
+        [connection["id"]], DatabaseChangeRequest(sql=sql), bearer_context(secret), approvals,
+    ))
+    await asyncio.sleep(0)
+    [script] = client.get("/api/approvals").raise_for_status().json()
+    url = f"/api/scripts/{script['id']}"
+    approval = asyncio.create_task(asyncio.to_thread(client.post, f"{url}/approve"))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        assert client.post(f"{url}/approve").status_code == 409
+        assert client.post(f"{url}/reject", json={"reason": "concurrent"}).status_code == 409
+        client.post("/api/tokens/test-token-g/revoke").raise_for_status()
+        assert not waiting.done()
+    finally:
+        release.set()
+
+    response = await asyncio.wait_for(approval, timeout=3)
+    if write_fails:
+        assert response.json() == {"state": "FAILED", "error": "Could not save the script outcome. The SQL may have run."}
+        assert client.post(f"{url}/approve").status_code == 409
+        assert database_scripts.get(script["id"])["state"] == "EXECUTING"
+    else:
+        assert response.json() == {"state": "APPROVED", "rows": [[1]], "truncated": False}
+        assert database_scripts.get(script["id"])["executed_sql"] == sql
+    assert await asyncio.wait_for(waiting, timeout=3) == response.json()
+    assert calls == [sql]

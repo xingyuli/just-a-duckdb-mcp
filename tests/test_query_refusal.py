@@ -22,7 +22,6 @@ def _setup_catalog_with_connections(db_path: str) -> tuple[str, dict, dict]:
     catalog.init(db_path)
     catalog.ensure_tokens_table()
     module_rows.migrate_open_catalog()
-    catalog.ensure_scripts_table()
 
     token = catalog.create_token("test-token")
 
@@ -62,7 +61,7 @@ def _call_query_tool(sql: str, connection_ids: list[str], token: str) -> dict:
 def _count_catalog_rows(db_path: str) -> dict:
     """Count rows in catalog tables for change detection."""
     counts = {}
-    for table in ("connections", "tokens", "scripts"):
+    for table in ("connections", "tokens", "proposals", "database_scripts", "database_script_connections"):
         rows = catalog.execute(
             f"SELECT COUNT(*) FROM duckdb_mcp.{table}"
         ).fetchone()

@@ -1,8 +1,6 @@
 """JSON API adapter — checks the browser cookie."""
 
 import secrets
-import threading
-from collections.abc import Callable
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.routing import iter_route_contexts
@@ -10,7 +8,10 @@ from pydantic import BaseModel
 from starlette.routing import Mount
 
 from duckdb_mcp import catalog
-from duckdb_mcp.catalog import nacos_proposals
+from duckdb_mcp.catalog import proposals
+from duckdb_mcp.connections.database import scripts
+from duckdb_mcp.connections.database.api import register_routes as register_database_routes
+from duckdb_mcp.connections.database.review import DatabaseApprovals
 from duckdb_mcp.connections.database.settings import (
     CreateConnectionRequest,
     UpdateConnectionRequest,
@@ -22,12 +23,12 @@ from duckdb_mcp.connections.database.settings import (
     update_connection as update_database_connection,
     update_settings as update_database_settings,
 )
-from duckdb_mcp.connections.database.sql import (
-    execute_approved_script,
-    test_connection as test_database_connection,
-)
+from duckdb_mcp.connections.database.sql import test_connection as test_database_connection
 from duckdb_mcp.connections.nacos import settings as nacos_settings
-from duckdb_mcp.connections.nacos.api import register_routes as register_nacos_routes
+from duckdb_mcp.connections.nacos.api import (
+    list_legacy_approvals as list_legacy_nacos_approvals,
+    register_routes as register_nacos_routes,
+)
 from duckdb_mcp.connections.nacos.client import NacosError
 from duckdb_mcp.connections.nacos.review import NacosApprovals
 
@@ -56,18 +57,14 @@ class UpdateProjectRequest(BaseModel):
 def create_api_router(
     ui_password: str,
     active_sessions: set[str],
-    wait_registry: dict[str, threading.Event] | None = None,
-    wait_results: dict[str, dict] | None = None,
     *,
-    execute_approved: Callable[[dict], dict] = execute_approved_script,
+    database_approvals: DatabaseApprovals | None = None,
     nacos_approvals: NacosApprovals | None = None,
 ) -> APIRouter:
     """Create the ``/api`` router wired to the login password and session store."""
 
-    if wait_registry is None:
-        wait_registry = {}
-    if wait_results is None:
-        wait_results = {}
+    if database_approvals is None:
+        database_approvals = DatabaseApprovals()
 
     router = APIRouter()
 
@@ -170,12 +167,7 @@ def create_api_router(
         if nacos_approvals is not None:
             nacos_approvals.wake_completed()
 
-        # Expire all waiting scripts for this token and unblock their events.
-        expired_ids = catalog.expire_scripts_for_token(token_id)
-        for sid in expired_ids:
-            event = wait_registry.pop(sid, None)
-            if event:
-                event.set()
+        database_approvals.wake_completed()
 
         return row
 
@@ -367,129 +359,25 @@ def create_api_router(
         if is_nacos and nacos_approvals is not None:
             nacos_approvals.wake_completed()
 
-    # ------------------------------------------------------------------
-    # Scripts routes — all cookie-protected, bearer rejected
-    # ------------------------------------------------------------------
-
-    @router.get("/scripts")
-    async def list_scripts(request: Request):
-        """List all scripts ordered by created_at DESC."""
-        _check_cookie(request)
-        return catalog.list_scripts()
-
-    @router.post("/scripts/{script_id}/approve")
-    async def approve_script(script_id: str, request: Request):
-        """Approve a waiting script and run its SQL against live connections."""
-        _check_cookie(request)
-
-        script = catalog.get_script(script_id)
-        if script is None:
-            raise HTTPException(status_code=404, detail="Script not found")
-
-        if script["state"] != "WAIT_FOR_APPROVAL":
-            raise HTTPException(
-                status_code=409,
-                detail=f"Script is in state {script['state']}, not WAIT_FOR_APPROVAL",
-            )
-
-        try:
-            result = execute_approved(script)
-        except Exception as exc:
-            reason = str(exc)
-            catalog.update_script_state(script_id, "FAILED", reason=reason)
-            event = wait_registry.pop(script_id, None)
-            if event:
-                event.set()
-            return {"state": "FAILED", "error": reason}
-
-        # Store the result rows for the waiting database_propose_change call.
-        wait_results[script_id] = result
-
-        catalog.update_script_state(
-            script_id, "APPROVED", executed_sql=script["sql"]
-        )
-
-        event = wait_registry.pop(script_id, None)
-        if event:
-            event.set()
-
-        if result.get("rows") is not None:
-            return {
-                "state": "APPROVED",
-                "rows": result["rows"],
-                "truncated": result.get("truncated", False),
-            }
-        return {"state": "APPROVED"}
-
-    @router.post("/scripts/{script_id}/reject")
-    async def reject_script(script_id: str, request: Request):
-        """Reject a waiting script with a reason."""
-        _check_cookie(request)
-
-        body = await request.json()
-        reason = body.get("reason", "")
-
-        script = catalog.get_script(script_id)
-        if script is None:
-            raise HTTPException(status_code=404, detail="Script not found")
-
-        if script["state"] != "WAIT_FOR_APPROVAL":
-            raise HTTPException(
-                status_code=409,
-                detail=f"Script is in state {script['state']}, not WAIT_FOR_APPROVAL",
-            )
-
-        catalog.update_script_state(script_id, "REJECTED", reason=reason)
-
-        event = wait_registry.pop(script_id, None)
-        if event:
-            event.set()
-
-        return {"state": "REJECTED", "reason": reason}
-
-    @router.post("/scripts/{script_id}/ignore")
-    async def ignore_script(script_id: str, request: Request):
-        """Ignore a waiting script. Only available while the proposal call is open."""
-        _check_cookie(request)
-
-        # Ignore is only available while the call is open (event still in registry).
-        event = wait_registry.get(script_id)
-        if event is None:
-            raise HTTPException(
-                status_code=409,
-                detail="Script is no longer waiting (event not found in registry)",
-            )
-
-        script = catalog.get_script(script_id)
-        if script is None:
-            raise HTTPException(status_code=404, detail="Script not found")
-
-        if script["state"] != "WAIT_FOR_APPROVAL":
-            raise HTTPException(
-                status_code=409,
-                detail=f"Script is in state {script['state']}, not WAIT_FOR_APPROVAL",
-            )
-
-        catalog.update_script_state(script_id, "IGNORED")
-
-        wait_registry.pop(script_id, None)
-        event.set()
-
-        return {"state": "IGNORED"}
+    register_database_routes(router, _check_cookie, database_approvals)
+    summaries = {scripts.CONNECTION_TYPE: scripts.summaries}
 
     @router.get("/approvals")
     async def list_approvals(request: Request):
         """List pending and completed approvals across connection types."""
         _check_cookie(request)
-        names = {row["id"]: row["name"] for row in catalog.list_connections()}
-        entries = [
-            {"kind": "database", **script, "connection_names": [
-                names.get(connection_id, connection_id) for connection_id in script["connection_ids"]
-            ]}
-            for script in catalog.list_scripts()
-        ]
+
+        def read(db):
+            rows = proposals.list_all(db, list(summaries))
+            return [
+                entry
+                for connection_type, summarize in summaries.items()
+                for entry in summarize(db, [row for row in rows if row["connection_type"] == connection_type])
+            ]
+
+        entries = catalog.transaction(read)
         if nacos_approvals is not None:
-            entries.extend({"kind": "nacos", **proposal} for proposal in nacos_proposals.list_all())
+            entries.extend(list_legacy_nacos_approvals())
         return sorted(entries, key=lambda entry: entry["created_at"], reverse=True)
 
     return router
