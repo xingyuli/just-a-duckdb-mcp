@@ -435,6 +435,19 @@ async function loadNamespaceOptions() {
 }
 
 async function handleTest() {
+  if (isNacos.value) {
+    testing.value = true;
+    try {
+      await testNacosConnection({
+        endpoint: form.value.endpoint,
+        username: form.value.username,
+        password_env: form.value.passwordEnv,
+      });
+    } finally {
+      testing.value = false;
+    }
+    return;
+  }
   const prepared = preparedDatabases();
   if ("error" in prepared) {
     message.error(prepared.error);
@@ -629,13 +642,34 @@ const columns = computed<DataTableColumns<Connection>>(() => [
   },
 ]);
 
+async function testNacosConnection(settings: Pick<NacosConnection, "endpoint" | "username" | "password_env">) {
+  const { endpoint, username, password_env } = settings;
+  try {
+    const resp = await fetch("/api/connections/nacos/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint, username, password_env }),
+    });
+    if (resp.status === 401) {
+      goToLogin();
+      return;
+    }
+    const body = await resp.json();
+    if (!resp.ok) {
+      message.error(errorDetail(body, "Nacos connection failed"));
+    } else if (body.publish_available) {
+      message.success(body.message);
+    } else {
+      message.warning(body.message);
+    }
+  } catch {
+    message.error("Test failed — is the server running?");
+  }
+}
+
 async function handleTestForRow(conn: Connection) {
   if (conn.connection_type === "nacos") {
-    try {
-      if (await discoverNamespaces(conn) !== null) message.success("Connection successful");
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : "Connection failed");
-    }
+    await testNacosConnection(conn);
     return;
   }
   const payload: Record<string, unknown> = {
@@ -829,7 +863,6 @@ async function handleTestForRow(conn: Connection) {
               Cancel
             </NButton>
             <NButton
-              v-if="!isNacos"
               attr-type="button"
               :disabled="saving"
               :loading="testing"

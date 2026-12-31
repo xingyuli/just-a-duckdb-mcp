@@ -231,7 +231,7 @@ const nacosReasons: Record<string, string> = {
   CALL_CANCELLED: "The submitting MCP call was cancelled.",
   RESTART: "The service restarted before the proposal was resolved.",
   REVIEW_UNAVAILABLE: "The review content was unavailable.",
-  PUBLISH_UNAVAILABLE: "Publishing is unavailable for this deployment or config.",
+  PUBLISH_UNAVAILABLE: "Publishing is unavailable for this Nacos Console or config. Use Test in Connections to check the endpoint.",
   CONFIG_MISSING: "The final read found that the config was missing.",
   BASELINE_MISMATCH: "The Nacos config no longer matches the reviewed baseline.",
   READ_FAILED: "The final read could not be completed or validated.",
@@ -433,7 +433,7 @@ const columns: DataTableColumns<Approval> = [
                 </NAlert>
                 <template v-if="waitingForApproval">
                   <NAlert v-if="publishAvailable === false" type="warning" :show-icon="false">
-                    Publishing requires a verified Nacos deployment for this connection.
+                    This review is unavailable. Read the config again and submit a new proposal.
                   </NAlert>
                   <NAlert v-else type="warning" :show-icon="false">
                     If a config is deleted between the final read and publish, stock Nacos can recreate it.

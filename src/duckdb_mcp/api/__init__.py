@@ -292,6 +292,15 @@ def create_api_router(
         except NacosError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
 
+    @router.post("/connections/nacos/test")
+    async def test_nacos_connection(body: nacos_settings.NamespaceDiscoveryRequest, request: Request):
+        """Check the draft Console account and publishing compatibility without saving it."""
+        _check_cookie(request)
+        try:
+            return await nacos_settings.test_connection(body)
+        except NacosError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
     @router.post("/connections/test")
     async def test_connection(body: CreateConnectionRequest, request: Request):
         """Test a connection without saving it."""

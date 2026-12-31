@@ -1,6 +1,6 @@
 # 0001 Nacos config approvals
 
-**Status** — Accepted on 2026-12-29. Split into tickets on 2026-12-30. First release in progress.
+**Status** — Accepted on 2026-12-29. Split into tickets on 2026-12-30. Revised for merged Console publishing on 2026-12-31. First release in progress.
 
 **Tracking issue** — [#16 Nacos config approvals](https://github.com/xingyuli/just-a-duckdb-mcp/issues/16).
 
@@ -14,7 +14,9 @@ An agent can propose replacing the content of one existing Nacos configuration. 
 
 The connection types are `database` and `nacos`. A database connection has an engine, initially `mysql`, and exposes its allowed databases. A Nacos connection identifies a server and exposes its allowed namespaces. All saved connections have a catalog ID and a display name. Each connection type has its own MCP tools with schemas defined for its operations. Connection discovery uses the shared catalog.
 
-A Nacos connection stores its endpoint, a reference to credentials available to the service, and the existing `readonly` and `prod` flags. The **Allowed namespaces** picker queries the configured Nacos server with those credentials. It shows the namespace name and ID in separate columns and lets the user select multiple rows. It offers the namespaces returned by that server. The legacy namespace lookup already returns both fields. See [legacy `list_namespaces`](https://github.com/xingyuli/just-a-nacos-mcp/blob/c69f35e0a6d0fc11c48b0fad6da1a041952bb20d/nacos_mcp_server.py#L163-L176).
+A Nacos connection stores one **Nacos Console endpoint**, a reference to credentials available to the service, and the existing `readonly` and `prod` flags. The first release supports Nacos in merged mode, where the Console and server run in the same process. Use the saved Console URL for namespace discovery, reads, and publishing. A compatible saved connection can publish with `readonly` off and namespace write permission. The same connection ID and namespace selections carry forward. Retire `NACOS_PUBLISH_DEPLOYMENTS`. Publishing uses the saved connection without a separate endpoint or service restart. [Nacos connection guide](../nacos.md#merged-and-independent-console-deployments)
+
+The **Allowed namespaces** picker queries the Console namespace-list API at the URL entered in the form using the connection credentials. It shows the namespace name and ID in separate columns and lets the user select multiple rows from the results. [Nacos Console API](https://nacos.io/en/docs/v3.0/manual/admin/console-api/)
 
 The catalog stores a selected namespace as a row keyed by `(connection_id, namespace_id)`, with its display name as an attribute. A namespace ID is scoped to its connection. Refreshing the picker can update a renamed namespace by ID. An absent namespace is shown as unavailable, with its saved name and ID for reference. The picker saves the selected rows. Reads, proposal submission, and approval all require the target namespace to be allowed. The proposal and approval paths also enforce `readonly`.
 
@@ -113,7 +115,7 @@ The connection ID selects the attachment. The saved name qualifies the table. `d
 
 ### Nacos read and proposal
 
-`nacos_read_config` returns the complete existing content and an opaque baseline. The baseline is issued by the approval service and binds the target, the saved endpoint, the namespace selection, the Nacos record ID, and the content digest supplied by Nacos. The agent passes the baseline back to `nacos_propose_config_change` with the complete proposed replacement. `connection_id` in the proposal must match the baseline's connection. The service resolves the namespace, group, and data ID from the baseline.
+`nacos_read_config` returns the complete existing content and an opaque baseline. The baseline is issued by the approval service and binds the target, the saved Console endpoint, the namespace selection, the Nacos record ID, and the content digest supplied by Nacos. The agent passes the baseline back to `nacos_propose_config_change` with the complete proposed replacement. `connection_id` in the proposal must match the baseline's connection. The service resolves the namespace, group, and data ID from the baseline.
 
 ```json
 {
@@ -146,7 +148,7 @@ The connection ID selects the attachment. The saved name qualifies the table. `d
 }
 ```
 
-At submission, the service validates the connection and baseline and loads the exact original config for review. If the record is already missing or its ID or digest differs, the tool returns `STALE` immediately. Otherwise, it captures the before and after content for review and opens a proposal. If approval proceeds to publishing, Nacos receives the exact submitted content, including its formatting. The browser diff is a view of those two values.
+At submission, the service validates the connection and baseline, checks whether the Console endpoint supports publishing, and loads the exact original config for review. If the endpoint fails the publish compatibility check, return `FAILED` with `PUBLISH_UNAVAILABLE` and an actionable explanation before opening a review. If the record is already missing or its ID or digest differs, the tool returns `STALE` immediately. An eligible proposal captures the before and after content for review. If approval proceeds to publishing, Nacos receives the exact submitted content, including its formatting. The browser diff is a view of those two values.
 
 ### Companion skills
 
@@ -164,7 +166,7 @@ Keep the original and replacement Nacos content in process memory for pending re
 
 The MCP call waits up to 15 minutes for approval to begin. A deadline, observed MCP cancellation, token revocation, or service restart expires a proposal that is still waiting. A browser can claim a proposal only before its deadline and while the submitting token is valid. Once a publish has been claimed, it can finish and record its result even if the MCP call ends. A restart that finds a durable claim without a recorded result marks the outcome unknown.
 
-Approval atomically moves a single `WAIT_FOR_APPROVAL` record to `PUBLISHING`. The same catalog operation verifies the deadline, submitting token, connection binding, and allowed namespace. A saved endpoint replacement, namespace removal, or change to read-only invalidates a pending proposal. Namespace and connection display names are labels. The service binds the approval to the endpoint and namespace selection that were reviewed. It releases the catalog lock before the final read and publish. Only the first claim checks the upstream config and can send a publish request. A second approval reports publishing in progress or the recorded result.
+Approval atomically moves a single `WAIT_FOR_APPROVAL` record to `PUBLISHING`. The same catalog operation verifies the deadline, submitting token, connection binding, and allowed namespace. Changing the saved Console endpoint, removing the namespace, or setting the connection to read-only invalidates a pending proposal. The service binds the approval to the endpoint and namespace selection that were reviewed. Namespace and connection display names are labels. The service releases the catalog lock before checking publish compatibility again, making the final read, and publishing. Only the first claim checks the upstream config and can send a publish request. A second approval reports publishing in progress or the recorded result.
 
 Immediately before publishing, read the exact config on the pinned connection. Compare the Nacos record ID and stored digest with the reviewed baseline. A missing config yields `STALE` with `CONFIG_MISSING`. A different ID or digest yields `STALE` with `BASELINE_MISMATCH`. An invalid or unavailable read yields `FAILED`. These outcomes send zero publish requests.
 
@@ -207,7 +209,11 @@ Use an official Nacos release and its existing authenticated CAS publish operati
 
 Use the config type, application name, description, and tags from the final read to preserve those fields through the verified CAS transport. Nacos handles its usual validation, encryption, history, and notifications. A config that goes `30 → 60 → 30` on the same record passes the final read because its record ID and digest match the reviewed baseline.
 
-Enable publishing only for a verified combination of official Nacos build, storage backend, and CAS transport. Other setups continue serving allowed reads. Start verification with Nacos 3.0.3. Its compatible HTTP publish route accepts a `casMd5` header, and the official Java SDK exposes CAS publish. Use [#19](https://github.com/xingyuli/just-a-duckdb-mcp/issues/19) to record the tested path, namespace permissions, metadata handling, history, outcome mapping, and single-attempt behavior. [Nacos 3.0.3 HTTP controller](https://github.com/alibaba/nacos/blob/3.0.3/config/src/main/java/com/alibaba/nacos/config/server/controller/ConfigController.java#L205-L219) · [Nacos 3.0 Java SDK](https://nacos.io/en/docs/v3.0/manual/user/java-sdk/usage/)
+Use the stock v3 Console HTTP CAS path for ordinary unencrypted configs on merged, standalone Nacos 3.0.3 with built-in Console authentication. The verified storage backends are MySQL and embedded Derby. On the saved Console URL, use `GET /v3/console/cs/config` for the initial, review, and final reads, and send one form `POST` to the same route with the reviewed digest in the `casMd5` header. Map the explicit CAS conflict (HTTP 500 with Nacos code `20005`) to `STALE` with `BASELINE_MISMATCH`. The merged Console passes the digest to the Nacos config service. The independently deployed Console in Nacos 3.0.3 drops it when forwarding the publish. [Nacos 3.0.3 Console controller](https://github.com/alibaba/nacos/blob/3.0.3/console/src/main/java/com/alibaba/nacos/console/controller/v3/config/ConsoleConfigController.java#L112-L139) · [Merged handler](https://github.com/alibaba/nacos/blob/3.0.3/console/src/main/java/com/alibaba/nacos/console/handler/impl/inner/config/ConfigInnerHandler.java#L160-L171) · [Independent handler](https://github.com/alibaba/nacos/blob/3.0.3/console/src/main/java/com/alibaba/nacos/console/handler/impl/remote/config/ConfigRemoteHandler.java#L89-L103)
+
+Check compatibility with read-only requests at submission and again before the final read. Check the release, startup mode, and storage reported by `GET /v3/console/server/state`. Confirm merged mode with `GET /v1/console/server/state` on the same URL. In Nacos 3.0.3, only the merged deployment registers that route. Accept a valid legacy state response consistent with the v3 state, or HTTP 410 with the Nacos deprecation response (code `40000`) naming `/v3/console/server/state` as its replacement. Nacos can wrap the deprecation response in its servlet error message. A generic 410 gives no evidence of merged mode. [Merged-only controller](https://github.com/alibaba/nacos/blob/3.0.3/console/src/main/java/com/alibaba/nacos/console/controller/ServerStateController.java#L47-L71) · [Nacos compatibility filter](https://github.com/alibaba/nacos/blob/3.0.3/core/src/main/java/com/alibaba/nacos/core/controller/compatibility/ApiCompatibilityFilter.java#L65-L95)
+
+Require an authentication denial on an unauthenticated GET to the v3 Console config route, then use the saved account for the authenticated read and CAS. Nacos enforces namespace write permission on CAS. A failed or inconclusive compatibility check returns `PUBLISH_UNAVAILABLE` and sends zero publish requests. Keep the reads and publish on the saved Console endpoint and disable redirects and publish retries. Any proxy in front of that endpoint must route the state probes, config reads, and publish to the same merged deployment and forward `casMd5` unchanged. Verify additional releases, storage backends, or deployment modes before enabling them.
 
 ## Compatibility and implementation order
 
@@ -215,7 +221,7 @@ Enable publishing only for a verified combination of official Nacos build, stora
 2. Add typed connection loading and namespace selection to the catalog and Web UI. Map existing MySQL connections to `database` with engine `mysql` at the MCP boundary and retain their IDs, names, allowed databases, and default schemas.
 3. Create and register the database and Nacos packages. Move the existing SQL paths into the database package and publish both packages' individual MCP tool schemas. Keep the legacy `query` and `execute` names and argument shapes as compatibility entry points during migration.
 4. Add the shared queue and Nacos proposal details, guarded approval claim, final read, stock CAS publish, and terminal outcomes. The MySQL path continues to execute the submitted SQL as written and return its existing result states. See [SQL execution semantics](../adr/0008-approved-script-runs-as-written.md).
-5. Update the README examples and the companion skills for the released tools. Keep the common workflow in `use-duckdb-mcp` and the argument definitions in the advertised schemas. Verify the following cases in a disposable Nacos namespace and with the existing MySQL tests.
+5. Update the [Nacos connection guide](../nacos.md), the README, and the companion skills for the released tools. Keep the common workflow in `use-duckdb-mcp` and the argument definitions in the advertised schemas. Verify the following cases in a disposable Nacos namespace and with the existing MySQL tests.
 
 | Case | Expected result |
 | --- | --- |
@@ -229,9 +235,9 @@ Enable publishing only for a verified combination of official Nacos build, stora
 | Two browser approvals race | One claim runs the final read. At most one publish request goes out. |
 | The call ends before approval starts | The proposal becomes `EXPIRED`. |
 | Nacos may have committed before the publish response is lost | `OUTCOME_UNKNOWN`; the proposal has one publish attempt. |
-| The Nacos build, storage backend, or CAS transport is unverified | The connection can read allowed configs. Publishing is unavailable. |
+| A compatible merged Console connection is already saved | A fresh read and proposal can publish through that URL with the existing settings and allowed namespaces, without a deployment environment variable or service restart. |
+| The legacy state probe returns the route-specific Nacos deprecation response | The probe confirms the merged controller is registered. The v3 Console route serves reads and publishing. |
+| The Console is independent, the probe is inconclusive, the build or storage is unsupported, or Console authorization is disabled | Submission returns `PUBLISH_UNAVAILABLE` before opening a review. If eligibility changes after submission, approval fails before any publish request. |
 | The proposal reaches any terminal state | History contains metadata and the outcome, and the Nacos bodies and diff are gone. |
 | An agent calls `tools/list` | Both packages expose their tools' required fields and operation descriptions. Valid general and project tokens see the same tool set. A call with a connection of the wrong type is rejected. |
 | A saved MySQL client uses the old or new MCP entry points | Reads, SQL validation, approvals, and script history retain the current behavior. |
-
-The supported CAS transport, deployed Nacos build, and storage backend still need verification before publishing is enabled.

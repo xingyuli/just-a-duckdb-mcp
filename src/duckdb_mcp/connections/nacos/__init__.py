@@ -142,9 +142,12 @@ async def _open_proposal(
         record = await client.read_config(
             connection["endpoint"], connection["username"], connection["password_env"],
             baseline.namespace_id, baseline.group, baseline.data_id,
+            for_publish=True,
         )
     except client.ConfigMissing:
         read_failure = {"state": "STALE", "reason": "CONFIG_MISSING"}
+    except client.PublishUnavailable as exc:
+        read_failure = {"state": "FAILED", "reason": "PUBLISH_UNAVAILABLE", "message": str(exc)}
     except client.NacosError:
         pass
 
@@ -161,6 +164,8 @@ async def _open_proposal(
         return read_failure
     if (record.record_id, record.content_digest) != (baseline.record_id, baseline.content_digest):
         return stale
+    if record.publish_problem is not None:
+        return {"state": "FAILED", "reason": "PUBLISH_UNAVAILABLE", "message": record.publish_problem}
 
     proposal_id, reason = approvals.open(baseline, record.content, request.content, token_id)
     if proposal_id is None:

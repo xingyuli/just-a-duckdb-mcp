@@ -6,8 +6,6 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from functools import partial
-from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -15,93 +13,20 @@ from fastapi.testclient import TestClient
 
 from duckdb_mcp import app, catalog
 from duckdb_mcp.catalog import nacos_proposals
-from duckdb_mcp.connections.nacos import client as nacos_client, review
-from duckdb_mcp.connections.nacos.settings import VERIFIED_PUBLISH_PROFILE
+from duckdb_mcp.connections.nacos import review
 from test_mcp_list_connections import _mcp_session, _rpc
 from test_nacos_connections import (
-    _CONTENT, _DIGEST, _ENDPOINT, _PASSWORD, _RECORD_ID, _SETTINGS, _TARGET, _UPSTREAM_TOKEN,
+    _CONSOLE_TARGET, _CONTENT, _DIGEST, _ENDPOINT, _METADATA, _PASSWORD, _RECORD_ID, _SETTINGS,
+    _TARGET, _UPSTREAM_TOKEN,
     console,
 )
 
 _REPLACEMENT = "timeout_seconds: 30\r\nmessage: café  \r\n# proposed\t \n"
 _QUEUE = "/api/approvals"
-_ADMIN_ENDPOINT = "https://admin.example.test/nacos"
-_ADMIN_TARGET = {"namespaceId": "public", "groupName": "DEFAULT_GROUP", "dataId": "application.yaml"}
-_DEPLOYMENT = {"profile": VERIFIED_PUBLISH_PROFILE, "console_endpoint": _ENDPOINT, "admin_endpoint": _ADMIN_ENDPOINT}
-_METADATA = {"type": "yaml", "appName": "fixture", "desc": "current description", "configTags": "one,two"}
-
-
-class AdminFixture:
-    def __init__(self):
-        self.calls = []
-        self.publishes = []
-        self.state = {
-            "version": "3.0.3", "startup_mode": "standalone", "datasource_platform": "",
-            "auth_enabled": "true", "auth_system_type": "nacos",
-        }
-        self.config = {
-            **_ADMIN_TARGET, **_METADATA, "content": _CONTENT, "id": _RECORD_ID, "md5": _DIGEST,
-        }
-        self.read_error = None
-        self.publish_result = httpx.Response(200, json={"code": 0, "data": True})
-        self.read_started = threading.Event()
-        self.resume_read = None
-        self.race = None
-
-    async def respond(self, request):
-        assert str(request.url).startswith(_ADMIN_ENDPOINT + "/")
-        path = request.url.path.removeprefix("/nacos")
-        self.calls.append((request.method, path))
-        if path == "/v3/auth/user/login":
-            assert request.method == "POST"
-            assert parse_qs(request.content.decode()) == {"username": ["reader"], "password": [_PASSWORD]}
-            return httpx.Response(200, json={"accessToken": _UPSTREAM_TOKEN})
-
-        assert request.headers["Authorization"] == f"Bearer {_UPSTREAM_TOKEN}"
-        assert "accessToken" not in request.url.params
-        if path == "/v3/admin/core/state":
-            assert request.method == "GET"
-            return httpx.Response(200, json={"code": 0, "data": self.state})
-        assert path == "/v3/admin/cs/config"
-
-        if request.method == "GET":
-            assert dict(request.url.params) == _ADMIN_TARGET
-            self.read_started.set()
-            if self.resume_read is not None:
-                assert await asyncio.to_thread(self.resume_read.wait, 5)
-            if self.read_error is not None:
-                return self.read_error
-            return httpx.Response(200, json={"code": 0, "data": self.config})
-
-        assert request.method == "POST"
-        assert request.headers["casMd5"] == _DIGEST
-        form = {key: values[0] for key, values in parse_qs(request.content.decode(), keep_blank_values=True).items()}
-        self.publishes.append(form)
-        if self.race in ("recreate", "same-digest-replacement"):
-            # The stock transport accepts both cases after the final read.
-            self.config.update(id=self.race, content=form["content"])
-        if isinstance(self.publish_result, Exception):
-            raise self.publish_result
-        return self.publish_result
 
 
 @pytest.fixture
-def admin(monkeypatch, console):
-    admin = AdminFixture()
-
-    async def respond(request):
-        if request.url.host == "admin.example.test":
-            return await admin.respond(request)
-        return console.respond(request)
-
-    monkeypatch.setattr(nacos_client.httpx, "AsyncClient", partial(
-        httpx.AsyncClient, transport=httpx.MockTransport(respond),
-    ))
-    return admin
-
-
-@pytest.fixture
-def service(tmp_path, monkeypatch, console, request):
+def service(tmp_path, monkeypatch, console):
     monkeypatch.setenv("UI_PASSWORD", "fixture")
     monkeypatch.delenv("NACOS_PUBLISH_DEPLOYMENTS", raising=False)
     catalog_path = str(tmp_path / "catalog.duckdb")
@@ -110,9 +35,6 @@ def service(tmp_path, monkeypatch, console, request):
     connection = catalog.save_nacos_connection(
         "nacos_main", **_SETTINGS, readonly=False, prod=True, namespaces={"public": "Public"},
     )
-    deployment = getattr(request, "param", None)
-    if deployment is not None:
-        monkeypatch.setenv("NACOS_PUBLISH_DEPLOYMENTS", json.dumps({connection["id"]: deployment}))
 
     application = []
     monkeypatch.setattr("uvicorn.run", lambda instance, **_: application.append(instance))
@@ -211,7 +133,7 @@ def test_review_decline_and_keep_only_metadata(service, console, caplog, action)
         assert detail.headers["cache-control"] == "no-store"
         assert detail.json() == {
             **{key: value for key, value in proposal.items() if key != "kind"},
-            "publish_available": False,
+            "publish_available": True,
             "diff": [
                 "@@ -1,2 +1,2 @@\n", " timeout_seconds: 30\r\n",
                 "-message: café  \r\n", "+message: café  \t ",
@@ -229,7 +151,7 @@ def test_review_decline_and_keep_only_metadata(service, console, caplog, action)
         assert completed["state"] == outcome["state"]
         assert completed["token_id"] == token["id"]
         assert "diff" not in completed
-        assert console.calls.count("/console/v3/console/cs/config") == 2
+        assert console.config_reads == 2
 
     durable = str(nacos_proposals.list_all())
     for private in ("message: café", _UPSTREAM_TOKEN, _PASSWORD, _DIGEST, _RECORD_ID):
@@ -433,25 +355,29 @@ def _assert_publish_decision(web, url, waiting, expected):
     assert completed["reason"] == expected.get("reason")
 
 
-@pytest.mark.parametrize("service", [
-    None,
-    {**_DEPLOYMENT, "profile": "unverified-build"},
-    {**_DEPLOYMENT, "console_endpoint": "https://another.example.test/console"},
-    {**_DEPLOYMENT, "admin_endpoint": "https://admin.example.test/unknown"},
-], indirect=True)
-def test_approval_without_verified_deployment_preserves_reads(service, admin):
+@pytest.mark.parametrize("failure", ["no-legacy-route", "generic-410", "unsupported-storage", "anonymous-read"])
+def test_unverified_console_cannot_open_a_review_but_preserves_reads(service, console, failure):
     web, headers, connection, _ = service
-    assert _read(web, headers, connection["id"])["content"] == _CONTENT
-    with _pending(web, headers, connection) as (proposal, waiting):
-        url = f"{_QUEUE}/nacos/{proposal['id']}"
-        assert web.get(url).raise_for_status().json()["publish_available"] is False
-        _assert_publish_decision(web, url, waiting, {
-            "proposal_id": proposal["id"], "state": "FAILED", "reason": "PUBLISH_UNAVAILABLE",
-        })
-    assert admin.calls == []
+    if failure == "no-legacy-route":
+        console.legacy_state = httpx.Response(404)
+    elif failure == "generic-410":
+        console.legacy_state = httpx.Response(410, json={"code": 40000, "message": "Deprecated."})
+    elif failure == "unsupported-storage":
+        console.state["datasource_platform"] = "postgresql"
+    else:
+        console.anonymous_status = 200
+    read = _read(web, headers, connection["id"])
+    assert read["content"] == _CONTENT
+    result = _propose(web, headers, connection["id"], {
+        "baseline": read["baseline"], "content": _REPLACEMENT,
+    })["structuredContent"]
+    assert result["state"] == "FAILED"
+    assert result["reason"] == "PUBLISH_UNAVAILABLE"
+    assert result["message"]
+    assert web.get(_QUEUE).raise_for_status().json() == []
+    assert console.publishes == []
 
 
-@pytest.mark.parametrize("service", [_DEPLOYMENT], indirect=True)
 @pytest.mark.parametrize(("change", "state", "reason"), [
     ("record-replaced", "STALE", "BASELINE_MISMATCH"),
     ("digest-changed", "STALE", "BASELINE_MISMATCH"),
@@ -464,23 +390,27 @@ def test_approval_without_verified_deployment_preserves_reads(service, admin):
     ("unverified-storage", "FAILED", "PUBLISH_UNAVAILABLE"),
     ("unverified-version", "FAILED", "PUBLISH_UNAVAILABLE"),
     ("auth-disabled", "FAILED", "PUBLISH_UNAVAILABLE"),
+    ("console-changed", "FAILED", "PUBLISH_UNAVAILABLE"),
 ])
-def test_final_read_or_deployment_failure_sends_no_mutation(service, admin, change, state, reason):
+def test_final_read_or_deployment_failure_sends_no_mutation(service, console, change, state, reason):
     web, headers, connection, _ = service
     state_mismatches = {
-        "unverified-storage": {"datasource_platform": "mysql"},
+        "unverified-storage": {"datasource_platform": "postgresql"},
         "unverified-version": {"version": "3.0.4"},
         "auth-disabled": {"auth_enabled": "false"},
     }
     with _pending(web, headers, connection) as (proposal, waiting):
+        reads_before_approval = console.config_reads
         if change == "missing":
-            admin.read_error = httpx.Response(404, json={"code": 20004, "data": None})
+            console.config_error = httpx.Response(200, json={"code": 0, "data": None})
         elif change == "proxy-not-found":
-            admin.read_error = httpx.Response(404, text="proxy could not route the request")
+            console.config_error = httpx.Response(404, text="proxy could not route the request")
+        elif change == "console-changed":
+            console.legacy_state = httpx.Response(404)
         elif change in state_mismatches:
-            admin.state.update(state_mismatches[change])
+            console.state.update(state_mismatches[change])
         else:
-            admin.config.update({
+            console.config.update({
                 "record-replaced": {"id": "different-record"},
                 "digest-changed": {"md5": "0123456789abcdef" * 2},
                 "invalid-metadata": {"configTags": ["unknown", "format"]},
@@ -491,16 +421,16 @@ def test_final_read_or_deployment_failure_sends_no_mutation(service, admin, chan
         _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
             "proposal_id": proposal["id"], "state": state, "reason": reason,
         })
-    assert admin.publishes == []
-    assert admin.calls.count(("GET", "/v3/admin/cs/config")) == (0 if change in state_mismatches else 1)
+    assert console.publishes == []
+    expected_reads = 0 if change in state_mismatches or change == "console-changed" else 1
+    assert console.config_reads - reads_before_approval == expected_reads
 
 
-@pytest.mark.parametrize("service", [_DEPLOYMENT], indirect=True)
 @pytest.mark.parametrize("race", [None, "recreate", "same-digest-replacement"])
-def test_publish_confirmation_and_stock_races(service, admin, console, caplog, race):
+def test_publish_confirmation_and_stock_races(service, console, caplog, race):
     caplog.set_level("INFO")
     web, headers, connection, _ = service
-    admin.race = race
+    console.race = race
     with _pending(web, headers, connection) as (proposal, waiting):
         url = f"{_QUEUE}/nacos/{proposal['id']}"
         assert web.get(url).raise_for_status().json()["publish_available"] is True
@@ -510,17 +440,16 @@ def test_publish_confirmation_and_stock_races(service, admin, console, caplog, r
         }).raise_for_status()
         _assert_publish_decision(web, url, waiting, {"proposal_id": proposal["id"], "state": "PUBLISHED"})
 
-    assert admin.publishes == [{**_ADMIN_TARGET, **_METADATA, "content": _REPLACEMENT}]
-    assert admin.calls.count(("GET", "/v3/admin/cs/config")) == 1
+    assert console.publishes == [{**_CONSOLE_TARGET, **_METADATA, "content": _REPLACEMENT}]
+    assert console.config_reads == 3
     if race is not None:
-        assert admin.config["id"] == race
-        assert admin.config["content"] == _REPLACEMENT
+        assert console.config["id"] == race
+        assert console.config["content"] == _REPLACEMENT
     for private in ("message: café", "# proposed", _UPSTREAM_TOKEN, _PASSWORD, _DIGEST, _RECORD_ID):
         assert private not in str(nacos_proposals.list_all())
         assert private not in caplog.text
 
 
-@pytest.mark.parametrize("service", [_DEPLOYMENT], indirect=True)
 @pytest.mark.parametrize(("response", "state", "reason"), [
     (httpx.Response(500, json={"code": 20005}), "STALE", "BASELINE_MISMATCH"),
     (httpx.Response(403), "FAILED", "PUBLISH_REJECTED"),
@@ -529,31 +458,30 @@ def test_publish_confirmation_and_stock_races(service, admin, console, caplog, r
     (httpx.ReadError("reply lost"), "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"),
     (httpx.Response(502, text="upstream error"), "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"),
     (httpx.Response(200, json={"code": 0, "data": 1}), "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"),
-    (httpx.Response(307, headers={"Location": "/nacos/v3/admin/cs/config"}), "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"),
+    (httpx.Response(307, headers={"Location": "/console/v3/console/cs/config"}), "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"),
 ])
-def test_publish_result_is_persisted_after_one_attempt(service, admin, response, state, reason):
+def test_publish_result_is_persisted_after_one_attempt(service, console, response, state, reason):
     web, headers, connection, _ = service
-    admin.publish_result = response
+    console.publish_result = response
     with _pending(web, headers, connection) as (proposal, waiting):
         _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
             "proposal_id": proposal["id"], "state": state, "reason": reason,
         })
-    assert admin.publishes == [{**_ADMIN_TARGET, **_METADATA, "content": _REPLACEMENT}]
+    assert console.publishes == [{**_CONSOLE_TARGET, **_METADATA, "content": _REPLACEMENT}]
 
 
-@pytest.mark.parametrize("service", [_DEPLOYMENT], indirect=True)
 @pytest.mark.parametrize("disconnect", [False, True])
-def test_claim_survives_an_inflight_target_edit_and_mcp_disconnect(service, admin, monkeypatch, disconnect):
+def test_claim_survives_an_inflight_target_edit_and_mcp_disconnect(service, console, monkeypatch, disconnect):
     web, headers, connection, _ = service
     if not disconnect:
         monkeypatch.setattr(review, "WAIT_SECONDS", 0.5)
-    admin.resume_read = threading.Event()
     with _pending(web, headers, connection, raw_response=disconnect) as (proposal, waiting):
+        console.resume_read = threading.Event()
         url = f"{_QUEUE}/nacos/{proposal['id']}"
         with ThreadPoolExecutor(max_workers=1) as executor:
             approving = executor.submit(web.post, f"{url}/approve")
             try:
-                assert admin.read_started.wait(5)
+                assert console.read_started.wait(5)
                 assert web.post(f"{url}/approve").raise_for_status().json() == {
                     "proposal_id": proposal["id"], "state": "PUBLISHING",
                 }
@@ -575,17 +503,16 @@ def test_claim_survives_an_inflight_target_edit_and_mcp_disconnect(service, admi
                     time.sleep(0.6)
                     assert not waiting.done()
             finally:
-                admin.resume_read.set()
+                console.resume_read.set()
 
             result = {"proposal_id": proposal["id"], "state": "PUBLISHED"}
             assert approving.result(timeout=5).raise_for_status().json() == result
             if not disconnect:
                 assert waiting.result(timeout=5)["structuredContent"] == result
             assert web.get(url).raise_for_status().json()["state"] == "PUBLISHED"
-    assert admin.publishes == [{**_ADMIN_TARGET, **_METADATA, "content": _REPLACEMENT}]
+    assert console.publishes == [{**_CONSOLE_TARGET, **_METADATA, "content": _REPLACEMENT}]
 
 
-@pytest.mark.parametrize("service", [_DEPLOYMENT], indirect=True)
 @pytest.mark.parametrize(("change", "state", "reason"), [
     ("deadline", "EXPIRED", "DEADLINE"),
     ("token", "EXPIRED", "TOKEN_REVOKED"),
@@ -594,9 +521,10 @@ def test_claim_survives_an_inflight_target_edit_and_mcp_disconnect(service, admi
     ("credentials", "FAILED", "TARGET_CHANGED"),
     ("readonly", "FAILED", "TARGET_CHANGED"),
 ])
-def test_approval_claim_rechecks_bindings_under_the_catalog_lock(service, admin, change, state, reason):
+def test_approval_claim_rechecks_bindings_under_the_catalog_lock(service, console, change, state, reason):
     web, headers, connection, token = service
     with _pending(web, headers, connection) as (proposal, waiting):
+        calls_before_approval = list(console.calls)
         if change == "credentials":
             catalog.save_nacos_connection(
                 connection["name"], **{**_SETTINGS, "password_env": "OTHER_PASSWORD"},
@@ -617,11 +545,10 @@ def test_approval_claim_rechecks_bindings_under_the_catalog_lock(service, admin,
         _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
             "proposal_id": proposal["id"], "state": state, "reason": reason,
         })
-    assert admin.calls == []
+    assert console.calls == calls_before_approval
 
 
-@pytest.mark.parametrize("service", [_DEPLOYMENT], indirect=True)
-def test_restart_records_unresolved_claim_as_unknown(service, admin, tmp_path):
+def test_restart_records_unresolved_claim_as_unknown(service, console, tmp_path):
     web, _, connection, token = service
     selection_id = connection["allowed_namespaces"][0]["selection_id"]
     assert nacos_proposals.open_review(
@@ -631,7 +558,7 @@ def test_restart_records_unresolved_claim_as_unknown(service, admin, tmp_path):
     ) is None
     proposal, credentials = nacos_proposals.claim(
         "unresolved", endpoint=connection["endpoint"], endpoint_revision=connection["endpoint_revision"],
-        selection_id=selection_id, publish_available=True,
+        selection_id=selection_id,
     )
     assert proposal["state"] == "PUBLISHING"
     assert credentials is not None
@@ -644,4 +571,4 @@ def test_restart_records_unresolved_claim_as_unknown(service, admin, tmp_path):
     detail = web.get(url).raise_for_status().json()
     assert detail["completed_at"] is not None
     assert "diff" not in detail
-    assert admin.calls == []
+    assert console.calls == []

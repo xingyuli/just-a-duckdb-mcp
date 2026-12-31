@@ -1,8 +1,9 @@
-"""Nacos v3 Console reads and the verified Admin HTTP CAS operation."""
+"""Nacos v3 Console reads and guarded compare-and-swap publishing."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 from contextlib import asynccontextmanager
@@ -15,10 +16,9 @@ if TYPE_CHECKING:
     from .baseline import Baseline
 
 _CONTENT_DIGEST = re.compile(r"[0-9a-fA-F]{32}")
-_PUBLISH_STATE = {
-    "version": "3.0.3", "startup_mode": "standalone", "datasource_platform": "",
-    "auth_enabled": "true", "auth_system_type": "nacos",
-}
+_STATE_ROUTE = "v3/console/server/state"
+_CONFIG_ROUTE = "v3/console/cs/config"
+_STATE_KEYS = ("version", "startup_mode", "datasource_platform", "auth_enabled", "auth_system_type")
 _CONFIG_TYPES = ("properties", "xml", "json", "text", "html", "yaml", "toml", "unset")
 
 
@@ -37,11 +37,16 @@ class ConfigMissing(NacosError):
         super().__init__("The Nacos config is unavailable.", 404)
 
 
+class PublishUnavailable(NacosError):
+    """The Console or config does not meet the requirements for publishing."""
+
+
 @dataclass(frozen=True)
 class ConfigRecord:
     content: str
     record_id: str
     content_digest: str
+    publish_problem: str | None = None
 
 
 def normalized_endpoint(endpoint: str) -> str:
@@ -145,22 +150,89 @@ async def list_namespaces(endpoint: str, username: str, password_env: str) -> di
         return await _namespaces(client)
 
 
+def _merged_state(response: httpx.Response, state: dict) -> bool:
+    body = _response_object(response) or {}
+    if response.status_code == 200:
+        return all(key in body and body[key] == state.get(key) for key in _STATE_KEYS)
+    if response.status_code != 410:
+        return False
+    if "code" not in body and isinstance(body.get("message"), str):
+        # The servlet error handler can wrap the Nacos deprecation envelope as text.
+        try:
+            body = json.loads(body["message"])
+        except (ValueError, RecursionError):
+            return False
+    return (
+        isinstance(body, dict) and body.get("code") == 40000
+        and isinstance(body.get("message"), str)
+        and f"/{_STATE_ROUTE}" in body["message"]
+    )
+
+
+async def _require_publish_deployment(client: httpx.AsyncClient, target: dict[str, str]) -> None:
+    try:
+        async with asyncio.timeout(8):
+            state = _json(await client.get(_STATE_ROUTE))
+            if state.get("version") != "3.0.3":
+                raise PublishUnavailable("Publishing requires the Nacos 3.0.3 merged Console.")
+            if not _merged_state(await client.get("v1/console/server/state"), state):
+                raise PublishUnavailable("Could not confirm merged mode. Use the URL of a merged Nacos Console.")
+            if state.get("startup_mode") != "standalone" or state.get("datasource_platform") not in ("", "mysql", "derby"):
+                raise PublishUnavailable("Merged mode confirmed. Publishing requires standalone Nacos with MySQL or embedded Derby.")
+            if state.get("auth_enabled") != "true" or state.get("auth_system_type") != "nacos":
+                raise PublishUnavailable("Merged mode confirmed. Enable built-in Nacos Console authentication to publish.")
+            # A fresh request carries neither the session token nor any cookies.
+            anonymous = httpx.Request("GET", client.base_url.join(_CONFIG_ROUTE), params=target)
+            if (await client.send(anonymous, auth=None)).status_code not in (401, 403):
+                raise PublishUnavailable("Merged mode confirmed, but the Console did not deny an unauthenticated config read.")
+    except PublishUnavailable:
+        raise
+    except (NacosError, httpx.HTTPError, TimeoutError):
+        raise PublishUnavailable("Could not verify publishing on the saved Nacos Console URL.") from None
+
+
+async def test_console(endpoint: str, username: str, password_env: str) -> dict:
+    async with _console(endpoint, username, password_env) as client:
+        await _namespaces(client)
+        try:
+            await _require_publish_deployment(client, {
+                "namespaceId": "public", "groupName": "DEFAULT_GROUP", "dataId": "duckdb-mcp-connection-test",
+            })
+        except PublishUnavailable as exc:
+            return {"ok": True, "publish_available": False, "message": f"Nacos account verified. {exc}"}
+    return {"ok": True, "publish_available": True, "message": "Nacos account verified. Merged mode confirmed."}
+
+
+async def _config_data(client: httpx.AsyncClient, target: dict[str, str]) -> dict:
+    response = await client.get(_CONFIG_ROUTE, params=target)
+    if response.status_code == 404 and (_response_object(response) or {}).get("code") == 20004:
+        raise ConfigMissing()
+    data = _data(response, "The Nacos config is unavailable.")
+    if data is None:
+        raise ConfigMissing()
+    return data
+
+
+def _config_publish_problem(data: dict, data_id: str) -> str | None:
+    if data_id.startswith("cipher-") or data.get("encryptedDataKey") not in (None, ""):
+        return "Publishing requires an unencrypted Nacos config."
+    # Stock Nacos replaces unrecognized types with its text default.
+    if data.get("type") not in _CONFIG_TYPES:
+        return "Publishing cannot preserve this Nacos config's type."
+    return None
+
+
 async def read_config(
-    endpoint: str, username: str, password_env: str, namespace_id: str, group: str, data_id: str
+    endpoint: str, username: str, password_env: str, namespace_id: str, group: str, data_id: str,
+    *, for_publish: bool = False,
 ) -> ConfigRecord:
     async with _console(endpoint, username, password_env) as client:
         if namespace_id not in await _namespaces(client):
             raise NacosError("The selected namespace is unavailable on the Nacos server.", 404)
-        response = await client.get(
-            "v3/console/cs/config",
-            params={"namespaceId": namespace_id, "groupName": group, "dataId": data_id},
-        )
-        if response.status_code == 404:
-            raise ConfigMissing()
-        data = _data(response, "The Nacos config is unavailable.")
-        if data is None:
-            raise ConfigMissing()
-        return _config_record(data, namespace_id, group, data_id)
+        target = {"namespaceId": namespace_id, "groupName": group, "dataId": data_id}
+        if for_publish:
+            await _require_publish_deployment(client, target)
+        return _config_record(await _config_data(client, target), namespace_id, group, data_id)
 
 
 def _config_record(data, namespace_id: str, group: str, data_id: str) -> ConfigRecord:
@@ -189,7 +261,7 @@ def _config_record(data, namespace_id: str, group: str, data_id: str) -> ConfigR
         content.encode("utf-8")
     except UnicodeEncodeError:
         raise NacosError("Nacos returned invalid config text.", 502) from None
-    return ConfigRecord(content, str(record_id), digest)
+    return ConfigRecord(content, str(record_id), digest, _config_publish_problem(data, data_id))
 
 
 def _publish_response(response: httpx.Response) -> tuple[str, str | None]:
@@ -207,36 +279,19 @@ def _publish_response(response: httpx.Response) -> tuple[str, str | None]:
 
 
 async def publish_config(
-    admin_endpoint: str, username: str, password_env: str, baseline: Baseline, replacement: str,
+    username: str, password_env: str, baseline: Baseline, replacement: str,
 ) -> tuple[str, str | None]:
     """Verify the running deployment, reread the exact target, and attempt one CAS publish."""
     target = {"namespaceId": baseline.namespace_id, "groupName": baseline.group, "dataId": baseline.data_id}
     attempted = False
     try:
-        # The default HTTPX transport makes one request per send. The timeout
-        # covers the verification, authentication, exact read, and mutation.
-        async with asyncio.timeout(15), httpx.AsyncClient(
-            base_url=admin_endpoint, trust_env=False, follow_redirects=False,
-        ) as client:
-            client.headers["Authorization"] = f"Bearer {await _login(client, username, password_env)}"
-            state = _data(await client.get("v3/admin/core/state"), "Could not verify the Nacos deployment.")
-            if not isinstance(state, dict) or any(state.get(key) != value for key, value in _PUBLISH_STATE.items()):
-                return "FAILED", "PUBLISH_UNAVAILABLE"
-
-            route = "v3/admin/cs/config"
-            response = await client.get(route, params=target)
-            if response.status_code == 404:
-                code = (_response_object(response) or {}).get("code")
-                if type(code) is int and code == 20004:
-                    return "STALE", "CONFIG_MISSING"
-            data = _data(response, "Could not read the Nacos config.")
+        async with _console(baseline.endpoint, username, password_env) as client:
+            await _require_publish_deployment(client, target)
+            data = await _config_data(client, target)
             record = _config_record(data, baseline.namespace_id, baseline.group, baseline.data_id)
             if (record.record_id, record.content_digest) != (baseline.record_id, baseline.content_digest):
                 return "STALE", "BASELINE_MISMATCH"
-            if baseline.data_id.startswith("cipher-") or data.get("encryptedDataKey") not in (None, ""):
-                return "FAILED", "PUBLISH_UNAVAILABLE"
-            # Stock Nacos replaces unrecognized types with its text default.
-            if data.get("type") not in _CONFIG_TYPES:
+            if record.publish_problem is not None:
                 return "FAILED", "PUBLISH_UNAVAILABLE"
 
             form = {**target, "content": replacement}
@@ -247,10 +302,14 @@ async def publish_config(
                         return "FAILED", "READ_FAILED"
                     value.encode("utf-8")
                     form[field] = value
-            request = client.build_request("POST", route, data=form, headers={"casMd5": baseline.content_digest})
+            request = client.build_request("POST", _CONFIG_ROUTE, data=form, headers={"casMd5": baseline.content_digest})
             attempted = True
             return _publish_response(await client.send(request))
-    except (NacosError, httpx.HTTPError, TimeoutError, UnicodeError):
+    except ConfigMissing:
+        return "STALE", "CONFIG_MISSING"
+    except PublishUnavailable:
+        return "FAILED", "PUBLISH_UNAVAILABLE"
+    except (NacosError, UnicodeError):
         if attempted:
             return "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"
         return "FAILED", "READ_FAILED"

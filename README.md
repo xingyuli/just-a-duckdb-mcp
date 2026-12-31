@@ -57,7 +57,7 @@ npm ci --prefix frontend
 1. Open the [Web UI](http://127.0.0.1:8000/login) and sign in with the startup password.
 2. In **Connections**, choose **New connection** and select the connection type.
    - For **Database (MySQL)**, enter a name, host, username, and allowed databases. The port defaults to 3306. Set **Password env var** to the variable you configured for the connection, such as `MYSQL_DEV_PASSWORD`, then use **Test** and **Create**.
-   - For **Nacos**, set the account password in the profile's env file and restart the service so it can load it. Enter a name, the **Nacos Console endpoint**, the username, and the **Password env var** name, such as `NACOS_DEV_PASSWORD`. Use **Load namespaces**, select the allowed rows by name and ID, and choose **Create**. For publishing, also follow [Enable Nacos publishing](#enable-nacos-publishing).
+   - For **Nacos**, follow [Connect to the Nacos Console](docs/nacos.md#connect-to-the-nacos-console).
 
    Set **Readonly** for connections you intend to use for reads only. Mark production connections with **Prod**.
 3. In **Tokens**, choose **New token** and copy the secret when it appears. The UI displays it once. A general token needs only a name. To name a checkout, add its path under **Projects**, then choose **Project token** and that project. Export the secret as `DUCKDB_MCP_TOKEN` in the environment that launches your MCP client.
@@ -120,51 +120,12 @@ The service waits up to 15 minutes for a decision. If the client times out or th
 
 Existing MCP clients can still call `query` and `execute` with the legacy top-level `sql` and `connection_ids` arguments. They use the same MySQL connections and approval queue.
 
-## Enable Nacos publishing
+<a name="enable-nacos-publishing"></a>
+<a name="read-and-replace-an-existing-nacos-config"></a>
 
-The verified deployment runs the official Nacos 3.0.3 Linux ARM64 image in standalone mode with embedded Derby and built-in Nacos authentication. The image digest is `sha256:a223937902d4292e49ce6bcca8c9d47d29d508075b7f7c6ba98e1a34ff9c3f3b` for `nacos/nacos-server:v3.0.3`. Enable authentication and set `nacos.core.auth.admin.enabled=true` on Nacos. Give the saved account read and write permission for the intended namespace, such as `rw` on `<namespace-id>:*:*`. The verified path publishes ordinary unencrypted configs through the stock v3 Admin HTTP API. See [stock Nacos verification](https://github.com/xingyuli/just-a-duckdb-mcp/issues/19#issuecomment-8212810992).
+## Nacos
 
-Save the Nacos connection with **Readonly** off, then use `list_connections` to find its ID. Add `NACOS_PUBLISH_DEPLOYMENTS` to the same profile's env file and restart DuckDB MCP. Replace the example key with the saved ID and set both URLs to the same Nacos deployment. The `console_endpoint` must match the saved **Nacos Console endpoint**. The `admin_endpoint` uses the standard `/nacos` path. The following example uses the verified loopback ports.
-
-```dotenv
-NACOS_PUBLISH_DEPLOYMENTS='{"<saved Nacos connection ID>":{"profile":"nacos-3.0.3-arm64-derby-admin-http","console_endpoint":"http://127.0.0.1:8080","admin_endpoint":"http://127.0.0.1:8848/nacos"}}'
-```
-
-Only configured, verified deployments can publish. Connections to other deployments can still read allowed configs through the Nacos v3 Console API.
-
-## Read and replace an existing Nacos config
-
-1. Use `list_connections` to choose a Nacos connection and an allowed namespace. For a smoke test, choose a disposable namespace and an existing test config. Call `nacos_read_config` with the exact namespace ID, group, and data ID. Specify `public` and `DEFAULT_GROUP` explicitly when they are the target.
-
-   ```json
-   {
-     "connection_id": "<saved Nacos connection ID>",
-     "request": {
-       "namespace_id": "<allowed disposable namespace ID>",
-       "group": "DEFAULT_GROUP",
-       "data_id": "application.yaml"
-     }
-   }
-   ```
-
-2. Use the returned `content` to draft the edit and pass the returned opaque `baseline` to `nacos_propose_config_change`. Send the complete replacement, including its formatting. This example assumes the existing config contains these two settings and changes the timeout from 30 to 45. Keep the call open for review.
-
-   ```json
-   {
-     "connection_id": "<saved Nacos connection ID>",
-     "request": {
-       "baseline": "<baseline from nacos_read_config>",
-       "content": "timeout_seconds: 45\nretries: 3\n"
-     }
-   }
-   ```
-
-3. In **Approvals**, select **Review** on the Nacos proposal. Check the exact target and content diff, then choose **Approve and publish**, **Reject**, or **Ignore**. Approval must begin within 15 minutes. **View details** for a completed proposal shows metadata such as the target, submitting token, and outcome. The approval detail shows a content diff only while the proposal is waiting for review.
-4. After `PUBLISHED`, call `nacos_read_config` again for the same target and compare the exact content. If the call times out or reports `OUTCOME_UNKNOWN`, check **Approvals**, reread the config, and inspect Nacos history before deciding whether to submit again.
-
-Approval rereads the exact config and compares its record ID and digest with the reviewed baseline. If the final read sees a deletion, it returns `STALE` with `CONFIG_MISSING`. If it sees a different record ID or digest, it returns `STALE` with `BASELINE_MISMATCH`. Both cases send zero publish requests. For a digest or record mismatch, read the current target and reapply the intended edit to a fresh baseline if the change is still wanted. Stop the replacement workflow if the config is missing.
-
-If the final read matches, DuckDB MCP sends one compare-and-swap (CAS) publish using the reviewed digest. The final read and publish are separate operations. In that interval, stock Nacos can recreate a deleted config or update a replacement record with the same digest. An explicit CAS conflict returns `STALE` with `BASELINE_MISMATCH` and leaves the competing value in place. See the [Nacos publishing contract](docs/specs/0001-nacos-config-approvals.md#nacos-publishing-contract).
+The [Nacos guide](docs/nacos.md) explains merged and independent Console deployments, connection setup, and how to read, review, and publish a config change.
 
 ## Development
 

@@ -1,6 +1,8 @@
 """Exercise the browser and MCP adapters against Nacos v3 Console response shapes."""
 
+import asyncio
 import json
+import threading
 from functools import partial
 from urllib.parse import parse_qs
 
@@ -31,16 +33,36 @@ _TARGET = {
     "group": "DEFAULT_GROUP",
     "data_id": "application.yaml",
 }
+_CONSOLE_TARGET = {"namespaceId": "public", "groupName": "DEFAULT_GROUP", "dataId": "application.yaml"}
+_METADATA = {"type": "yaml", "appName": "fixture", "desc": "current description", "configTags": "one,two"}
 
 
 class ConsoleFixture:
     def __init__(self):
         self.namespaces = {"public": "Public", _DEV_ID: "Development", "other": "Other"}
         self.before_config = lambda: None
+        self.login_error = None
         self.config_error = None
         self.calls = []
+        self.state = {
+            "version": "3.0.3", "startup_mode": "standalone", "datasource_platform": "mysql",
+            "auth_enabled": "true", "auth_system_type": "nacos",
+        }
+        self.legacy_state = httpx.Response(410, json={"status": 410, "message": json.dumps({
+            "code": 40000, "message": "Use GET /v3/console/server/state instead.", "data": None,
+        })})
+        self.anonymous_status = 403
+        self.config = {
+            **_CONSOLE_TARGET, **_METADATA, "content": _CONTENT, "id": _RECORD_ID, "md5": _DIGEST,
+        }
+        self.config_reads = 0
+        self.publishes = []
+        self.publish_result = httpx.Response(200, json={"code": 0, "data": True})
+        self.read_started = threading.Event()
+        self.resume_read = None
+        self.race = None
 
-    def respond(self, request: httpx.Request):
+    async def respond(self, request: httpx.Request):
         self.calls.append(request.url.path)
         assert str(request.url).startswith(_ENDPOINT + "/")
         assert "accessToken" not in request.url.params
@@ -50,12 +72,35 @@ class ConsoleFixture:
             assert parse_qs(request.content.decode()) == {
                 "username": ["reader"], "password": [_PASSWORD],
             }
+            if self.login_error is not None:
+                return self.login_error
             return httpx.Response(200, json={
                 "accessToken": _UPSTREAM_TOKEN, "tokenTtl": 18000, "globalAdmin": False,
             })
 
-        assert request.method == "GET"
+        if route == "/v3/console/cs/config" and "accessToken" not in request.headers:
+            assert request.method == "GET"
+            assert "Authorization" not in request.headers and "Cookie" not in request.headers
+            return httpx.Response(self.anonymous_status)
         assert request.headers["accessToken"] == _UPSTREAM_TOKEN
+        if route == "/v3/console/server/state":
+            assert request.method == "GET"
+            return httpx.Response(200, json=self.state)
+        if route == "/v1/console/server/state":
+            assert request.method == "GET"
+            return self.legacy_state
+        if request.method == "POST":
+            assert route == "/v3/console/cs/config"
+            assert request.headers["casMd5"] == _DIGEST
+            form = {key: values[0] for key, values in parse_qs(request.content.decode(), keep_blank_values=True).items()}
+            self.publishes.append(form)
+            if self.race in ("recreate", "same-digest-replacement"):
+                self.config.update(id=self.race, content=form["content"])
+            if isinstance(self.publish_result, Exception):
+                raise self.publish_result
+            return self.publish_result
+
+        assert request.method == "GET"
         if route == "/v3/console/core/namespace/list":
             data = [
                 {"namespace": namespace_id, "namespaceShowName": name, "quota": 200,
@@ -64,20 +109,15 @@ class ConsoleFixture:
             ]
         else:
             assert route == "/v3/console/cs/config"
-            assert dict(request.url.params) == {
-                "namespaceId": _TARGET["namespace_id"],
-                "groupName": _TARGET["group"],
-                "dataId": _TARGET["data_id"],
-            }
+            assert dict(request.url.params) == _CONSOLE_TARGET
+            self.config_reads += 1
             self.before_config()
+            if self.resume_read is not None:
+                self.read_started.set()
+                assert await asyncio.to_thread(self.resume_read.wait, 5)
             if self.config_error is not None:
                 return self.config_error
-            data = {
-                "content": _CONTENT, "id": _RECORD_ID, "md5": _DIGEST,
-                "namespaceId": "public", "groupName": "DEFAULT_GROUP",
-                "dataId": "application.yaml", "type": "yaml", "appName": "",
-                "createTime": 1741681316620,
-            }
+            data = self.config
         return httpx.Response(200, json={"code": 0, "message": "success", "data": data})
 
 
@@ -105,9 +145,28 @@ def test_nacos_connection_settings_and_exact_read(tmp_path, monkeypatch, console
             ["analytics"], username="mysql-reader", default_schema="analytics",
         )
         namespaces_url = "/api/connections/nacos/namespaces"
+        test_url = "/api/connections/nacos/test"
         with TestClient(application, base_url="http://127.0.0.1:8000") as web:
             assert web.post(namespaces_url, json=_SETTINGS).status_code == 401
+            assert web.post(test_url, json=_SETTINGS).status_code == 401
             web.post("/api/login", json={"password": "fixture"}).raise_for_status()
+            assert web.post(test_url, json=_SETTINGS).raise_for_status().json() == {
+                "ok": True, "publish_available": True, "message": "Nacos account verified. Merged mode confirmed.",
+            }
+            legacy_state = console.legacy_state
+            console.legacy_state = httpx.Response(404)
+            unverified = web.post(test_url, json=_SETTINGS).raise_for_status().json()
+            assert unverified["ok"] and not unverified["publish_available"]
+            assert "Could not confirm merged mode" in unverified["message"]
+            console.legacy_state = legacy_state
+            console.login_error = httpx.Response(403, text=_PASSWORD)
+            failed_login = web.post(test_url, json=_SETTINGS)
+            assert failed_login.status_code == 502
+            assert "rejected the credentials" in failed_login.json()["detail"]
+            assert _PASSWORD not in failed_login.text
+            console.login_error = None
+            assert len(catalog.list_connections()) == 1
+            assert not console.publishes
             choices = web.post(namespaces_url, json=_SETTINGS).raise_for_status().json()
             assert choices == [
                 {"namespace_id": namespace_id, "namespace_name": name}

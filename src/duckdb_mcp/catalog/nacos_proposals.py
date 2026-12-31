@@ -113,7 +113,7 @@ def finish_waiting(proposal_id: str, state: str, reason: str | None = None) -> d
 
 def claim(
     proposal_id: str, *, endpoint: str | None, endpoint_revision: str | None,
-    selection_id: str | None, publish_available: bool,
+    selection_id: str | None,
 ) -> tuple[dict | None, ClaimedCredentials | None]:
     """Check and claim approval under one catalog lock, returning pinned credentials if won."""
     with catalog._lock:
@@ -147,8 +147,6 @@ def claim(
             state, reason = "FAILED", "REVIEW_UNAVAILABLE"
         elif credentials is None:
             state, reason = "FAILED", "TARGET_CHANGED"
-        elif not publish_available:
-            state, reason = "FAILED", "PUBLISH_UNAVAILABLE"
         else:
             state, reason = "PUBLISHING", None
 
