@@ -1,10 +1,10 @@
 # 0001 Nacos config approvals
 
-**Status** — Accepted on 2026-12-29. Split into tickets on 2026-12-30. Revised for merged Console publishing on 2026-12-31. First release in progress.
+**Status** — Accepted on 2026-12-29. Split into tickets on 2026-12-30. Revised for merged Console publishing on 2026-12-31. Revised for connection-type catalog modules on 2026-12-31. First release in progress.
 
 **Tracking issue** — [#16 Nacos config approvals](https://github.com/xingyuli/just-a-duckdb-mcp/issues/16).
 
-This records the requirements for the first release. See the [request workflow](README.md) and the [current implementation design](../design.md).
+This records the requirements for the first release. See the [request workflow](README.md) and the [current implementation design](../design.md). The implementation design describes the tables in the running code. [ADR 0030](../adr/0030-connection-type-modules.md) is the accepted catalog shape for the migration that follows this revision.
 
 An agent can propose replacing the content of one existing Nacos configuration. A person reviews the exact change in the same Web UI queue as MySQL write scripts. Approval rereads the config and, if the record ID and content digest still match the reviewed baseline, sends one stock Nacos compare-and-swap (CAS) publish. The read and publish are separate operations. Stock Nacos can recreate a config deleted after the final read or update a replacement record with the same digest.
 
@@ -22,16 +22,20 @@ The catalog stores a selected namespace as a row keyed by `(connection_id, names
 
 The target of a Nacos config is the connection ID, namespace ID, group, and data ID. The exact read requires all four. In particular, `public` and `DEFAULT_GROUP` are explicit values when selected. Nacos record identity and the content digest are separate from the target and are returned as part of its baseline.
 
-## Connection packages
+## Connection modules
 
-Each connection type has a Python subpackage in the `duckdb_mcp` distribution. It owns its connection settings, MCP tool definitions and schemas, resource checks, and backend operations.
+Each connection type is one module in this process, a Python subpackage of `duckdb_mcp.connections`. The modules are not separate deployments. The app registers each built-in module explicitly. A module owns its settings, extension tables, MCP tools, resource checks, backend operations, and the handler for an approved change of its type. The shared catalog owns connection identity, proposal state, the review deadline, and delivery of the result. The shared MCP adapter handles authentication, tool discovery, and dispatch.
 
-| Package | Responsibilities |
+| Module | Responsibilities |
 | --- | --- |
-| `duckdb_mcp.connections.database` | Allowed databases, SQL validation, DuckDB attachments, database reads, and execution of approved write scripts. Owns the SQL-specific code currently in `run`. |
-| `duckdb_mcp.connections.nacos` | Namespace discovery, exact config reads, baseline handling, proposal validation, and stock Nacos CAS publishing. |
+| `duckdb_mcp.connections.database` | Database connection settings, allowed databases, SQL validation, DuckDB attachments, database reads, script history, and execution of approved write scripts. |
+| `duckdb_mcp.connections.nacos` | Nacos connection settings, namespace selections, exact config reads, baseline handling, proposal targets, and stock Nacos CAS publishing. |
 
-The app registers each built-in package explicitly. A package supplies its typed tool definitions and the handler for executing an approved change of its type. The shared MCP adapter handles authentication, tool discovery, and dispatch. The shared catalog and approval flow handle connection identity, proposal state, the review deadline, and delivery of the result. A future connection type adds a package and registers its own tools and handlers. The existing package layout is documented in [ADR 0012](../adr/0012-four-packages.md).
+`connections` stores the fields every connection has: id, name, connection type, username, credential environment variable, `readonly`, `prod`, and `created_at`. The connection type on that row is the package type, `database` or `nacos`. The database module stores the engine, host, port, allowed databases, and default schema. The Nacos module stores the Console endpoint, endpoint revision, and namespace selections. A write script and a Nacos change proposal share one `proposals` row for state, token, production flag, deadline, and completion time. The database module stores the SQL and the named connections. The Nacos module stores the target labels. Nacos config content stays out of the catalog. [Connection-type modules](../adr/0030-connection-type-modules.md)
+
+A write script has the same durable deadline as a Nacos change proposal. Approval after `deadline_at` expires the script while the MCP call is still waiting. The call still waits up to 15 minutes.
+
+A future connection type adds a module and a registration. Kubernetes reads and writes inside selected namespaces are the seam check for that shape. They are not part of this release. The check is recorded in [ADR 0030](../adr/0030-connection-type-modules.md).
 
 ## MCP contract
 
@@ -160,7 +164,7 @@ One **Approvals** queue lists pending and completed database scripts and Nacos p
 
 Before approval, the Nacos proposal explains that publishing can recreate a config deleted after the final read or update a replacement record with the same digest.
 
-Keep the original and replacement Nacos content in process memory for pending review and an in-flight publish. A terminal transition drops both bodies and the generated diff. The durable Nacos record contains the proposal ID, target and display labels, submitting token, production flag, timestamps, outcome, and a reason code when applicable. Completed Nacos details render this metadata. Only the pending detail response includes the diff. Configuration contents and upstream request or response bodies stay out of the catalog, approval list, and service logs. MySQL history continues to show the SQL recorded for its scripts.
+Keep the original and replacement Nacos content in process memory for pending review and an in-flight publish. A terminal transition drops both bodies and the generated diff. The shared proposal row stores the proposal ID, submitting token, production flag, timestamps, outcome, and a reason code when applicable. The Nacos module stores the target and display labels on its extension. Completed Nacos details render this metadata. Only the pending detail response includes the diff. Configuration contents and upstream request or response bodies stay out of the catalog, approval list, and service logs. MySQL history continues to show the SQL stored by the database module.
 
 ## Approval lifecycle
 
