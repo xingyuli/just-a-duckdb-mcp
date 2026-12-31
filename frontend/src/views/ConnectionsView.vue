@@ -65,7 +65,6 @@ const message = useMessage();
 
 const connections = ref<Connection[]>([]);
 const loading = ref(false);
-const savingId = ref<string | null>(null);
 const narrowViewport = window.matchMedia("(max-width: 600px)");
 const narrowTable = ref(narrowViewport.matches);
 
@@ -74,8 +73,8 @@ function updateTableLayout({ matches }: MediaQueryListEvent) {
 }
 
 const showModal = ref(false);
-const saving = ref(false);
-const testing = ref(false);
+const pendingRequest = ref<"save" | "test" | "namespaces" | "row-default" | "row-test" | null>(null);
+const requestInFlight = computed(() => pendingRequest.value !== null);
 const editingId = ref<string | null>(null);
 
 const form = ref({
@@ -94,8 +93,6 @@ const savedEndpoint = ref("");
 const savedNamespaces = ref<NacosNamespace[]>([]);
 const availableNamespaces = ref<NacosNamespace[] | null>(null);
 const selectedNamespaceIds = ref<string[]>([]);
-const loadingNamespaces = ref(false);
-let namespaceLookup = 0;
 
 const connectionTypes = [
   { label: "Database (MySQL)", value: "database" },
@@ -116,8 +113,6 @@ watch(
     () => form.value.passwordEnv.trim(),
   ],
   ([, , endpoint], [, , previousEndpoint]) => {
-    namespaceLookup += 1;
-    loadingNamespaces.value = false;
     availableNamespaces.value = null;
     if (endpoint !== previousEndpoint) {
       selectedNamespaceIds.value = isSavedEndpoint.value
@@ -148,7 +143,7 @@ const namespaceColumns: DataTableColumns<NamespaceRow> = [
   {
     type: "selection",
     disabled: (row) =>
-      availableNamespaces.value === null ||
+      requestInFlight.value || availableNamespaces.value === null ||
       (row.unavailable && !selectedNamespaceIds.value.includes(row.namespace_id)),
   },
   {
@@ -202,6 +197,7 @@ onMounted(() => {
 onUnmounted(() => narrowViewport.removeEventListener("change", updateTableLayout));
 
 function openCreate() {
+  if (requestInFlight.value) return;
   editingId.value = null;
   savedEndpoint.value = "";
   savedNamespaces.value = [];
@@ -222,6 +218,7 @@ function openCreate() {
 }
 
 function openEdit(conn: Connection) {
+  if (requestInFlight.value) return;
   const nacos = conn.connection_type === "nacos";
   editingId.value = conn.id;
   savedEndpoint.value = nacos ? conn.endpoint : "";
@@ -289,6 +286,7 @@ function removeDatabase(index: number) {
 }
 
 function onDatabaseBlur() {
+  if (requestInFlight.value) return;
   databases.value = databases.value
     .map((row) => ({ name: row.name.trim(), isDefault: row.isDefault }))
     .sort((a, b) => compareNames(a.name, b.name));
@@ -331,6 +329,7 @@ function errorDetail(body: unknown, fallback: string): string {
 }
 
 async function handleSave() {
+  if (requestInFlight.value) return;
   const payload: Record<string, unknown> = {
     name: form.value.name,
     readonly: form.value.readonly,
@@ -364,7 +363,7 @@ async function handleSave() {
     }
   }
 
-  saving.value = true;
+  pendingRequest.value = "save";
   try {
     const isEdit = editingId.value !== null;
     const url = isEdit
@@ -397,7 +396,7 @@ async function handleSave() {
   } catch {
     message.error("Save failed — is the server running?");
   } finally {
-    saving.value = false;
+    pendingRequest.value = null;
   }
 }
 
@@ -423,31 +422,30 @@ async function discoverNamespaces({ endpoint, username, password_env }: {
 }
 
 async function loadNamespaceOptions() {
-  const lookup = ++namespaceLookup;
-  loadingNamespaces.value = true;
+  if (requestInFlight.value) return;
+  pendingRequest.value = "namespaces";
   try {
     const namespaces = await discoverNamespaces({
       endpoint: form.value.endpoint,
       username: form.value.username,
       password_env: form.value.passwordEnv,
     });
-    if (lookup !== namespaceLookup || namespaces === null) return;
+    if (namespaces === null) return;
 
     availableNamespaces.value = namespaces;
     const shown = new Set(namespaceRows.value.map((row) => row.namespace_id));
     selectedNamespaceIds.value = selectedNamespaceIds.value.filter((id) => shown.has(id));
   } catch (error) {
-    if (lookup === namespaceLookup) {
-      message.error(error instanceof Error ? error.message : "Could not load Nacos namespaces");
-    }
+    message.error(error instanceof Error ? error.message : "Could not load Nacos namespaces");
   } finally {
-    if (lookup === namespaceLookup) loadingNamespaces.value = false;
+    pendingRequest.value = null;
   }
 }
 
 async function handleTest() {
+  if (requestInFlight.value) return;
   if (isNacos.value) {
-    testing.value = true;
+    pendingRequest.value = "test";
     try {
       await testNacosConnection({
         endpoint: form.value.endpoint,
@@ -455,7 +453,7 @@ async function handleTest() {
         password_env: form.value.passwordEnv,
       });
     } finally {
-      testing.value = false;
+      pendingRequest.value = null;
     }
     return;
   }
@@ -465,7 +463,7 @@ async function handleTest() {
     return;
   }
 
-  testing.value = true;
+  pendingRequest.value = "test";
   try {
     const payload: Record<string, unknown> = {
       name: form.value.name || "_test",
@@ -481,34 +479,17 @@ async function handleTest() {
       payload.port = form.value.port;
     }
 
-    const resp = await fetch("/api/connections/test", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-
-    if (resp.status === 401) {
-      goToLogin();
-      return;
-    }
-    const body = await resp.json();
-    if (resp.ok) {
-      message.success("Connection successful");
-    } else {
-      message.error(errorDetail(body, "Connection failed"));
-    }
-  } catch {
-    message.error("Test failed — is the server running?");
+    await testDatabaseConnection(payload);
   } finally {
-    testing.value = false;
+    pendingRequest.value = null;
   }
 }
 
 async function setRowDefault(conn: DatabaseConnection, name: string) {
-  if (name === conn.default_schema || savingId.value !== null) return;
+  if (name === conn.default_schema || requestInFlight.value) return;
   const previous = conn.default_schema;
   conn.default_schema = name;
-  savingId.value = conn.id;
+  pendingRequest.value = "row-default";
   try {
     const resp = await fetch(`/api/connections/${conn.id}`, {
       method: "PATCH",
@@ -536,7 +517,7 @@ async function setRowDefault(conn: DatabaseConnection, name: string) {
     conn.default_schema = previous;
     message.error("Save failed — is the server running?");
   } finally {
-    savingId.value = null;
+    pendingRequest.value = null;
   }
 }
 
@@ -609,7 +590,7 @@ const columns = computed<DataTableColumns<Connection>>(() => [
               h(NSwitch, {
                 size: "small",
                 value: name === row.default_schema,
-                disabled: savingId.value === row.id,
+                disabled: requestInFlight.value,
                 "onUpdate:value": (on: boolean) => {
                   if (on) void setRowDefault(row, name);
                 },
@@ -649,11 +630,12 @@ const columns = computed<DataTableColumns<Connection>>(() => [
     fixed: narrowTable.value ? undefined : "right",
     render: (row) =>
       h(NSpace, { size: "small", wrap: false }, () => [
-        h(NButton, { size: "small", onClick: () => openEdit(row) }, () => "Edit"),
+        h(NButton, { size: "small", disabled: requestInFlight.value, onClick: () => openEdit(row) }, () => "Edit"),
         h(
           NButton,
           {
             size: "small",
+            disabled: requestInFlight.value,
             onClick: () => handleTestForRow(row),
           },
           () => "Test",
@@ -687,40 +669,53 @@ async function testNacosConnection(settings: Pick<NacosConnection, "endpoint" | 
   }
 }
 
+async function testDatabaseConnection(payload: Record<string, unknown>) {
+  try {
+    const resp = await fetch("/api/connections/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (resp.status === 401) {
+      goToLogin();
+      return;
+    }
+    const body = await resp.json();
+    if (resp.ok) {
+      message.success("Connection successful");
+    } else {
+      message.error(errorDetail(body, "Connection failed"));
+    }
+  } catch {
+    message.error("Test failed — is the server running?");
+  }
+}
+
 async function handleTestForRow(conn: Connection) {
-  if (conn.connection_type === "nacos") {
-    await testNacosConnection(conn);
-    return;
-  }
-  const payload: Record<string, unknown> = {
-    name: conn.name,
-    host: conn.host,
-    username: conn.username,
-    password_env: conn.password_env,
-    allowed_databases: conn.allowed_databases,
-    default_schema: conn.default_schema,
-    readonly: conn.readonly,
-    prod: conn.prod,
-  };
-  if (conn.port !== null) {
-    payload.port = conn.port;
-  }
-
-  const resp = await fetch("/api/connections/test", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-
-  if (resp.status === 401) {
-    goToLogin();
-    return;
-  }
-  const body = await resp.json();
-  if (resp.ok) {
-    message.success("Connection successful");
-  } else {
-    message.error(errorDetail(body, "Connection failed"));
+  if (requestInFlight.value) return;
+  pendingRequest.value = "row-test";
+  try {
+    if (conn.connection_type === "nacos") {
+      await testNacosConnection(conn);
+    } else {
+      const payload: Record<string, unknown> = {
+        name: conn.name,
+        host: conn.host,
+        username: conn.username,
+        password_env: conn.password_env,
+        allowed_databases: conn.allowed_databases,
+        default_schema: conn.default_schema,
+        readonly: conn.readonly,
+        prod: conn.prod,
+      };
+      if (conn.port !== null) {
+        payload.port = conn.port;
+      }
+      await testDatabaseConnection(payload);
+    }
+  } finally {
+    pendingRequest.value = null;
   }
 }
 </script>
@@ -730,7 +725,7 @@ async function handleTestForRow(conn: Connection) {
     <NLayoutContent class="connections-content">
       <NCard title="Connections">
         <template #header-extra>
-          <NButton type="primary" @click="openCreate">New connection</NButton>
+          <NButton type="primary" :disabled="requestInFlight" @click="openCreate">New connection</NButton>
         </template>
         <NDataTable
           :columns="columns"
@@ -746,35 +741,34 @@ async function handleTestForRow(conn: Connection) {
         preset="card"
         :title="editingId ? 'Edit connection' : 'New connection'"
         style="width: 720px"
-        :mask-closable="!saving"
+        :closable="!requestInFlight"
+        :mask-closable="!requestInFlight"
+        :close-on-esc="!requestInFlight"
       >
-        <NForm @submit.prevent="handleSave">
+        <NForm :disabled="requestInFlight" :aria-busy="requestInFlight" @submit.prevent="handleSave">
           <NFormItem label="Type">
             <NSelect
               v-model:value="form.connectionType"
               :options="connectionTypes"
-              :disabled="editingId !== null || saving"
+              :disabled="editingId !== null || requestInFlight"
             />
           </NFormItem>
           <NFormItem label="Name">
             <NInput
               v-model:value="form.name"
               placeholder="Plain identifier, e.g. analytics_db"
-              :disabled="saving"
             />
           </NFormItem>
           <NFormItem v-if="isNacos" label="Nacos Console endpoint">
             <NInput
               v-model:value="form.endpoint"
               placeholder="https://nacos.example.com"
-              :disabled="saving"
             />
           </NFormItem>
           <NFormItem v-if="!isNacos" label="Host">
             <NInput
               v-model:value="form.host"
               placeholder="e.g. db.example.com"
-              :disabled="saving"
             />
           </NFormItem>
           <NFormItem v-if="!isNacos" label="Port (optional)">
@@ -783,7 +777,6 @@ async function handleTestForRow(conn: Connection) {
               placeholder="Defaults to 3306"
               :min="1"
               :max="65535"
-              :disabled="saving"
               style="width: 100%"
             />
           </NFormItem>
@@ -791,14 +784,12 @@ async function handleTestForRow(conn: Connection) {
             <NInput
               v-model:value="form.username"
               :placeholder="isNacos ? 'Nacos user' : 'Database user'"
-              :disabled="saving"
             />
           </NFormItem>
           <NFormItem label="Password env var">
             <NInput
               v-model:value="form.passwordEnv"
               :placeholder="isNacos ? 'e.g. NACOS_PASSWORD' : 'e.g. ANALYTICS_DB_PASSWORD'"
-              :disabled="saving"
             />
           </NFormItem>
           <NFormItem v-if="isNacos" label="Allowed namespaces">
@@ -807,8 +798,8 @@ async function handleTestForRow(conn: Connection) {
                 <NButton
                   size="small"
                   attr-type="button"
-                  :loading="loadingNamespaces"
-                  :disabled="saving"
+                  :loading="pendingRequest === 'namespaces'"
+                  :disabled="requestInFlight"
                   @click="loadNamespaceOptions"
                 >
                   {{ availableNamespaces === null ? "Load namespaces" : "Refresh namespaces" }}
@@ -821,7 +812,8 @@ async function handleTestForRow(conn: Connection) {
                 :data="namespaceRows"
                 :row-key="(row: NamespaceRow) => row.namespace_id"
                 :checked-row-keys="selectedNamespaceIds"
-                :loading="loadingNamespaces"
+                :loading="pendingRequest === 'namespaces'"
+                :inert="requestInFlight"
                 :max-height="220"
                 @update:checked-row-keys="(keys) => (selectedNamespaceIds = keys.map(String))"
               />
@@ -838,7 +830,6 @@ async function handleTestForRow(conn: Connection) {
                   <NInput
                     :value="row.name"
                     placeholder="Plain identifier"
-                    :disabled="saving"
                     @update:value="(value) => (row.name = value)"
                     @blur="onDatabaseBlur"
                   />
@@ -846,14 +837,13 @@ async function handleTestForRow(conn: Connection) {
                 <span style="flex-shrink: 0; white-space: nowrap">Default</span>
                 <NSwitch
                   :value="row.isDefault"
-                  :disabled="saving"
                   style="flex-shrink: 0"
                   @update:value="(on) => onDefaultToggle(index, on)"
                 />
                 <NButton
                   size="small"
                   attr-type="button"
-                  :disabled="saving"
+                  :disabled="requestInFlight"
                   style="flex-shrink: 0"
                   @click="removeDatabase(index)"
                 >
@@ -864,7 +854,7 @@ async function handleTestForRow(conn: Connection) {
                 <NButton
                   size="small"
                   attr-type="button"
-                  :disabled="saving"
+                  :disabled="requestInFlight"
                   @click="addDatabase"
                 >
                   Add
@@ -873,19 +863,19 @@ async function handleTestForRow(conn: Connection) {
             </div>
           </NFormItem>
           <NFormItem label="Readonly">
-            <NSwitch v-model:value="form.readonly" :disabled="saving" />
+            <NSwitch v-model:value="form.readonly" />
           </NFormItem>
           <NFormItem label="Prod">
-            <NSwitch v-model:value="form.prod" :disabled="saving" />
+            <NSwitch v-model:value="form.prod" />
           </NFormItem>
           <NSpace justify="end">
-            <NButton attr-type="button" :disabled="saving" @click="showModal = false">
+            <NButton attr-type="button" :disabled="requestInFlight" @click="showModal = false">
               Cancel
             </NButton>
             <NButton
               attr-type="button"
-              :disabled="saving"
-              :loading="testing"
+              :disabled="requestInFlight"
+              :loading="pendingRequest === 'test'"
               @click="handleTest"
             >
               Test
@@ -893,8 +883,8 @@ async function handleTestForRow(conn: Connection) {
             <NButton
               type="primary"
               attr-type="submit"
-              :loading="saving"
-              :disabled="isNacos && loadingNamespaces"
+              :loading="pendingRequest === 'save'"
+              :disabled="requestInFlight"
             >
               {{ editingId ? "Save changes" : "Create" }}
             </NButton>
