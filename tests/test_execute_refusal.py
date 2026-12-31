@@ -128,8 +128,15 @@ def _count_catalog_rows(db_path: str) -> dict:
 class TestPureReadRefusal:
     """A pure read sent to execute is a tool error and stores nothing."""
 
-    def test_select_refused(self):
-        """SELECT 1 is a pure read — should be refused."""
+    @pytest.mark.parametrize("sql", [
+        "SELECT 1 FROM srv1.mydb.t",
+        "-- 查询\nwith/* scope */ picked AS (SELECT 1 FROM srv1.mydb.t) SELECT * FROM picked",
+    ])
+    def test_select_refused(self, sql, monkeypatch):
+        async def unexpected_submit(*args):
+            pytest.fail("A read-only script reached the approval queue")
+
+        monkeypatch.setattr("duckdb_mcp.connections.database.submit_script", unexpected_submit)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
@@ -137,7 +144,7 @@ class TestPureReadRefusal:
 
             with pytest.raises(ValueError, match="only read statements"):
                 _call_execute_tool(
-                    "SELECT 1 FROM srv1.mydb.t",
+                    sql,
                     [conn_a["id"]],
                     secret,
                 )

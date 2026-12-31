@@ -400,8 +400,10 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
         )
 
         read_sql = "SELECT id FROM saved_mysql.orders.items ORDER BY id"
+        cte_read_sql = f"WITH picked AS ({read_sql}) SELECT id FROM picked"
         change_sql = (
-            "UPDATE saved_mysql.orders.items SET quantity = 3 WHERE id = 7;\n"
+            "WITH picked AS (SELECT id FROM saved_mysql.orders.items WHERE id = 7) "
+            "UPDATE saved_mysql.orders.items SET quantity = 3 WHERE id IN (SELECT id FROM picked);\n"
             "SELECT quantity FROM saved_mysql.orders.items WHERE id = 7"
         )
 
@@ -437,6 +439,10 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
                 "truncated": True,
                 "sql": f"SELECT * FROM ({read_sql}) AS _cap LIMIT 1001",
             }
+            with patch.object(database, "submit_script", side_effect=AssertionError("queued a read")):
+                result = call(20, "database_propose_change", saved["id"], cte_read_sql)
+            assert result["isError"]
+            assert "only read statements. Use the database_read tool" in result["content"][0]["text"]
             assert catalog.list_scripts() == []
 
             client.post("/api/login", json={"password": "fixture"}).raise_for_status()

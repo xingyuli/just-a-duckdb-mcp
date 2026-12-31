@@ -35,6 +35,22 @@ def _classify_statement(sql: str) -> str:
     return "write"
 
 
+def _classify_parsed_statement(statement: duckdb.Statement) -> str:
+    kind = _classify_statement(statement.query)
+    if kind == "write" and statement.type == duckdb.StatementType.SELECT:
+        first_keyword = next(
+            (offset for offset, token_kind in duckdb.tokenize(statement.query)
+             if token_kind == duckdb.token_type.keyword),
+            None,
+        )
+        # DuckDB returns UTF-8 byte offsets, including across comments.
+        if first_keyword is not None and re.match(
+            rb"WITH\b", statement.query.encode("utf-8")[first_keyword:], re.IGNORECASE
+        ):
+            return "read"
+    return kind
+
+
 def _get_connection(connection_id: str) -> dict:
     connection = catalog.get_connection_by_id(connection_id)
     if connection is None:
@@ -83,11 +99,11 @@ def validate_write_script(
         raise InvalidDatabaseRequest("At least one connection_id is required")
     connections = [_get_connection(connection_id) for connection_id in connection_ids]
 
-    statements = [statement.query for statement in duckdb.extract_statements(sql)]
+    statements = duckdb.extract_statements(sql)
     if not statements:
         raise InvalidDatabaseRequest("No SQL statements found")
 
-    kinds = {_classify_statement(statement) for statement in statements}
+    kinds = {_classify_parsed_statement(statement) for statement in statements}
     if kinds == {"read"}:
         raise InvalidDatabaseRequest(
             f"Script contains only read statements. Use the {read_tool_name} tool for reads."
@@ -99,7 +115,7 @@ def validate_write_script(
     _check_forbidden_functions(sql, tool_name)
 
     names = {
-        name for statement in statements for name in _extract_connection_names(statement)
+        name for statement in statements for name in _extract_connection_names(statement.query)
     }
     if names and names != {c["name"] for c in connections}:
         raise InvalidDatabaseRequest(
