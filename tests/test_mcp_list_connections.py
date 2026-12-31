@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
 from duckdb_mcp.app import main
-from duckdb_mcp.connections import database
+from duckdb_mcp.connections.database import mcp_tools as database_tools
+from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.database import sql as database_sql
 from duckdb_mcp.tools import list_connections
 from mcp_test_support import bearer_context
@@ -42,7 +43,7 @@ def _create_connection(name: str = "my_conn", username: str = "root"):
 
 
 def _call_tool(token: str) -> list[dict]:
-    return list_connections(bearer_context(token), {"database": database.describe_resources})
+    return list_connections(bearer_context(token), {"database": database_settings.describe_resources})
 
 
 def _mcp_session(client, token):
@@ -442,7 +443,7 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
                 "truncated": True,
                 "sql": f"SELECT * FROM ({read_sql}) AS _cap LIMIT 1001",
             }
-            with patch.object(database, "submit_script", side_effect=AssertionError("queued a read")):
+            with patch.object(database_tools, "submit_script", side_effect=AssertionError("queued a read")):
                 result = call(20, "database_propose_change", saved["id"], cte_read_sql)
             assert result["isError"]
             assert "only read statements. Use the database_read tool" in result["content"][0]["text"]

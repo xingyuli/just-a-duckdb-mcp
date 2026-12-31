@@ -110,7 +110,7 @@ def _call_execute_tool(
     tools_module.wait_registry = wait_registry
     tools_module.wait_results = wait_results
 
-    from duckdb_mcp.connections.database import execute as execute_tool
+    from duckdb_mcp.connections.database.mcp_tools import execute as execute_tool
 
     return asyncio.run(execute_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token)))
 

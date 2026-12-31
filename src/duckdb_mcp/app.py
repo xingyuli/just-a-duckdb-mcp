@@ -15,7 +15,11 @@ from fastapi.staticfiles import StaticFiles
 from duckdb_mcp import catalog, tools
 from duckdb_mcp.api import create_api_router
 from duckdb_mcp.catalog import nacos_proposals
-from duckdb_mcp.connections import database, nacos
+from duckdb_mcp.connections.database import mcp_tools as database_tools
+from duckdb_mcp.connections.database import settings as database_settings
+from duckdb_mcp.connections.database.sql import execute_approved_script
+from duckdb_mcp.connections.nacos import mcp_tools as nacos_tools
+from duckdb_mcp.connections.nacos import settings as nacos_settings
 from duckdb_mcp.connections.nacos.baseline import BaselineCodec
 from duckdb_mcp.connections.nacos.review import NacosApprovals
 
@@ -99,17 +103,17 @@ def main(argv: list[str] | None = None) -> None:
 
     # --- Built-in connection packages -----------------------------------------
     mcp_app = tools.create_mcp_server({
-        "database": database.describe_resources,
-        "nacos": nacos.describe_resources,
+        "database": database_settings.describe_resources,
+        "nacos": nacos_settings.describe_resources,
     })
-    database.register_tools(mcp_app)
-    nacos.register_tools(mcp_app, BaselineCodec(), nacos_approvals)
+    database_tools.register_tools(mcp_app)
+    nacos_tools.register_tools(mcp_app, BaselineCodec(), nacos_approvals)
     api_router = create_api_router(
         ui_password,
         active_sessions,
         wait_registry,
         wait_results,
-        execute_approved=database.execute_approved_script,
+        execute_approved=execute_approved_script,
         nacos_approvals=nacos_approvals,
     )
 

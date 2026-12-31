@@ -106,7 +106,7 @@ def _call_execute_tool(
     tools_module.wait_registry = wait_registry
     tools_module.wait_results = wait_results
 
-    from duckdb_mcp.connections.database import execute as execute_tool
+    from duckdb_mcp.connections.database.mcp_tools import execute as execute_tool
 
     return asyncio.run(
         execute_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token))
@@ -140,7 +140,7 @@ class TestPureReadRefusal:
         async def unexpected_submit(*args):
             pytest.fail("A read-only script reached the approval queue")
 
-        monkeypatch.setattr("duckdb_mcp.connections.database.submit_script", unexpected_submit)
+        monkeypatch.setattr("duckdb_mcp.connections.database.mcp_tools.submit_script", unexpected_submit)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)

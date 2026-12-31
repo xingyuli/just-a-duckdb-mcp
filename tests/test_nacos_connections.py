@@ -11,8 +11,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog, app
-from duckdb_mcp.connections import nacos
 from duckdb_mcp.connections.nacos import client as nacos_client
+from duckdb_mcp.connections.nacos import mcp_tools as nacos_tools
 from duckdb_mcp.connections.nacos.baseline import Baseline, BaselineCodec
 from test_mcp_list_connections import _mcp_session, _rpc
 
@@ -284,15 +284,15 @@ async def test_in_flight_read_checks_endpoint_and_selection(tmp_path, console, c
             edit(edit(stored, endpoint="https://another.example.test"))
 
     console.before_config = edit_during_read
-    request = nacos.NacosReadRequest(**_TARGET)
+    request = nacos_tools.NacosReadRequest(**_TARGET)
     baselines = BaselineCodec()
     if change == "labels":
-        result = await nacos.read_config(stored["id"], request, baselines)
+        result = await nacos_tools.read_config(stored["id"], request, baselines)
         assert result["content"] == _CONTENT
         assert baselines.resolve(result["baseline"]).selection_id == stored["allowed_namespaces"][0]["selection_id"]
     else:
         with pytest.raises(nacos_client.NacosError, match="allowed selection|changed during the read"):
-            await nacos.read_config(stored["id"], request, baselines)
+            await nacos_tools.read_config(stored["id"], request, baselines)
 
 
 def test_baseline_is_authenticated_and_process_bound():

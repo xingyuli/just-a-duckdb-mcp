@@ -2,6 +2,8 @@
 
 import os
 import secrets
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -12,6 +14,24 @@ from duckdb_mcp import catalog
 from duckdb_mcp.api import create_api_router
 from duckdb_mcp.app import main
 from mcp_test_support import mcp_app
+
+
+@pytest.mark.parametrize("module_name", [
+    "duckdb_mcp.api",
+    "duckdb_mcp.connections.database.settings",
+    "duckdb_mcp.connections.nacos.settings",
+])
+def test_browser_import_does_not_load_mcp_adapter(module_name):
+    subprocess.run(
+        [sys.executable, "-c", """
+import importlib
+import sys
+
+importlib.import_module(sys.argv[1])
+assert "duckdb_mcp.tools" not in sys.modules, f"{sys.argv[1]} loaded the MCP adapter"
+""", module_name],
+        check=True,
+    )
 
 
 # ---------------------------------------------------------------------------
