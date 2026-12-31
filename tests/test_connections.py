@@ -1,5 +1,6 @@
 """Tests for ticket #3 — Person saves a connection."""
 
+import json
 import secrets
 import tempfile
 from contextlib import asynccontextmanager
@@ -364,25 +365,31 @@ class TestAllowedDatabaseOrder:
         return tmpdir, client
 
     def test_get_returns_strict_order_and_named_default(self):
-        """A stored list whose first name is the default comes back sorted."""
+        """Create stores the submitted list and the default independently."""
         tmpdir, client = self._client()
         try:
             payload = dict(
                 _VALID_CONN,
                 allowed_databases=list(_QIMIOLAB),
-                default_schema="qimiolab_uc_prod",
+                default_schema="qimiolab_production_prod",
             )
             created = client.post("/api/connections", json=payload)
             assert created.status_code == 200, created.text
             body = created.json()
             assert body["allowed_databases"] == _QIMIOLAB_SORTED
-            assert body["default_schema"] == "qimiolab_uc_prod"
+            assert body["default_schema"] == payload["default_schema"]
+            stored, default = catalog.execute(
+                "SELECT allowed_databases, default_schema FROM duckdb_mcp.connections WHERE id = ?",
+                [body["id"]],
+            ).fetchone()
+            assert json.loads(stored) == payload["allowed_databases"]
+            assert default == payload["default_schema"]
 
             listed = client.get("/api/connections")
             assert listed.status_code == 200
             row = listed.json()[0]
             assert row["allowed_databases"] == _QIMIOLAB_SORTED
-            assert row["default_schema"] == "qimiolab_uc_prod"
+            assert row["default_schema"] == payload["default_schema"]
         finally:
             tmpdir.cleanup()
 
@@ -419,7 +426,7 @@ class TestAllowedDatabaseOrder:
             tmpdir.cleanup()
 
     def test_patch_default_schema_only(self):
-        """PATCH with only default_schema moves the engine default."""
+        """Changing the default and reordering the list are independent updates."""
         tmpdir, client = self._client()
         try:
             created = client.post(
@@ -442,6 +449,20 @@ class TestAllowedDatabaseOrder:
             assert body["allowed_databases"] == _QIMIOLAB_SORTED
             assert body["default_schema"] == "qimiolab_device_prod"
             assert body["name"] == "my_conn"
+            stored, default = catalog.execute(
+                "SELECT allowed_databases, default_schema FROM duckdb_mcp.connections WHERE id = ?",
+                [conn_id],
+            ).fetchone()
+            assert json.loads(stored) == _QIMIOLAB
+            assert default == "qimiolab_device_prod"
+
+            reordered = list(reversed(_QIMIOLAB))
+            patched = client.patch(f"/api/connections/{conn_id}", json={"allowed_databases": reordered})
+            assert patched.raise_for_status().json()["default_schema"] == default
+            stored = catalog.execute(
+                "SELECT allowed_databases FROM duckdb_mcp.connections WHERE id = ?", [conn_id]
+            ).fetchone()[0]
+            assert json.loads(stored) == reordered
         finally:
             tmpdir.cleanup()
 
@@ -506,6 +527,40 @@ class TestAllowedDatabaseOrder:
             )
         finally:
             tmpdir.cleanup()
+
+
+def test_catalog_migrates_legacy_default_schema_once(tmp_path):
+    catalog.init(str(tmp_path / "legacy.duckdb"))
+    catalog.execute("""
+        CREATE TABLE duckdb_mcp.connections (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, username TEXT NOT NULL,
+            host TEXT, port INTEGER, password_env TEXT NOT NULL, allowed_databases TEXT,
+            readonly BOOLEAN DEFAULT false, prod BOOLEAN DEFAULT false,
+            connection_type TEXT NOT NULL, created_at TIMESTAMP DEFAULT now()
+        )
+    """)
+    stored = '["z_default", "a_archive", "b_current"]'
+    catalog.execute("""
+        INSERT INTO duckdb_mcp.connections
+            (id, name, username, password_env, allowed_databases, connection_type)
+        VALUES ('mysql-id', 'mysql_fixture', 'reader', 'DB_PASSWORD', ?, 'mysql'),
+               ('nacos-id', 'nacos_fixture', 'reader', 'NACOS_PASSWORD', NULL, 'nacos')
+    """, [stored])
+
+    catalog.ensure_connections_table()
+    mysql = catalog.get_connection_by_id("mysql-id")
+    assert mysql["default_schema"] == "z_default"
+    assert mysql["allowed_databases"] == ["a_archive", "b_current", "z_default"]
+    assert catalog.execute(
+        "SELECT default_schema FROM duckdb_mcp.connections WHERE id = 'nacos-id'"
+    ).fetchone() == (None,)
+
+    catalog.update_connection("mysql-id", default_schema="b_current")
+    catalog.ensure_connections_table()
+    assert catalog.execute("""
+        SELECT allowed_databases, default_schema FROM duckdb_mcp.connections WHERE id = 'mysql-id'
+    """).fetchone() == (stored, "b_current")
+    assert catalog.get_connection_by_id("mysql-id")["default_schema"] == "b_current"
 
 
 # ---------------------------------------------------------------------------
@@ -759,12 +814,14 @@ class TestTestConnection:
     """POST /api/connections/test tries to connect without saving."""
 
     def test_test_connection_accepts_valid_payload(self, monkeypatch):
-        """The test route generates parseable MySQL setup SQL."""
+        """The test route uses the same MySQL settings that Create saves."""
         monkeypatch.setenv(_VALID_CONN["password_env"], "test'password")
         payload = dict(
             _VALID_CONN,
             port=13306,
+            username=" test_user ",
             allowed_databases=["mydb", "otherdb"],
+            default_schema="otherdb",
             readonly=True,
         )
         pw = secrets.token_urlsafe(16)
@@ -789,8 +846,17 @@ class TestTestConnection:
             assert resp.json() == {"ok": True}
             secret_sql = db.execute.call_args_list[-2].args[0]
             attach_sql = db.execute.call_args_list[-1].args[0]
-            assert "PORT 13306" in secret_sql
-            assert "SCHEMA ['mydb', 'otherdb']" in attach_sql
+            created = client.post(
+                "/api/connections",
+                json=payload,
+                cookies={"duckdb_mcp_session": cookie},
+            ).raise_for_status().json()
+            assert created["username"] == " test_user "
+            assert f"USER '{created['username']}'" in secret_sql
+            assert f"PORT {created['port']}" in secret_sql
+            assert created["allowed_databases"] == ["mydb", "otherdb"]
+            assert created["default_schema"] == "otherdb"
+            assert f"SCHEMA ['{created['default_schema']}', 'mydb']" in attach_sql
             assert "READ_ONLY" in attach_sql
 
     def test_test_connection_explains_missing_password_env(self, monkeypatch):

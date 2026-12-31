@@ -37,6 +37,7 @@ def _setup_catalog_with_connections(
         port=3306,
         password_env="TEST_DB_PASSWORD",
         allowed_databases=["mydb"],
+        default_schema="mydb",
         username="root",
     )
     conn_b = catalog.create_connection(
@@ -45,6 +46,7 @@ def _setup_catalog_with_connections(
         port=3306,
         password_env="TEST_DB_PASSWORD",
         allowed_databases=["otherdb"],
+        default_schema="otherdb",
         username="root",
     )
 
@@ -68,6 +70,7 @@ def _setup_catalog_with_readonly_connections(
         port=3306,
         password_env="TEST_DB_PASSWORD",
         allowed_databases=["mydb"],
+        default_schema="mydb",
         username="root",
         readonly=True,
     )
@@ -77,6 +80,7 @@ def _setup_catalog_with_readonly_connections(
         port=3306,
         password_env="TEST_DB_PASSWORD",
         allowed_databases=["otherdb"],
+        default_schema="otherdb",
         username="root",
         readonly=True,
     )
@@ -413,6 +417,7 @@ class TestNotAllReadOnlySucceeds:
                 port=3306,
                 password_env="TEST_DB_PASSWORD",
                 allowed_databases=["ro_db"],
+                default_schema="ro_db",
                 username="root",
                 readonly=True,
             )
@@ -422,6 +427,7 @@ class TestNotAllReadOnlySucceeds:
                 port=3306,
                 password_env="TEST_DB_PASSWORD",
                 allowed_databases=["rw_db"],
+                default_schema="rw_db",
                 username="root",
                 readonly=False,
             )

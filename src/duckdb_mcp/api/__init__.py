@@ -16,7 +16,8 @@ from duckdb_mcp.catalog import nacos_proposals
 from duckdb_mcp.connections.database.settings import (
     CreateConnectionRequest,
     UpdateConnectionRequest,
-    stored_allowed_databases,
+    create_settings as create_database_settings,
+    update_settings as update_database_settings,
 )
 from duckdb_mcp.connections.database.sql import (
     execute_approved_script,
@@ -46,13 +47,6 @@ class CreateProjectRequest(BaseModel):
 
 class UpdateProjectRequest(BaseModel):
     path: str
-
-
-def _stored_allowed_databases(names: list[str], default_schema: str | None) -> list[str]:
-    try:
-        return stored_allowed_databases(names, default_schema)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def create_api_router(
@@ -267,30 +261,10 @@ def create_api_router(
             except (catalog.CatalogError, NacosError) as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
 
-        # --- Validate plain identifiers -----------------------------------
-        if not catalog.is_plain_identifier(body.name):
-            raise HTTPException(
-                status_code=400,
-                detail="Connection name must be a plain identifier: "
-                "a letter or underscore, then letters, digits, or underscores.",
-            )
-
-        # --- Required fields -----------------------------------------------
-        if not body.host.strip():
-            raise HTTPException(status_code=400, detail="host is required.")
-
-        if not body.password_env.strip():
-            raise HTTPException(status_code=400, detail="password_env is required.")
-
-        if not body.username.strip():
-            raise HTTPException(status_code=400, detail="username is required.")
-
-        allowed_databases = _stored_allowed_databases(
-            body.allowed_databases, body.default_schema
-        )
-
-        # --- Normalize port ------------------------------------------------
-        port = body.port if body.port is not None else 3306
+        try:
+            settings = create_database_settings(body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         # --- Unique name ---------------------------------------------------
         for existing in catalog.list_connections():
@@ -301,16 +275,7 @@ def create_api_router(
                 )
 
         try:
-            conn = catalog.create_connection(
-                name=body.name,
-                host=body.host.strip(),
-                port=port,
-                password_env=body.password_env.strip(),
-                allowed_databases=allowed_databases,
-                username=body.username,
-                readonly=body.readonly,
-                prod=body.prod,
-            )
+            conn = catalog.create_connection(**settings)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -332,45 +297,8 @@ def create_api_router(
         """Test a connection without saving it."""
         _check_cookie(request)
 
-        # --- Validate plain identifiers -----------------------------------
-        if not catalog.is_plain_identifier(body.name):
-            raise HTTPException(
-                status_code=400,
-                detail="Connection name must be a plain identifier: "
-                "a letter or underscore, then letters, digits, or underscores.",
-            )
-
-        # --- Required fields -----------------------------------------------
-        if not body.host.strip():
-            raise HTTPException(status_code=400, detail="host is required.")
-
-        if not body.password_env.strip():
-            raise HTTPException(status_code=400, detail="password_env is required.")
-
-        if not body.username.strip():
-            raise HTTPException(status_code=400, detail="username is required.")
-
-        allowed_databases = _stored_allowed_databases(
-            body.allowed_databases, body.default_schema
-        )
-
-        # --- Normalize port ------------------------------------------------
-        port = body.port if body.port is not None else 3306
-
-        # Build a temporary connection dict
-        temp_conn = {
-            "name": body.name,
-            "host": body.host.strip(),
-            "port": port,
-            "username": body.username.strip(),
-            "password_env": body.password_env.strip(),
-            "allowed_databases": allowed_databases,
-            "default_schema": allowed_databases[0],
-            "readonly": body.readonly,
-        }
-
         try:
-            test_database_connection(temp_conn)
+            test_database_connection(create_database_settings(body))
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True}
@@ -402,27 +330,10 @@ def create_api_router(
         if is_nacos:
             raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
 
-        # --- Validate plain identifiers when provided ---------------------
-        if body.name is not None and not catalog.is_plain_identifier(body.name):
-            raise HTTPException(
-                status_code=400,
-                detail="Connection name must be a plain identifier: "
-                "a letter or underscore, then letters, digits, or underscores.",
-            )
-
-        allowed_for_update = None
-        if body.allowed_databases is not None or body.default_schema is not None:
-            names = (
-                body.allowed_databases
-                if body.allowed_databases is not None
-                else existing["allowed_databases"]
-            )
-            default = (
-                body.default_schema
-                if body.default_schema is not None
-                else existing["default_schema"]
-            )
-            allowed_for_update = _stored_allowed_databases(names, default)
+        try:
+            settings = update_database_settings(body, existing)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         # --- Unique name check when renaming ------------------------------
         if body.name is not None and body.name != existing["name"]:
@@ -434,21 +345,7 @@ def create_api_router(
                     )
 
         try:
-            updated = catalog.update_connection(
-                conn_id=conn_id,
-                name=body.name,
-                username=body.username,
-                host=body.host.strip() if body.host is not None else None,
-                port=body.port,
-                password_env=(
-                    body.password_env.strip()
-                    if body.password_env is not None
-                    else None
-                ),
-                allowed_databases=allowed_for_update,
-                readonly=body.readonly,
-                prod=body.prod,
-            )
+            updated = catalog.update_connection(conn_id=conn_id, **settings)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

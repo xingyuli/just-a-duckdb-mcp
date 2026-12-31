@@ -36,6 +36,7 @@ def _create_connection(name: str = "my_conn", username: str = "root"):
         port=3306,
         password_env="DB_PASSWORD",
         allowed_databases=["mydb"],
+        default_schema="mydb",
         username=username,
     )
 
@@ -113,11 +114,12 @@ class TestMCPListConnections:
                 port=3306,
                 password_env="DB_PASSWORD",
                 allowed_databases=[
-                    "qimiolab_uc_prod",
                     "qimiolab_interaction_prod",
                     "qimiolab_production_prod",
                     "qimiolab_device_prod",
+                    "qimiolab_uc_prod",
                 ],
+                default_schema="qimiolab_uc_prod",
                 username="root",
             )
 
@@ -389,7 +391,8 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
             host="mysql.example.test",
             port=3306,
             password_env="DB_PASSWORD",
-            allowed_databases=["orders", "billing"],
+            allowed_databases=["billing", "orders"],
+            default_schema="orders",
             username="mysql_user",
             prod=True,
         )

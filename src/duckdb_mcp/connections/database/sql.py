@@ -203,12 +203,11 @@ def _run_and_cap(db: duckdb.DuckDBPyConnection, sql: str) -> dict:
 
 def _schema_names(conn: dict) -> list[str]:
     """Default schema first, then the other allowed databases in strict order."""
-    names = list(conn["allowed_databases"])
-    default = conn.get("default_schema") or (names[0] if names else None)
-    rest = sorted(name for name in names if name != default)
-    if default is None:
-        return rest
-    return [default, *rest]
+    names = conn["allowed_databases"]
+    default = conn.get("default_schema")
+    if default not in names:
+        raise ValueError("Default must be one of the allowed databases.")
+    return [default, *sorted(name for name in names if name != default)]
 
 
 def _attach_connections(db: duckdb.DuckDBPyConnection, connections: list[dict]) -> None:

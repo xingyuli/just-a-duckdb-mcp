@@ -102,7 +102,7 @@ def test_nacos_connection_settings_and_exact_read(tmp_path, monkeypatch, console
         token = catalog.create_token("nacos-test")
         mysql = catalog.create_connection(
             "mysql_connection", "mysql.example.test", 3306, "DB_PASSWORD",
-            ["analytics"], username="mysql-reader",
+            ["analytics"], username="mysql-reader", default_schema="analytics",
         )
         namespaces_url = "/api/connections/nacos/namespaces"
         with TestClient(application, base_url="http://127.0.0.1:8000") as web:

@@ -30,6 +30,7 @@ def _setup_catalog_with_connections(db_path: str) -> tuple[str, dict, dict]:
         port=3306,
         password_env="TEST_DB_PASSWORD",
         allowed_databases=["mydb"],
+        default_schema="mydb",
         username="root",
     )
     conn_b = catalog.create_connection(
@@ -38,6 +39,7 @@ def _setup_catalog_with_connections(db_path: str) -> tuple[str, dict, dict]:
         port=3306,
         password_env="TEST_DB_PASSWORD",
         allowed_databases=["otherdb"],
+        default_schema="otherdb",
         username="root",
     )
 

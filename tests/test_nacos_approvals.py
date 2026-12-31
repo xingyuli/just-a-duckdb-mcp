@@ -185,7 +185,9 @@ def _pending(web, headers, connection, *, replacement=_REPLACEMENT, raw_response
 def test_review_decline_and_keep_only_metadata(service, console, caplog, action):
     caplog.set_level("INFO")
     web, headers, connection, token = service
-    mysql = catalog.create_connection("mysql_live", "db.example.test", 3306, "SQL_PASSWORD", ["orders"])
+    mysql = catalog.create_connection(
+        "mysql_live", "db.example.test", 3306, "SQL_PASSWORD", ["orders"], default_schema="orders"
+    )
     script = catalog.create_script([mysql["id"]], "UPDATE mysql_live.orders.items SET enabled = true", False)
     replacement = _CONTENT.rstrip("\r\n") + "\t "
     with _pending(web, headers, connection, replacement=replacement) as (proposal, waiting):

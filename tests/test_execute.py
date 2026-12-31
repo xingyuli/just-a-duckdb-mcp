@@ -110,6 +110,7 @@ def _create_test_connection(name: str = "test_conn", prod: bool = False) -> dict
         port=3306,
         password_env="TEST_DB_PASSWORD",
         allowed_databases=["testdb"],
+        default_schema="testdb",
         username="root",
         readonly=False,
         prod=prod,
