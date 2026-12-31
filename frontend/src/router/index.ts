@@ -31,10 +31,6 @@ const router = createRouter({
       meta: { description: "Review database scripts and Nacos proposals." },
     },
     {
-      path: "/scripts", redirect: "/approvals",
-      meta: { description: "Open Approvals using the previous Scripts address." },
-    },
-    {
       path: "/routes", name: "routes", component: RoutesView,
       meta: { description: "Browse the server and Web UI routes." },
     },

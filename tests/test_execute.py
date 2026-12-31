@@ -487,7 +487,7 @@ class TestExecuteApprove:
             assert script["state"] == "APPROVED"
 
     def test_prod_involved_flag(self):
-        """Scripts page shows prod_involved when any connection is prod."""
+        """A script records prod_involved when any selected connection is prod."""
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
