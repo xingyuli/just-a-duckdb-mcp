@@ -7,6 +7,7 @@ import re
 import duckdb
 
 from duckdb_mcp import catalog
+from duckdb_mcp.connections.database.settings import get_saved_connection
 
 _ADMIN_TYPES = frozenset({
     "ATTACH", "DETACH", "COPY", "COPY_DATABASE", "IMPORT_DATABASE",
@@ -52,12 +53,12 @@ def _classify_parsed_statement(statement: duckdb.Statement) -> str:
 
 
 def _get_connection(connection_id: str) -> dict:
-    connection = catalog.get_connection_by_id(connection_id)
-    if connection is None:
+    connection = get_saved_connection(connection_id)
+    if connection is not None:
+        return connection
+    if catalog.get_connection_by_id(connection_id) is None:
         raise InvalidDatabaseRequest(f"Connection {connection_id} not found")
-    if catalog.connection_type(connection) != "database":
-        raise InvalidDatabaseRequest(f"Connection {connection_id} is not a database connection")
-    return connection
+    raise InvalidDatabaseRequest(f"Connection {connection_id} is not a database connection")
 
 
 def _check_forbidden_functions(sql: str, tool_name: str) -> None:

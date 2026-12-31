@@ -16,7 +16,11 @@ from duckdb_mcp.catalog import nacos_proposals
 from duckdb_mcp.connections.database.settings import (
     CreateConnectionRequest,
     UpdateConnectionRequest,
+    browser_connection as database_browser_connection,
+    create_connection as save_database_connection,
     create_settings as create_database_settings,
+    delete_connection as delete_database_connection,
+    update_connection as update_database_connection,
     update_settings as update_database_settings,
 )
 from duckdb_mcp.connections.database.sql import (
@@ -243,7 +247,8 @@ def create_api_router(
         _check_cookie(request)
         return [
             nacos_settings.browser_connection(connection)
-            if catalog.connection_type(connection) == "nacos" else connection
+            if catalog.connection_type(connection) == "nacos"
+            else database_browser_connection(connection)
             for connection in catalog.list_connections()
         ]
 
@@ -275,7 +280,9 @@ def create_api_router(
                 )
 
         try:
-            conn = catalog.create_connection(**settings)
+            conn = save_database_connection(settings)
+        except catalog.CatalogError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -339,22 +346,25 @@ def create_api_router(
         if is_nacos:
             raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
 
+        current = database_browser_connection(existing)
         try:
-            settings = update_database_settings(body, existing)
+            settings = update_database_settings(body, current)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         # --- Unique name check when renaming ------------------------------
-        if body.name is not None and body.name != existing["name"]:
+        if body.name is not None and body.name != current["name"]:
             for conn in catalog.list_connections():
-                if conn["name"] == body.name:
+                if conn["id"] != conn_id and conn["name"] == body.name:
                     raise HTTPException(
                         status_code=400,
                         detail=f"A connection named '{body.name}' already exists.",
                     )
 
         try:
-            updated = catalog.update_connection(conn_id=conn_id, **settings)
+            updated = update_database_connection(conn_id, settings)
+        except catalog.CatalogError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -362,6 +372,17 @@ def create_api_router(
             raise HTTPException(status_code=404, detail="Connection not found")
 
         return updated
+
+    @router.delete("/connections/{conn_id}", status_code=204)
+    async def delete_connection(conn_id: str, request: Request) -> None:
+        """Delete a database connection. Nacos connections stay on their own path."""
+        _check_cookie(request)
+        try:
+            deleted = delete_database_connection(conn_id)
+        except catalog.CatalogError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Connection not found")
 
     # ------------------------------------------------------------------
     # Scripts routes — all cookie-protected, bearer rejected

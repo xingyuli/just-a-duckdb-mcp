@@ -12,6 +12,7 @@ import {
   NLayout,
   NLayoutContent,
   NModal,
+  NPopconfirm,
   NSelect,
   NSpace,
   NSwitch,
@@ -73,7 +74,7 @@ function updateTableLayout({ matches }: MediaQueryListEvent) {
 }
 
 const showModal = ref(false);
-const pendingRequest = ref<"save" | "test" | "namespaces" | "row-default" | "row-test" | null>(null);
+const pendingRequest = ref<"save" | "test" | "namespaces" | "row-default" | "row-test" | "delete" | null>(null);
 const requestInFlight = computed(() => pendingRequest.value !== null);
 const editingId = ref<string | null>(null);
 
@@ -626,10 +627,10 @@ const columns = computed<DataTableColumns<Connection>>(() => [
   {
     title: "",
     key: "actions",
-    width: 150,
+    width: 230,
     fixed: narrowTable.value ? undefined : "right",
-    render: (row) =>
-      h(NSpace, { size: "small", wrap: false }, () => [
+    render: (row) => {
+      const actions = [
         h(NButton, { size: "small", disabled: requestInFlight.value, onClick: () => openEdit(row) }, () => "Edit"),
         h(
           NButton,
@@ -640,9 +641,63 @@ const columns = computed<DataTableColumns<Connection>>(() => [
           },
           () => "Test",
         ),
-      ]),
+      ];
+      if (row.connection_type !== "nacos") {
+        actions.push(
+          h(
+            NPopconfirm,
+            {
+              negativeText: "Cancel",
+              positiveText: "Delete",
+              positiveButtonProps: { type: "error" },
+              onPositiveClick: () => handleDelete(row),
+            },
+            {
+              trigger: () =>
+                h(
+                  NButton,
+                  { size: "small", type: "error", disabled: requestInFlight.value },
+                  () => "Delete",
+                ),
+              default: () => "Delete this connection?",
+            },
+          ),
+        );
+      }
+      return h(NSpace, { size: "small", wrap: false }, () => actions);
+    },
   },
 ]);
+
+async function handleDelete(conn: Connection) {
+  if (requestInFlight.value || conn.connection_type === "nacos") return false;
+  pendingRequest.value = "delete";
+  try {
+    const resp = await fetch(`/api/connections/${conn.id}`, { method: "DELETE" });
+    if (resp.status === 401) {
+      goToLogin();
+      return false;
+    }
+    if (!resp.ok) {
+      let detail = "Could not delete the connection.";
+      try {
+        detail = errorDetail(await resp.json(), detail);
+      } catch {
+        // keep the fallback message
+      }
+      message.error(detail);
+      return false;
+    }
+    message.success("Connection deleted");
+    await loadConnections();
+    return true;
+  } catch {
+    message.error("Could not delete the connection. Try again.");
+    return false;
+  } finally {
+    pendingRequest.value = null;
+  }
+}
 
 async function testNacosConnection(settings: Pick<NacosConnection, "endpoint" | "username" | "password_env">) {
   const { endpoint, username, password_env } = settings;
@@ -732,7 +787,7 @@ async function handleTestForRow(conn: Connection) {
           :data="connections"
           :loading="loading"
           :row-key="(row: Connection) => row.id"
-          :scroll-x="1690"
+          :scroll-x="1770"
         />
       </NCard>
 
