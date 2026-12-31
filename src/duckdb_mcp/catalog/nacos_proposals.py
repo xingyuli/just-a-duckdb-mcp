@@ -11,6 +11,11 @@ _COLUMNS = (
 )
 _SELECT = ", ".join('"group"' if key == "group" else key for key in _COLUMNS)
 _TABLE = "duckdb_mcp.nacos_proposals"
+# Both waiting transitions use this assignment so a passed deadline expires before any other outcome.
+_DEADLINE_ASSIGNMENT = (
+    "state = CASE WHEN deadline_at <= now() THEN 'EXPIRED' ELSE ? END, "
+    "reason = CASE WHEN deadline_at <= now() THEN 'DEADLINE' ELSE ? END"
+)
 
 
 @dataclass(frozen=True)
@@ -102,8 +107,7 @@ def finish_waiting(proposal_id: str, state: str, reason: str | None = None) -> d
     with catalog._lock:
         row = catalog.get_connection().execute(f"""
             UPDATE {_TABLE}
-            SET state = CASE WHEN deadline_at <= now() THEN 'EXPIRED' ELSE ? END,
-                reason = CASE WHEN deadline_at <= now() THEN 'DEADLINE' ELSE ? END,
+            SET {_DEADLINE_ASSIGNMENT},
                 completed_at = now()
             WHERE id = ? AND state = 'WAIT_FOR_APPROVAL'
             RETURNING {_SELECT}
@@ -152,8 +156,7 @@ def claim(
 
         row = db.execute(f"""
             UPDATE {_TABLE}
-            SET state = CASE WHEN deadline_at <= now() THEN 'EXPIRED' ELSE ? END,
-                reason = CASE WHEN deadline_at <= now() THEN 'DEADLINE' ELSE ? END,
+            SET {_DEADLINE_ASSIGNMENT},
                 completed_at = CASE WHEN deadline_at <= now() OR ? THEN now() END
             WHERE id = ? RETURNING {_SELECT}
         """, [state, reason, state != "PUBLISHING", proposal_id]).fetchone()
