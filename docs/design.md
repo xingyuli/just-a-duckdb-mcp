@@ -10,11 +10,13 @@ This page describes the running implementation. See [accepted feature requests](
 | --- | --- |
 | [`app.py`](../src/duckdb_mcp/app.py) | Opens the catalog and creates the in-memory browser sessions and approval registries. Serves the Vite build, the JSON routes under `/api`, and the MCP SDK's Streamable HTTP app on `/mcp` in a single process. |
 | [`catalog`](../src/duckdb_mcp/catalog/__init__.py) | Owns the long-lived DuckDB connection to the catalog file. Stores saved connections, projects, token hashes and metadata, script records, and Nacos proposal metadata. Config content stays out of the catalog. |
-| [`connections.database`](../src/duckdb_mcp/connections/database/__init__.py) | Defines MySQL connection settings and the `database_read`, `database_propose_change`, `query`, and `execute` tools. It validates SQL and connection IDs, attaches allowed MySQL databases with temporary secrets, and runs reads and approved write scripts through short-lived DuckDB connections. |
+| [`connections.database`](../src/duckdb_mcp/connections/database/__init__.py) | Defines MySQL connection settings and the `database_read` and `database_propose_change` tools. It validates SQL and connection IDs, attaches allowed MySQL databases with temporary secrets, and runs reads and approved write scripts through short-lived DuckDB connections. |
 | [`connections.nacos`](../src/duckdb_mcp/connections/nacos/__init__.py) | Defines Nacos connection settings, namespace discovery, and the `nacos_read_config` and `nacos_propose_config_change` tools. It issues baselines for exact config reads. An approved proposal claims under the catalog lock, then rechecks the merged Console, rereads the target, and sends one compare-and-swap publish. |
 | [`tools`](../src/duckdb_mcp/tools/__init__.py) | Shared MCP adapter for bearer authentication and tool discovery. It lists saved connections with the public resource scope supplied by each registered connection package and returns database script decisions to waiting MCP calls. Nacos proposal waits live in the Nacos package. |
 | [`api`](../src/duckdb_mcp/api/__init__.py) | JSON adapter for the browser. It checks the login cookie, manages connections and tokens, and handles Approvals decisions. Database approval runs the registered Database handler with the stored script. Nacos approval claims the proposal and publishes through the Nacos package. |
 | [`frontend`](../frontend/src/App.vue) | Vue Router and Naive UI render Connections, Projects, Tokens, Approvals, and Routes after sign-in. Approvals is `/approvals`. The frontend loads state from `/api` and uses the same origin as the service in the production build. |
+
+This package table supersedes the run module in [ADR 0010](adr/0010-run-module-and-catalog-module.md) and the four-package tool split in [ADR 0012](adr/0012-four-packages.md). `connections.database` owns the short-lived DuckDB, temporary secrets, MySQL attachments, SQL execution, and capped results. It registers `database_read` and `database_propose_change`. Those tools replace `query` and `execute`, which are no longer registered. The shared tools adapter keeps bearer checks, connection discovery, and the database-script wait.
 
 The MCP SDK establishes a transport session and sends tool results using server-sent events. Each SQL run gets its own short-lived DuckDB. See [FastAPI host](adr/0013-fastapi-hosts-the-api-and-mounts-mcp.md) and [MCP transport](adr/0016-stateless-mcp-posts.md).
 
@@ -32,7 +34,7 @@ The exact read returns the complete Nacos content and an authenticated, encrypte
 
 ```mermaid
 stateDiagram-v2
-    [*] --> WAIT_FOR_APPROVAL: execute accepts script
+    [*] --> WAIT_FOR_APPROVAL: database_propose_change accepts script
     WAIT_FOR_APPROVAL --> APPROVED: approve and SQL succeeds
     WAIT_FOR_APPROVAL --> FAILED: approve and execution fails
     WAIT_FOR_APPROVAL --> REJECTED: reject with reason
@@ -40,7 +42,7 @@ stateDiagram-v2
     WAIT_FOR_APPROVAL --> EXPIRED: timeout, call ends, token revoked, or restart
 ```
 
-`execute` records the submitted SQL, connection IDs, token ID, and whether any selected connection was marked production. The call waits up to 900 seconds on a per-script `threading.Event`. Approvals can accept a decision while the call waits. The catalog keeps the outcome, and the in-memory result registry hands the last statement's rows back to the waiting tool call when available. See [catalog locking](adr/0015-catalog-lock-and-approval-event.md) and the [wait registry](adr/0020-wait-registry-is-created-in-app.md).
+`database_propose_change` records the submitted SQL, connection IDs, token ID, and whether any selected connection was marked production. The call waits up to 900 seconds on a per-script `threading.Event`. Approvals can accept a decision while the call waits. The catalog keeps the outcome, and the in-memory result registry hands the last statement's rows back to the waiting tool call when available. See [catalog locking](adr/0015-catalog-lock-and-approval-event.md) and the [wait registry](adr/0020-wait-registry-is-created-in-app.md).
 
 ## Approvals
 

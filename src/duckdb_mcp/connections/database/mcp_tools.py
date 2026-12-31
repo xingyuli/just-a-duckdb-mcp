@@ -59,22 +59,7 @@ async def database_propose_change(
     return await submit_script(connection_ids, request.sql, prod_involved, token_id)
 
 
-async def query(sql: str, connection_ids: list[str], ctx: Context) -> dict:
-    """Run a database read immediately using the legacy arguments for database_read."""
-    require_token(ctx)
-    return read_sql(sql, connection_ids, "query")
-
-
-async def execute(sql: str, connection_ids: list[str], ctx: Context) -> dict:
-    """Submit a write script and wait for review using the legacy arguments."""
-    token_id = require_token(ctx)
-    prod_involved = validate_write_script(sql, connection_ids, "execute", "query")
-    return await submit_script(connection_ids, sql, prod_involved, token_id)
-
-
 def register_tools(server: MCPServer) -> None:
-    """Register dedicated tools and the legacy SQL compatibility names."""
+    """Register the database read and proposal tools."""
     server.add_tool(database_read, structured_output=True)
     server.add_tool(database_propose_change, structured_output=True)
-    server.add_tool(query)
-    server.add_tool(execute)

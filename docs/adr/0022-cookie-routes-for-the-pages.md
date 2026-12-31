@@ -10,4 +10,4 @@ The browser obtains a cookie through `POST /api/login`. The JSON routes for conn
 | Scripts | `GET /api/scripts`, `POST /api/scripts/{id}/approve`, `POST /api/scripts/{id}/reject`, `POST /api/scripts/{id}/ignore` |
 | Routes | `GET /api/routes` for registered paths and methods, plus `GET /openapi.json` for descriptions where available |
 
-The Connections page receives the password environment variable name. The Tokens page receives the token secret on creation and displays it once. The Scripts decision routes require a pending script, and Ignore also requires an open `execute` call.
+The Connections page receives the password environment variable name. The Tokens page receives the token secret on creation and displays it once. Database script decisions require a pending script, and Ignore also requires an open `database_propose_change` call.

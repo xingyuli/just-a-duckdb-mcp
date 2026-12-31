@@ -104,15 +104,22 @@ def _call_execute_tool(
     wait_registry: dict[str, threading.Event],
     wait_results: dict[str, dict],
 ) -> dict:
-    """Run the async ``execute`` MCP tool synchronously."""
+    """Run ``database_propose_change`` synchronously."""
     import duckdb_mcp.tools as tools_module
 
     tools_module.wait_registry = wait_registry
     tools_module.wait_results = wait_results
 
-    from duckdb_mcp.connections.database.mcp_tools import execute as execute_tool
+    from duckdb_mcp.connections.database.mcp_tools import (
+        DatabaseChangeRequest,
+        database_propose_change,
+    )
 
-    return asyncio.run(execute_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token)))
+    return asyncio.run(database_propose_change(
+        connection_ids=connection_ids,
+        request=DatabaseChangeRequest(sql=sql),
+        ctx=bearer_context(token),
+    ))
 
 
 # ---------------------------------------------------------------------------
@@ -426,7 +433,7 @@ class TestCallDrop:
     """When the execute connection drops, the script becomes EXPIRED."""
 
     def test_dropped_call_marks_script_expired(self):
-        """When the execute call is dropped before approval, the script becomes EXPIRED."""
+        """When the proposal call is dropped before approval, the script becomes EXPIRED."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog_and_token(db_path)

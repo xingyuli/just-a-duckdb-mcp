@@ -398,7 +398,7 @@ def create_api_router(
                 event.set()
             return {"state": "FAILED", "error": reason}
 
-        # Store the result rows for the waiting execute tool.
+        # Store the result rows for the waiting database_propose_change call.
         wait_results[script_id] = result
 
         catalog.update_script_state(
@@ -445,7 +445,7 @@ def create_api_router(
 
     @router.post("/scripts/{script_id}/ignore")
     async def ignore_script(script_id: str, request: Request):
-        """Ignore a waiting script. Only available while the execute call is open."""
+        """Ignore a waiting script. Only available while the proposal call is open."""
         _check_cookie(request)
 
         # Ignore is only available while the call is open (event still in registry).

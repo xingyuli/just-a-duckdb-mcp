@@ -118,8 +118,6 @@ To join allowed databases on the same connection, qualify each table with the sa
 
 The service waits up to 15 minutes for a decision. If the client times out or the script fails, check **Approvals** and read the affected rows before considering a retry. A later statement can fail after an earlier one has already run. See [approved script execution](docs/adr/0008-approved-script-runs-as-written.md).
 
-Existing MCP clients can still call `query` and `execute` with the legacy top-level `sql` and `connection_ids` arguments. They use the same MySQL connections and approval queue.
-
 <a name="enable-nacos-publishing"></a>
 <a name="read-and-replace-an-existing-nacos-config"></a>
 

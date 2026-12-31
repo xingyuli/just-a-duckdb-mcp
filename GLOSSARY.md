@@ -36,11 +36,11 @@ A statement that uses more than one allowed database of the same connection.
 _Avoid_: cross-database
 
 **Script**:
-The submitted SQL and named connections from one `execute` call, together with its outcome once decided.
+The submitted SQL and named connections from one `database_propose_change` call, together with its outcome once decided.
 _Avoid_: job, read
 
 **Read script**:
-The text of one `query` call: a single read statement. It runs immediately and is not stored.
+The text of one `database_read` call: a single read statement. It runs immediately and is not stored.
 _Avoid_: select, script
 
 **Read**:
@@ -48,7 +48,7 @@ A statement that reads data, metadata, or a query plan. `SELECT`, `SHOW`, `DESCR
 _Avoid_: query
 
 **Write script**:
-An `execute` submission containing at least one write statement and no admin statements. `TRUNCATE` and `INSERT … RETURNING` can be part of a write script.
+A `database_propose_change` submission containing at least one write statement and no admin statements. `TRUNCATE` and `INSERT … RETURNING` can be part of a write script.
 _Avoid_: migration
 
 **Nacos target**:

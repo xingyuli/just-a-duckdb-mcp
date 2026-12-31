@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
+from mcp.server.mcpserver.exceptions import ToolError
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
@@ -91,15 +92,22 @@ def _call_execute_tool(
     wait_registry: dict[str, threading.Event],
     wait_results: dict[str, dict],
 ) -> dict:
-    """Run the async ``execute`` MCP tool synchronously."""
+    """Run ``database_propose_change`` synchronously."""
     import duckdb_mcp.tools as tools_module
 
     tools_module.wait_registry = wait_registry
     tools_module.wait_results = wait_results
 
-    from duckdb_mcp.connections.database.mcp_tools import execute as execute_tool
+    from duckdb_mcp.connections.database.mcp_tools import (
+        DatabaseChangeRequest,
+        database_propose_change,
+    )
 
-    return asyncio.run(execute_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token)))
+    return asyncio.run(database_propose_change(
+        connection_ids=connection_ids,
+        request=DatabaseChangeRequest(sql=sql),
+        ctx=bearer_context(token),
+    ))
 
 
 def _create_test_connection(name: str = "test_conn", prod: bool = False) -> dict:
@@ -203,12 +211,12 @@ class TestStatementClassification:
 
 
 # ---------------------------------------------------------------------------
-# execute tool — validation
+# database_propose_change — validation
 # ---------------------------------------------------------------------------
 
 
 class TestExecuteValidation:
-    """The execute tool validates tokens and statements."""
+    """database_propose_change validates tokens and statements."""
 
     def test_invalid_token_raises(self):
         """A made-up bearer token raises ValueError."""
@@ -236,7 +244,7 @@ class TestExecuteValidation:
             wait_reg: dict[str, threading.Event] = {}
             wait_res: dict[str, dict] = {}
 
-            with pytest.raises(ValueError, match="only read statements"):
+            with pytest.raises(ToolError, match="only read statements"):
                 _call_execute_tool(
                     "SELECT 1", conn_ids, secret, wait_reg, wait_res
                 )
@@ -253,7 +261,7 @@ class TestExecuteValidation:
             wait_reg: dict[str, threading.Event] = {}
             wait_res: dict[str, dict] = {}
 
-            with pytest.raises(ValueError, match="admin statements"):
+            with pytest.raises(ToolError, match="admin statements"):
                 _call_execute_tool(
                     "PRAGMA version; INSERT INTO t VALUES (1)",
                     conn_ids,
@@ -274,7 +282,7 @@ class TestExecuteValidation:
             wait_reg: dict[str, threading.Event] = {}
             wait_res: dict[str, dict] = {}
 
-            with pytest.raises(ValueError, match="No SQL statements"):
+            with pytest.raises(ToolError, match="No SQL statements"):
                 _call_execute_tool("", conn_ids, secret, wait_reg, wait_res)
 
     def test_nonexistent_connection_raises(self):
@@ -286,7 +294,7 @@ class TestExecuteValidation:
             wait_reg: dict[str, threading.Event] = {}
             wait_res: dict[str, dict] = {}
 
-            with pytest.raises(ValueError, match="not found"):
+            with pytest.raises(ToolError, match="not found"):
                 _call_execute_tool(
                     "INSERT INTO test_conn.testdb.t VALUES (1)",
                     ["nonexistent-id"],
@@ -861,10 +869,10 @@ class TestExecuteFail:
 
 
 class TestConcurrentQueryAndExecute:
-    """While an execute call is open, a query still runs."""
+    """While a proposal call is open, a read still runs."""
 
     def test_query_runs_while_execute_is_open(self):
-        """A query tool call succeeds while an execute is waiting."""
+        """database_read succeeds while a proposal is waiting."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog_and_token(db_path)

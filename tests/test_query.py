@@ -8,6 +8,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 from duckdb_mcp import catalog
 from duckdb_mcp.connections.database.sql import (
@@ -35,10 +36,14 @@ def _setup_catalog(db_path: str) -> str:
 
 
 def _call_query_tool(sql: str, connection_ids: list[str], token: str) -> dict:
-    """Run the async ``query`` MCP tool synchronously."""
-    from duckdb_mcp.connections.database.mcp_tools import query as query_tool
+    """Run ``database_read`` synchronously."""
+    from duckdb_mcp.connections.database.mcp_tools import DatabaseReadRequest, database_read
 
-    return asyncio.run(query_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token)))
+    return asyncio.run(database_read(
+        connection_ids=connection_ids,
+        request=DatabaseReadRequest(sql=sql),
+        ctx=bearer_context(token),
+    ))
 
 
 # ---------------------------------------------------------------------------
@@ -182,12 +187,12 @@ class TestRunModule:
 
 
 # ---------------------------------------------------------------------------
-# MCP query tool — token validation
+# database_read — token validation
 # ---------------------------------------------------------------------------
 
 
 class TestMCPQueryTokenValidation:
-    """The MCP query tool rejects invalid or revoked tokens."""
+    """database_read rejects invalid or revoked tokens."""
 
     def test_invalid_token_raises(self):
         """A made-up bearer token raises ValueError."""
@@ -220,22 +225,22 @@ class TestMCPQueryTokenValidation:
                 _call_query_tool("SELECT 1", [], secrets.token_urlsafe(32))
 
     def test_nonexistent_connection_raises(self):
-        """A non-existent connection_id raises ValueError."""
+        """A non-existent connection_id raises ToolError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog(db_path)
 
-            with pytest.raises(ValueError, match="not found"):
+            with pytest.raises(ToolError, match="not found"):
                 _call_query_tool("SELECT 1", ["nonexistent-id"], secret)
 
     def test_valid_token_allows_query(self):
-        """A valid token allows a query to run successfully."""
+        """A valid token allows a read to run successfully."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = _setup_catalog(db_path)
 
             # #7 — empty connection_ids is now rejected.
-            with pytest.raises(ValueError, match="At least one connection_id"):
+            with pytest.raises(ToolError, match="At least one connection_id"):
                 _call_query_tool("SELECT 42 AS n", [], secret)
 
 

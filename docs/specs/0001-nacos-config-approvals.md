@@ -219,7 +219,7 @@ Require an authentication denial on an unauthenticated GET to the v3 Console con
 
 1. Verify stock Nacos CAS publishing on the official build and storage backend before enabling publishing. Use a disposable namespace to check successful publishes, digest conflicts, missing and recreated records, write permissions, metadata preservation, and error responses.
 2. Add typed connection loading and namespace selection to the catalog and Web UI. Map existing MySQL connections to `database` with engine `mysql` at the MCP boundary and retain their IDs, names, allowed databases, and default schemas.
-3. Create and register the database and Nacos packages. Move the existing SQL paths into the database package and publish both packages' individual MCP tool schemas. Keep the legacy `query` and `execute` names and argument shapes as compatibility entry points during migration.
+3. Create and register the database and Nacos packages. Move the existing SQL paths into the database package and publish both packages' individual MCP tool schemas. `database_read` and `database_propose_change` replace `query` and `execute`.
 4. Add the shared queue and Nacos proposal details, guarded approval claim, final read, stock CAS publish, and terminal outcomes. The MySQL path continues to execute the submitted SQL as written and return its existing result states. See [SQL execution semantics](../adr/0008-approved-script-runs-as-written.md).
 5. Update the [Nacos connection guide](../nacos.md), the README, and the companion skills for the released tools. Keep the common workflow in `use-duckdb-mcp` and the argument definitions in the advertised schemas. Verify the following cases in a disposable Nacos namespace and with the existing MySQL tests.
 

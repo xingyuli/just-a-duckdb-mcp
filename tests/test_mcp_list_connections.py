@@ -236,8 +236,6 @@ class TestMCPListConnectionsAuth:
                 del headers["Authorization"]
                 calls = [
                     ("list_connections", {}),
-                    ("query", {"sql": "SELECT 1", "connection_ids": []}),
-                    ("execute", {"sql": "UPDATE example SET value = 1", "connection_ids": []}),
                     ("database_read", {"request": {"sql": "SELECT 1"}, "connection_ids": ["saved"]}),
                     ("database_propose_change", {
                         "request": {"sql": "UPDATE example SET value = 1"},
@@ -268,8 +266,8 @@ class TestMCPListConnectionsAuth:
                 assert {tool["name"] for tool in tools} == {name for name, _ in calls}
                 assert all("token" not in tool["inputSchema"]["properties"] for tool in tools)
                 by_name = {tool["name"]: tool for tool in tools}
-                for name in ("query", "execute"):
-                    assert set(by_name[name]["inputSchema"]["required"]) == {"connection_ids", "sql"}
+                assert "query" not in by_name
+                assert "execute" not in by_name
                 assert "immediately" in by_name["database_read"]["description"]
                 assert "wait for human review" in by_name["database_propose_change"]["description"]
                 schemas = [

@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 from duckdb_mcp import catalog
 from mcp_test_support import bearer_context
@@ -47,10 +48,14 @@ def _setup_catalog_with_connections(db_path: str) -> tuple[str, dict, dict]:
 
 
 def _call_query_tool(sql: str, connection_ids: list[str], token: str) -> dict:
-    """Run the async ``query`` MCP tool synchronously."""
-    from duckdb_mcp.connections.database.mcp_tools import query as query_tool
+    """Run ``database_read`` synchronously."""
+    from duckdb_mcp.connections.database.mcp_tools import DatabaseReadRequest, database_read
 
-    return asyncio.run(query_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token)))
+    return asyncio.run(database_read(
+        connection_ids=connection_ids,
+        request=DatabaseReadRequest(sql=sql),
+        ctx=bearer_context(token),
+    ))
 
 
 def _count_catalog_rows(db_path: str) -> dict:
@@ -79,7 +84,7 @@ class TestMultiStatementRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="single SQL statement"):
+            with pytest.raises(ToolError, match="single SQL statement"):
                 _call_query_tool(
                     "SELECT 1; SELECT 2", [conn_a["id"]], secret
                 )
@@ -94,7 +99,7 @@ class TestMultiStatementRefusal:
 
 
 class TestAdminStatementRefusal:
-    """Admin statements are rejected in the query tool."""
+    """Admin statements are rejected in database_read."""
 
     def test_attach_refused(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -102,7 +107,7 @@ class TestAdminStatementRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="Admin statements"):
+            with pytest.raises(ToolError, match="Admin statements"):
                 _call_query_tool(
                     "ATTACH ':memory:' AS x", [conn_a["id"]], secret
                 )
@@ -116,7 +121,7 @@ class TestAdminStatementRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="Admin statements"):
+            with pytest.raises(ToolError, match="Admin statements"):
                 _call_query_tool("DETACH x", [conn_a["id"]], secret)
 
             after = _count_catalog_rows(db_path)
@@ -128,7 +133,7 @@ class TestAdminStatementRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="Admin statements"):
+            with pytest.raises(ToolError, match="Admin statements"):
                 _call_query_tool("SET threads = 1", [conn_a["id"]], secret)
 
             after = _count_catalog_rows(db_path)
@@ -140,7 +145,7 @@ class TestAdminStatementRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="Admin statements"):
+            with pytest.raises(ToolError, match="Admin statements"):
                 _call_query_tool("PRAGMA version", [conn_a["id"]], secret)
 
             after = _count_catalog_rows(db_path)
@@ -152,7 +157,7 @@ class TestAdminStatementRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="Admin statements"):
+            with pytest.raises(ToolError, match="Admin statements"):
                 _call_query_tool(
                     "CREATE SECRET x (TYPE mysql)", [conn_a["id"]], secret
                 )
@@ -175,7 +180,7 @@ class TestMysqlFunctionRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="mysql_query"):
+            with pytest.raises(ToolError, match="mysql_query"):
                 _call_query_tool(
                     "SELECT mysql_query('db', 'SELECT 1')",
                     [conn_a["id"]],
@@ -192,7 +197,7 @@ class TestMysqlFunctionRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="mysql_query"):
+            with pytest.raises(ToolError, match="mysql_query"):
                 _call_query_tool("-- mysql_query", [conn_a["id"]], secret)
 
             after = _count_catalog_rows(db_path)
@@ -230,7 +235,7 @@ class TestMysqlFunctionRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="mysql_execute"):
+            with pytest.raises(ToolError, match="mysql_execute"):
                 _call_query_tool(
                     "SELECT mysql_execute('db', 'INSERT INTO t VALUES (1)')",
                     [conn_a["id"]],
@@ -255,7 +260,7 @@ class TestConnectionNameVerification:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="At least one connection_id"):
+            with pytest.raises(ToolError, match="At least one connection_id"):
                 _call_query_tool("SELECT 1", [], secret)
 
             after = _count_catalog_rows(db_path)
@@ -268,7 +273,7 @@ class TestConnectionNameVerification:
             secret, conn_a, conn_b = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="Connection names in SQL must match"):
+            with pytest.raises(ToolError, match="Connection names in SQL must match"):
                 _call_query_tool(
                     "SELECT * FROM srv2.otherdb.mytable",
                     [conn_a["id"]],
@@ -285,7 +290,7 @@ class TestConnectionNameVerification:
             secret, conn_a, conn_b = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="Connection names in SQL must match"):
+            with pytest.raises(ToolError, match="Connection names in SQL must match"):
                 _call_query_tool(
                     "SELECT * FROM srv1.mydb.t1 JOIN srv2.otherdb.t2 ON t1.id = t2.id",
                     [conn_a["id"]],
@@ -302,7 +307,7 @@ class TestConnectionNameVerification:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="Connection names in SQL must match"):
+            with pytest.raises(ToolError, match="Connection names in SQL must match"):
                 _call_query_tool(
                     "SELECT * FROM items",
                     [conn_a["id"]],

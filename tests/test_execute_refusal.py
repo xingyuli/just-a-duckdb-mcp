@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 from duckdb_mcp import catalog
 from mcp_test_support import bearer_context
@@ -95,7 +96,7 @@ def _call_execute_tool(
     wait_registry: dict[str, threading.Event] | None = None,
     wait_results: dict[str, dict] | None = None,
 ) -> dict:
-    """Run the async ``execute`` MCP tool synchronously."""
+    """Run ``database_propose_change`` synchronously."""
     import duckdb_mcp.tools as tools_module
 
     if wait_registry is None:
@@ -106,11 +107,16 @@ def _call_execute_tool(
     tools_module.wait_registry = wait_registry
     tools_module.wait_results = wait_results
 
-    from duckdb_mcp.connections.database.mcp_tools import execute as execute_tool
-
-    return asyncio.run(
-        execute_tool(sql=sql, connection_ids=connection_ids, ctx=bearer_context(token))
+    from duckdb_mcp.connections.database.mcp_tools import (
+        DatabaseChangeRequest,
+        database_propose_change,
     )
+
+    return asyncio.run(database_propose_change(
+        connection_ids=connection_ids,
+        request=DatabaseChangeRequest(sql=sql),
+        ctx=bearer_context(token),
+    ))
 
 
 def _count_catalog_rows(db_path: str) -> dict:
@@ -146,7 +152,7 @@ class TestPureReadRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="only read statements"):
+            with pytest.raises(ToolError, match="only read statements"):
                 _call_execute_tool(
                     sql,
                     [conn_a["id"]],
@@ -171,7 +177,7 @@ class TestAdminStatementRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="admin statements"):
+            with pytest.raises(ToolError, match="admin statements"):
                 _call_execute_tool(
                     "ATTACH ':memory:' AS x; INSERT INTO srv1.mydb.t VALUES (1)",
                     [conn_a["id"]],
@@ -187,7 +193,7 @@ class TestAdminStatementRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="admin statements"):
+            with pytest.raises(ToolError, match="admin statements"):
                 _call_execute_tool(
                     "SET threads = 1; INSERT INTO srv1.mydb.t VALUES (1)",
                     [conn_a["id"]],
@@ -203,7 +209,7 @@ class TestAdminStatementRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="admin statements"):
+            with pytest.raises(ToolError, match="admin statements"):
                 _call_execute_tool(
                     "CREATE SECRET x (TYPE mysql); INSERT INTO srv1.mydb.t VALUES (1)",
                     [conn_a["id"]],
@@ -232,7 +238,7 @@ class TestMysqlFunctionRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="mysql_query"):
+            with pytest.raises(ToolError, match="mysql_query"):
                 _call_execute_tool(
                     "INSERT INTO srv1.mydb.t VALUES (1); SELECT mysql_query('db', 'SELECT 1')",
                     [conn_a["id"]],
@@ -248,7 +254,7 @@ class TestMysqlFunctionRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="mysql_execute"):
+            with pytest.raises(ToolError, match="mysql_execute"):
                 _call_execute_tool(
                     "INSERT INTO srv1.mydb.t VALUES (1); SELECT mysql_execute('db', 'INSERT INTO t VALUES (1)')",
                     [conn_a["id"]],
@@ -265,7 +271,7 @@ class TestMysqlFunctionRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="mysql_query"):
+            with pytest.raises(ToolError, match="mysql_query"):
                 _call_execute_tool(
                     "INSERT INTO srv1.mydb.t VALUES (1); -- mysql_query",
                     [conn_a["id"]],
@@ -290,7 +296,7 @@ class TestEmptyConnectionIdsRefusal:
             secret, conn_a, _ = _setup_catalog_with_connections(db_path)
             before = _count_catalog_rows(db_path)
 
-            with pytest.raises(ValueError, match="At least one connection_id"):
+            with pytest.raises(ToolError, match="At least one connection_id"):
                 _call_execute_tool(
                     "INSERT INTO srv1.mydb.t VALUES (1)",
                     [],
@@ -321,7 +327,7 @@ class TestConnectionNameMismatchRefusal:
             before = _count_catalog_rows(db_path)
 
             with pytest.raises(
-                ValueError, match="Connection names in SQL must match"
+                ToolError, match="Connection names in SQL must match"
             ):
                 # Must include a write to pass the pure-read check.
                 _call_execute_tool(
@@ -341,7 +347,7 @@ class TestConnectionNameMismatchRefusal:
             before = _count_catalog_rows(db_path)
 
             with pytest.raises(
-                ValueError, match="Connection names in SQL must match"
+                ToolError, match="Connection names in SQL must match"
             ):
                 _call_execute_tool(
                     "INSERT INTO srv1.mydb.t1 VALUES (1); SELECT * FROM srv1.mydb.t1 JOIN srv2.otherdb.t2 ON t1.id = t2.id",
@@ -368,7 +374,7 @@ class TestAllReadOnlyRefusal:
             before = _count_catalog_rows(db_path)
 
             with pytest.raises(
-                ValueError, match="All connections are read-only"
+                ToolError, match="All connections are read-only"
             ):
                 _call_execute_tool(
                     "INSERT INTO srv_ro1.mydb.t VALUES (1)",
@@ -449,7 +455,7 @@ class TestNotAllReadOnlySucceeds:
             t = threading.Thread(target=do_execute)
             t.start()
 
-            # Give the execute tool time to create the script.
+            # Give the proposal tool time to create the script.
             time.sleep(0.3)
 
             # Verify a script was stored.
