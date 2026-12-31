@@ -409,6 +409,7 @@ const columns: DataTableColumns<Approval> = [
             <div class="review-body" tabindex="0" role="region" aria-label="Approval details">
               <template v-if="selectedNacos">
                 <dl class="nacos-target">
+                  <div><dt>Proposal ID</dt><dd><code>{{ selectedNacos.id }}</code></dd></div>
                   <div>
                     <dt>Connection</dt>
                     <dd>{{ selectedNacos.connection_name }} <code>{{ selectedNacos.connection_id }}</code></dd>
@@ -420,13 +421,13 @@ const columns: DataTableColumns<Approval> = [
                   <div><dt>Group</dt><dd><code>{{ selectedNacos.group }}</code></dd></div>
                   <div><dt>Data ID</dt><dd><code>{{ selectedNacos.data_id }}</code></dd></div>
                   <div><dt>Submitting token</dt><dd><code>{{ selectedNacos.token_id }}</code></dd></div>
+                  <div>
+                    <dt>Review deadline</dt>
+                    <dd><time :datetime="selectedNacos.deadline_at">{{ formatTime(selectedNacos.deadline_at) }}</time></dd>
+                  </div>
                   <div v-if="selectedNacos.completed_at">
                     <dt>Completed</dt>
                     <dd><time :datetime="selectedNacos.completed_at">{{ formatTime(selectedNacos.completed_at) }}</time></dd>
-                  </div>
-                  <div v-else-if="waitingForApproval">
-                    <dt>Review deadline</dt>
-                    <dd><time :datetime="selectedNacos.deadline_at">{{ formatTime(selectedNacos.deadline_at) }}</time></dd>
                   </div>
                 </dl>
                 <NAlert v-if="selectedNacos.reason" :type="selectedNacos.state === 'FAILED' ? 'error' : 'default'">
