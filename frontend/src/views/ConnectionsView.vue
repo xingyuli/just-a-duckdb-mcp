@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from "vue";
+import { computed, h, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import {
   NButton,
@@ -66,6 +66,12 @@ const message = useMessage();
 const connections = ref<Connection[]>([]);
 const loading = ref(false);
 const savingId = ref<string | null>(null);
+const narrowViewport = window.matchMedia("(max-width: 600px)");
+const narrowTable = ref(narrowViewport.matches);
+
+function updateTableLayout({ matches }: MediaQueryListEvent) {
+  narrowTable.value = matches;
+}
 
 const showModal = ref(false);
 const saving = ref(false);
@@ -188,7 +194,11 @@ async function loadConnections() {
   }
 }
 
-onMounted(loadConnections);
+onMounted(() => {
+  narrowViewport.addEventListener("change", updateTableLayout);
+  void loadConnections();
+});
+onUnmounted(() => narrowViewport.removeEventListener("change", updateTableLayout));
 
 function openCreate() {
   editingId.value = null;
@@ -529,6 +539,16 @@ async function setRowDefault(conn: DatabaseConnection, name: string) {
   }
 }
 
+function connectionAddress(connection: Connection): string {
+  if (connection.connection_type === "nacos") return connection.endpoint;
+
+  const { host, port } = connection;
+  if (!host || port === null) return host;
+
+  const addressHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return `${addressHost}:${port}`;
+}
+
 const columns = computed<DataTableColumns<Connection>>(() => [
   { title: "Name", key: "name", width: 180, ellipsis: { tooltip: true } },
   {
@@ -538,13 +558,12 @@ const columns = computed<DataTableColumns<Connection>>(() => [
     render: (row) => row.connection_type === "nacos" ? "Nacos" : "MySQL",
   },
   {
-    title: "Host / endpoint",
-    key: "host",
-    width: 260,
-    ellipsis: { tooltip: true },
-    render: (row) => row.connection_type === "nacos" ? row.endpoint : row.host,
+    title: "Address",
+    key: "address",
+    width: narrowTable.value ? 220 : 340,
+    className: "connection-address",
+    render: connectionAddress,
   },
-  { title: "Port", key: "port", width: 80 },
   { title: "Username", key: "username", width: 150, ellipsis: { tooltip: true } },
   {
     title: "Password env",
@@ -626,7 +645,7 @@ const columns = computed<DataTableColumns<Connection>>(() => [
     title: "",
     key: "actions",
     width: 150,
-    fixed: "right",
+    fixed: narrowTable.value ? undefined : "right",
     render: (row) =>
       h(NSpace, { size: "small", wrap: false }, () => [
         h(NButton, { size: "small", onClick: () => openEdit(row) }, () => "Edit"),
@@ -707,7 +726,7 @@ async function handleTestForRow(conn: Connection) {
 
 <template>
   <NLayout>
-    <NLayoutContent style="padding: 16px 24px">
+    <NLayoutContent class="connections-content">
       <NCard title="Connections">
         <template #header-extra>
           <NButton type="primary" @click="openCreate">New connection</NButton>
@@ -884,3 +903,13 @@ async function handleTestForRow(conn: Connection) {
     </NLayoutContent>
   </NLayout>
 </template>
+
+<style scoped>
+.connections-content {
+  padding: 16px clamp(12px, 3vw, 24px);
+}
+
+:deep(.connection-address) {
+  overflow-wrap: anywhere;
+}
+</style>
