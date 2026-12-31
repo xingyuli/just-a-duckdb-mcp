@@ -304,7 +304,11 @@ async def publish_config(
                     form[field] = value
             request = client.build_request("POST", _CONFIG_ROUTE, data=form, headers={"casMd5": baseline.content_digest})
             attempted = True
-            return _publish_response(await client.send(request))
+            try:
+                response = await client.send(request)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                return "FAILED", "PUBLISH_NOT_SENT"
+            return _publish_response(response)
     except ConfigMissing:
         return "STALE", "CONFIG_MISSING"
     except PublishUnavailable:

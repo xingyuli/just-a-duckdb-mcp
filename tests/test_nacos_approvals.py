@@ -455,7 +455,6 @@ def test_publish_confirmation_and_stock_races(service, console, caplog, race):
     (httpx.Response(403), "FAILED", "PUBLISH_REJECTED"),
     (httpx.Response(400, json={"code": 10000}), "FAILED", "PUBLISH_REJECTED"),
     (httpx.Response(400, json={"code": 20002}), "FAILED", "PUBLISH_REJECTED"),
-    (httpx.ReadError("reply lost"), "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"),
     (httpx.Response(502, text="upstream error"), "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"),
     (httpx.Response(200, json={"code": 0, "data": 1}), "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"),
     (httpx.Response(307, headers={"Location": "/console/v3/console/cs/config"}), "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"),
@@ -468,6 +467,43 @@ def test_publish_result_is_persisted_after_one_attempt(service, console, respons
             "proposal_id": proposal["id"], "state": state, "reason": reason,
         })
     assert console.publishes == [{**_CONSOLE_TARGET, **_METADATA, "content": _REPLACEMENT}]
+
+
+@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout])
+def test_publish_failure_before_send_is_persisted(service, console, monkeypatch, error_type):
+    web, headers, connection, _ = service
+    handle_request = httpx.MockTransport.handle_async_request
+    attempts = 0
+
+    async def fail_before_send(transport, request):
+        nonlocal attempts
+        if request.method == "POST" and str(request.url) == f"{_ENDPOINT}/v3/console/cs/config":
+            attempts += 1
+            raise error_type("Publish could not be sent")
+        return await handle_request(transport, request)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", fail_before_send)
+    with _pending(web, headers, connection) as (proposal, waiting):
+        _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
+            "proposal_id": proposal["id"], "state": "FAILED", "reason": "PUBLISH_NOT_SENT",
+        })
+
+    assert attempts == 1
+    assert console.publishes == []
+    assert _read(web, headers, connection["id"])["content"] == _CONTENT
+
+
+def test_lost_publish_response_leaves_committed_write_unknown(service, console):
+    web, headers, connection, _ = service
+    console.race = "same-digest-replacement"
+    console.publish_result = httpx.ReadError("Publish response lost after the write")
+    with _pending(web, headers, connection) as (proposal, waiting):
+        _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
+            "proposal_id": proposal["id"], "state": "OUTCOME_UNKNOWN", "reason": "PUBLISH_UNCONFIRMED",
+        })
+
+    assert console.publishes == [{**_CONSOLE_TARGET, **_METADATA, "content": _REPLACEMENT}]
+    assert _read(web, headers, connection["id"])["content"] == _REPLACEMENT
 
 
 @pytest.mark.parametrize("disconnect", [False, True])

@@ -235,6 +235,7 @@ const nacosReasons: Record<string, string> = {
   CONFIG_MISSING: "The final read found that the config was missing.",
   BASELINE_MISMATCH: "The Nacos config no longer matches the reviewed baseline.",
   READ_FAILED: "The final read could not be completed or validated.",
+  PUBLISH_NOT_SENT: "No connection was available to send the publish request.",
   PUBLISH_REJECTED: "Nacos rejected the publish request.",
   PUBLISH_UNCONFIRMED: "The service could not confirm the result. Check the current config and Nacos history.",
 };
