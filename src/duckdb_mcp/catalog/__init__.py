@@ -61,6 +61,25 @@ def execute(sql: str, params: list | None = None) -> duckdb.DuckDBPyRelation:
         return _conn.execute(sql, params or [])
 
 
+def transaction(fn):
+    """Run *fn* in one catalog transaction while holding the catalog lock.
+
+    *fn* receives the DuckDB connection. It must use that connection and
+    must not take the catalog lock. The transaction commits when *fn*
+    returns and rolls back when *fn* raises.
+    """
+    with _lock:
+        db = get_connection()
+        db.execute("BEGIN TRANSACTION")
+        try:
+            result = fn(db)
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+        return result
+
+
 def _column_exists(
     table: str, column: str, *, db: duckdb.DuckDBPyConnection | None = None
 ) -> bool:

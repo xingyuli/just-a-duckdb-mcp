@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from duckdb_mcp import catalog, tools
 from duckdb_mcp.api import create_api_router
-from duckdb_mcp.catalog import nacos_proposals
+from duckdb_mcp.catalog import module_rows, nacos_proposals
 from duckdb_mcp.connections.database import mcp_tools as database_tools
 from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.database.sql import execute_approved_script
@@ -85,6 +85,8 @@ def main(argv: list[str] | None = None) -> None:
     catalog.ensure_scripts_table()
     catalog.expire_all_waiting_scripts()
     nacos_proposals.initialize()
+    # The copy sees rows after waiting-script expiry and Nacos restart recovery.
+    module_rows.migrate_open_catalog()
 
     # --- In-memory state -------------------------------------------------------
     # The wait registry maps script ids -> threading.Event for approval flow.
