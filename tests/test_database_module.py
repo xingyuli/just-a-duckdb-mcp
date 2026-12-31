@@ -16,6 +16,7 @@ from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.database import sql as database_sql
 from duckdb_mcp.connections.database.mcp_tools import DatabaseReadRequest, database_read
 from duckdb_mcp.connections.nacos import client as nacos_client
+from duckdb_mcp.connections.nacos import settings as nacos_settings
 from duckdb_mcp.tools import list_connections
 from mcp_test_support import bearer_context
 from test_mcp_list_connections import _mcp_session, _rpc
@@ -319,7 +320,8 @@ def test_delete_removes_the_module_and_wide_rows(tmp_path):
     assert created.json()["connection_type"] == "mysql"
     assert _module_settings(connection_id)[:2] == ("billing", "database")
 
-    nacos = catalog.save_nacos_connection(
+    module_rows.migrate_nacos_connections()
+    nacos = nacos_settings.save_settings(
         "nacos_main",
         endpoint="https://nacos.example.test/console",
         username="reader",
@@ -332,8 +334,6 @@ def test_delete_removes_the_module_and_wide_rows(tmp_path):
     bare.include_router(create_api_router("fixture", set()), prefix="/api")
     assert TestClient(bare).delete(f"/api/connections/{connection_id}").status_code == 401
     assert client.delete("/api/connections/missing").status_code == 404
-    refused = client.delete(f"/api/connections/{nacos['id']}")
-    assert refused.status_code == 400
     assert catalog.get_connection_by_id(nacos["id"])["name"] == "nacos_main"
 
     deleted = client.delete(f"/api/connections/{connection_id}")
@@ -351,7 +351,7 @@ def test_delete_removes_the_module_and_wide_rows(tmp_path):
 
 
 def test_nacos_connection_still_saves_lists_and_reads(tmp_path, monkeypatch):
-    """Nacos create, list, and config read stay on the wide-table path."""
+    """The app registers the Nacos module alongside the database module."""
     console = ConsoleFixture()
     monkeypatch.setenv("UI_PASSWORD", "fixture")
     monkeypatch.setenv(_SETTINGS["password_env"], _PASSWORD)
@@ -377,7 +377,7 @@ def test_nacos_connection_still_saves_lists_and_reads(tmp_path, monkeypatch):
             assert catalog.execute(
                 "SELECT COUNT(*) FROM duckdb_mcp.nacos_connections WHERE connection_id = ?",
                 [saved["id"]],
-            ).fetchone() == (0,)
+            ).fetchone() == (1,)
 
             token = catalog.create_token("nacos-reader")
             headers = _mcp_session(web, token["secret"])

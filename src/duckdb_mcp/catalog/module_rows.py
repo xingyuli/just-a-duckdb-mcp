@@ -13,6 +13,7 @@ MODULE_CONNECTIONS = "duckdb_mcp.module_connections"
 
 _MARKERS = "duckdb_mcp.migration_markers"
 COPY_MARKER = "copy_connections_and_proposals"
+_NACOS_CONNECTIONS_MARKER = "serve_nacos_connections"
 
 
 def migrate_open_catalog() -> None:
@@ -33,6 +34,21 @@ def _copy_once(db) -> None:
     _copy_scripts(db)
     _copy_nacos_proposals(db)
     db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [COPY_MARKER])
+
+
+def migrate_nacos_connections() -> None:
+    """Bring the Nacos module rows up to date before they become authoritative."""
+    def refresh(db):
+        if _marker_recorded(db, _NACOS_CONNECTIONS_MARKER):
+            return
+        # Between the initial copy and this switch, Nacos saves only wrote the
+        # wide row. Recopy those settings without touching namespace selections.
+        db.execute("DELETE FROM duckdb_mcp.nacos_connections")
+        db.execute(f"DELETE FROM {MODULE_CONNECTIONS} WHERE connection_type = 'nacos'")
+        _copy_nacos_connections(db)
+        db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [_NACOS_CONNECTIONS_MARKER])
+
+    catalog.transaction(refresh)
 
 
 def _ensure_module_tables(db) -> None:
@@ -111,10 +127,9 @@ def _ensure_module_tables(db) -> None:
     )
 
 
-def _marker_recorded(db) -> bool:
+def _marker_recorded(db, marker: str = COPY_MARKER) -> bool:
     return db.execute(
-        f"SELECT 1 FROM {_MARKERS} WHERE name = ?",
-        [COPY_MARKER],
+        f"SELECT 1 FROM {_MARKERS} WHERE name = ?", [marker],
     ).fetchone() is not None
 
 
@@ -146,6 +161,10 @@ def _copy_connections(db) -> None:
         "FROM duckdb_mcp.connections "
         "WHERE connection_type IN ('mysql', 'database')"
     )
+    _copy_nacos_connections(db)
+
+
+def _copy_nacos_connections(db) -> None:
     db.execute(
         f"INSERT INTO {MODULE_CONNECTIONS} ("
         "  id, name, connection_type, username, password_env, readonly, prod, created_at"

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from duckdb_mcp import catalog
+from duckdb_mcp.catalog import module_rows
 
 _COLUMNS = (
     "id", "connection_id", "connection_name", "namespace_id", "namespace_name",
@@ -74,9 +75,10 @@ def open_review(
             )
             SELECT ?, c.id, c.name, n.namespace_id, n.namespace_name, ?, ?, ?, c.prod,
                    now() + INTERVAL 1 SECOND * ?
-            FROM duckdb_mcp.connections c
+            FROM {module_rows.MODULE_CONNECTIONS} c
+            JOIN duckdb_mcp.nacos_connections e ON e.connection_id = c.id
             JOIN duckdb_mcp.nacos_namespace_selections n ON n.connection_id = c.id
-            WHERE c.id = ? AND c.connection_type = 'nacos' AND c.endpoint_revision = ?
+            WHERE c.id = ? AND c.connection_type = 'nacos' AND e.endpoint_revision = ?
               AND NOT c.readonly AND n.namespace_id = ? AND n.selection_id = ?
             RETURNING id
         """, [
@@ -115,6 +117,21 @@ def finish_waiting(proposal_id: str, state: str, reason: str | None = None) -> d
     return dict(zip(_COLUMNS, row)) if row is not None else None
 
 
+def invalidate_waiting(db, connection_id: str, *, all_namespaces: bool) -> None:
+    """Fail waiting proposals whose binding changed in the settings transaction."""
+    if not catalog._table_exists(db, "nacos_proposals"):
+        return
+    db.execute(f"""
+        UPDATE {_TABLE} AS p
+        SET state = 'FAILED', reason = 'TARGET_CHANGED', completed_at = now()
+        WHERE p.connection_id = ? AND p.state = 'WAIT_FOR_APPROVAL'
+          AND p.deadline_at > now() AND (? OR NOT EXISTS (
+              SELECT 1 FROM duckdb_mcp.nacos_namespace_selections n
+              WHERE n.connection_id = p.connection_id AND n.namespace_id = p.namespace_id
+          ))
+    """, [connection_id, all_namespaces])
+
+
 def claim(
     proposal_id: str, *, endpoint: str | None, endpoint_revision: str | None,
     selection_id: str | None,
@@ -135,11 +152,12 @@ def claim(
             return proposal, None
 
         valid_token = row[-1]
-        credentials = db.execute("""
-            SELECT c.username, c.password_env FROM duckdb_mcp.connections c
+        credentials = db.execute(f"""
+            SELECT c.username, c.password_env FROM {module_rows.MODULE_CONNECTIONS} c
+            JOIN duckdb_mcp.nacos_connections e ON e.connection_id = c.id
             JOIN duckdb_mcp.nacos_namespace_selections n ON n.connection_id = c.id
             WHERE c.id = ? AND c.connection_type = 'nacos' AND NOT c.readonly
-              AND c.endpoint = ? AND c.endpoint_revision = ?
+              AND e.endpoint = ? AND e.endpoint_revision = ?
               AND n.namespace_id = ? AND n.selection_id = ?
         """, [
             proposal["connection_id"], endpoint, endpoint_revision, proposal["namespace_id"], selection_id,

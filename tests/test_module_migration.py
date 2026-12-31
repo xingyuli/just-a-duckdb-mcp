@@ -562,28 +562,24 @@ def test_fresh_catalog_and_later_saves_stay_on_the_old_tables(tmp_path):
         prod=True,
     )
     catalog.create_script([database["id"]], "SELECT 1", True, None)
-    nacos = catalog.save_nacos_connection(
-        "nacos_main",
-        endpoint="https://nacos.example.test/console",
-        username="reader",
-        password_env="NACOS_PASSWORD",
-        readonly=False,
-        prod=False,
-        namespaces={"public": "Public"},
+    catalog.execute(
+        "INSERT INTO duckdb_mcp.connections "
+        "(id, name, connection_type, endpoint, endpoint_revision, username, password_env) "
+        "VALUES ('nacos-after', 'nacos_main', 'nacos', 'https://nacos.example.test/console', "
+        "'rev-after', 'reader', 'NACOS_PASSWORD')"
+    )
+    catalog.execute(
+        "INSERT INTO duckdb_mcp.nacos_namespace_selections VALUES ('nacos-after', 'public', 'Public', 'sel-after')"
     )
     token = catalog.create_token("writer")
-    selection = nacos["allowed_namespaces"][0]
-    assert nacos_proposals.open_review(
-        "prop-after",
-        connection_id=nacos["id"],
-        endpoint_revision=nacos["endpoint_revision"],
-        namespace_id=selection["namespace_id"],
-        selection_id=selection["selection_id"],
-        group="DEFAULT_GROUP",
-        data_id="application.yaml",
-        token_id=token["id"],
-        wait_seconds=30,
-    ) is None
+    catalog.execute(
+        "INSERT INTO duckdb_mcp.nacos_proposals "
+        '(id, connection_id, connection_name, namespace_id, namespace_name, "group", data_id, '
+        "token_id, prod_involved, deadline_at) "
+        "VALUES ('prop-after', 'nacos-after', 'nacos_main', 'public', 'Public', 'DEFAULT_GROUP', "
+        "'application.yaml', ?, false, now() + INTERVAL 30 SECOND)",
+        [token["id"]],
+    )
 
     module_rows.migrate_open_catalog()
     assert _query(f"SELECT COUNT(*) FROM {module_rows.MODULE_CONNECTIONS}") == [(0,)]
@@ -596,11 +592,11 @@ def test_fresh_catalog_and_later_saves_stay_on_the_old_tables(tmp_path):
     assert listed[database["id"]]["connection_type"] == "mysql"
     assert listed[database["id"]]["allowed_databases"] == ["a", "z"]
     assert listed[database["id"]]["default_schema"] == "a"
-    assert listed[nacos["id"]]["connection_type"] == "nacos"
-    assert listed[nacos["id"]]["allowed_namespaces"] == [{
+    assert listed["nacos-after"]["connection_type"] == "nacos"
+    assert listed["nacos-after"]["allowed_namespaces"] == [{
         "namespace_id": "public",
         "namespace_name": "Public",
-        "selection_id": selection["selection_id"],
+        "selection_id": "sel-after",
     }]
     assert catalog.get_script(catalog.list_scripts()[0]["id"])["token_id"] is None
     assert nacos_proposals.get("prop-after")["state"] == "WAIT_FOR_APPROVAL"

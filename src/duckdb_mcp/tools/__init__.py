@@ -25,7 +25,7 @@ def require_token(ctx: Context) -> str:
 
 
 def list_connections(
-    ctx: Context, connection_resources: Mapping[str, Callable[[dict], dict]]
+    ctx: Context, connection_resources: Mapping[str, Callable[[dict], dict | None]]
 ) -> list[dict]:
     require_token(ctx)
 
@@ -37,19 +37,22 @@ def list_connections(
         describe_resources = connection_resources.get(connection_type)
         if describe_resources is None:
             continue
+        resources = describe_resources(connection)
+        if resources is None:
+            continue
         entries.append({
             "id": connection["id"],
             "name": connection["name"],
             "connection_type": connection_type,
             "readonly": connection["readonly"],
             "prod": connection["prod"],
-            **describe_resources(connection),
+            **resources,
         })
     return entries
 
 
 def create_mcp_server(
-    connection_resources: Mapping[str, Callable[[dict], dict]],
+    connection_resources: Mapping[str, Callable[[dict], dict | None]],
 ) -> MCPServer:
     server = MCPServer("duckdb-mcp")
 

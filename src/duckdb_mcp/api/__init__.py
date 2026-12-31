@@ -5,8 +5,6 @@ import threading
 from collections.abc import Callable
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
 from fastapi.routing import iter_route_contexts
 from pydantic import BaseModel
 from starlette.routing import Mount
@@ -28,8 +26,9 @@ from duckdb_mcp.connections.database.sql import (
     test_connection as test_database_connection,
 )
 from duckdb_mcp.connections.nacos import settings as nacos_settings
+from duckdb_mcp.connections.nacos.api import register_routes as register_nacos_routes
 from duckdb_mcp.connections.nacos.client import NacosError
-from duckdb_mcp.connections.nacos.review import NacosApprovals, outcome
+from duckdb_mcp.connections.nacos.review import NacosApprovals
 
 
 class LoginRequest(BaseModel):
@@ -245,12 +244,15 @@ def create_api_router(
     async def list_connections(request: Request):
         """List all connections. Includes ``password_env``, omits the password value."""
         _check_cookie(request)
-        return [
-            nacos_settings.browser_connection(connection)
-            if catalog.connection_type(connection) == "nacos"
-            else database_browser_connection(connection)
-            for connection in catalog.list_connections()
-        ]
+        connections = []
+        for connection in catalog.list_connections():
+            if catalog.connection_type(connection) == "nacos":
+                saved = nacos_settings.browser_connection(connection)
+            else:
+                saved = database_browser_connection(connection)
+            if saved is not None:
+                connections.append(saved)
+        return connections
 
     @router.post("/connections")
     async def create_connection(
@@ -288,25 +290,7 @@ def create_api_router(
 
         return conn
 
-    @router.post("/connections/nacos/namespaces")
-    async def discover_nacos_namespaces(
-        body: nacos_settings.NamespaceDiscoveryRequest, request: Request
-    ):
-        """Discover namespaces using the draft Nacos Console settings."""
-        _check_cookie(request)
-        try:
-            return await nacos_settings.discover_namespaces(body)
-        except NacosError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
-
-    @router.post("/connections/nacos/test")
-    async def test_nacos_connection(body: nacos_settings.NamespaceDiscoveryRequest, request: Request):
-        """Check the draft Console account and publishing compatibility without saving it."""
-        _check_cookie(request)
-        try:
-            return await nacos_settings.test_connection(body)
-        except NacosError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    register_nacos_routes(router, _check_cookie, nacos_approvals)
 
     @router.post("/connections/test")
     async def test_connection(body: CreateConnectionRequest, request: Request):
@@ -336,8 +320,11 @@ def create_api_router(
         if isinstance(body, nacos_settings.UpdateNacosConnectionRequest):
             if not is_nacos:
                 raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
+            previous = nacos_settings.get_saved_connection(conn_id)
+            if previous is None:
+                raise HTTPException(status_code=404, detail="Connection not found")
             try:
-                saved = await nacos_settings.save_connection(body, previous=existing)
+                saved = await nacos_settings.save_connection(body, previous=previous)
             except (catalog.CatalogError, NacosError) as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
             if nacos_approvals is not None:
@@ -375,14 +362,21 @@ def create_api_router(
 
     @router.delete("/connections/{conn_id}", status_code=204)
     async def delete_connection(conn_id: str, request: Request) -> None:
-        """Delete a database connection. Nacos connections stay on their own path."""
+        """Delete a saved connection using its connection module."""
         _check_cookie(request)
+        existing = catalog.get_connection_by_id(conn_id)
+        is_nacos = existing is not None and catalog.connection_type(existing) == "nacos"
         try:
-            deleted = delete_database_connection(conn_id)
+            deleted = (
+                nacos_settings.delete_connection(conn_id) if is_nacos
+                else delete_database_connection(conn_id)
+            )
         except catalog.CatalogError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         if not deleted:
             raise HTTPException(status_code=404, detail="Connection not found")
+        if is_nacos and nacos_approvals is not None:
+            nacos_approvals.wake_completed()
 
     # ------------------------------------------------------------------
     # Scripts routes — all cookie-protected, bearer rejected
@@ -508,43 +502,5 @@ def create_api_router(
         if nacos_approvals is not None:
             entries.extend({"kind": "nacos", **proposal} for proposal in nacos_proposals.list_all())
         return sorted(entries, key=lambda entry: entry["created_at"], reverse=True)
-
-    if nacos_approvals is not None:
-        @router.get("/approvals/nacos/{proposal_id}")
-        async def nacos_review(proposal_id: str, request: Request):
-            """Get Nacos approval metadata and the content diff while it is waiting."""
-            _check_cookie(request)
-            proposal = nacos_approvals.detail(proposal_id)
-            if proposal is None:
-                raise HTTPException(status_code=404, detail="Nacos proposal not found")
-            return JSONResponse(jsonable_encoder(proposal), headers={"Cache-Control": "no-store"})
-
-        @router.post("/approvals/nacos/{proposal_id}/approve")
-        async def approve_nacos(proposal_id: str, request: Request):
-            """Claim and publish a waiting Nacos proposal, or return its current outcome."""
-            _check_cookie(request)
-            proposal = await nacos_approvals.approve(proposal_id)
-            if proposal is None:
-                raise HTTPException(status_code=404, detail="Nacos proposal not found")
-            return outcome(proposal)
-
-        def decline_nacos(proposal_id: str, state: str, request: Request) -> dict:
-            _check_cookie(request)
-            proposal = nacos_approvals.finish(proposal_id, state)
-            if proposal is None:
-                if nacos_proposals.get(proposal_id) is None:
-                    raise HTTPException(status_code=404, detail="Nacos proposal not found")
-                raise HTTPException(status_code=409, detail="The Nacos proposal is no longer waiting.")
-            return outcome(proposal)
-
-        @router.post("/approvals/nacos/{proposal_id}/reject")
-        async def reject_nacos(proposal_id: str, request: Request):
-            """Reject a waiting Nacos proposal."""
-            return decline_nacos(proposal_id, "REJECTED", request)
-
-        @router.post("/approvals/nacos/{proposal_id}/ignore")
-        async def ignore_nacos(proposal_id: str, request: Request):
-            """Ignore a waiting Nacos proposal."""
-            return decline_nacos(proposal_id, "IGNORED", request)
 
     return router

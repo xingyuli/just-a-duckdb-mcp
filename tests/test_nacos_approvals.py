@@ -12,8 +12,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import app, catalog
-from duckdb_mcp.catalog import nacos_proposals
-from duckdb_mcp.connections.nacos import review
+from duckdb_mcp.catalog import module_rows, nacos_proposals
+from duckdb_mcp.connections.nacos import review, settings
 from test_mcp_list_connections import _mcp_session, _rpc
 from test_nacos_connections import (
     _CONSOLE_TARGET, _CONTENT, _DIGEST, _ENDPOINT, _METADATA, _PASSWORD, _RECORD_ID, _SETTINGS,
@@ -30,17 +30,14 @@ def service(tmp_path, monkeypatch, console):
     monkeypatch.setenv("UI_PASSWORD", "fixture")
     monkeypatch.delenv("NACOS_PUBLISH_DEPLOYMENTS", raising=False)
     catalog_path = str(tmp_path / "catalog.duckdb")
-    catalog.init(catalog_path)
-    catalog.ensure_connections_table()
-    connection = catalog.save_nacos_connection(
-        "nacos_main", **_SETTINGS, readonly=False, prod=True, namespaces={"public": "Public"},
-    )
-
     application = []
     monkeypatch.setattr("uvicorn.run", lambda instance, **_: application.append(instance))
     app.main([
         "--catalog", catalog_path, "--theme", "pebble", "--profile", "debug",
     ])
+    connection = settings.save_settings(
+        "nacos_main", **_SETTINGS, readonly=False, prod=True, namespaces={"public": "Public"},
+    )
     token = catalog.create_token("nacos-review")
     with TestClient(application[0], base_url="http://127.0.0.1:8000") as web:
         assert web.get(_QUEUE).status_code == 401
@@ -218,18 +215,17 @@ def test_schema_stale_baselines_and_readonly(service, console, caplog):
     assert "message: café" not in caplog.text
 
 
-@pytest.mark.parametrize("edit", ["readonly", "namespace", "endpoint"])
-def test_target_invalidation_wakes_the_call(service, edit):
+@pytest.mark.parametrize("change", [{"readonly": True}, {"namespace_ids": []}, {
+    "endpoint": "https://repointed.example.test", "namespace_ids": [],
+}, None], ids=["readonly", "namespace", "endpoint", "delete"])
+def test_target_invalidation_wakes_the_call(service, change):
     web, headers, connection, _ = service
-    change = {
-        "readonly": {"readonly": True},
-        "namespace": {"namespace_ids": []},
-        "endpoint": {"endpoint": "https://repointed.example.test", "namespace_ids": []},
-    }[edit]
     with _pending(web, headers, connection) as (proposal, waiting):
-        web.patch(f"/api/connections/{connection['id']}", json={
-            "connection_type": "nacos", **change,
-        }).raise_for_status()
+        url = f"/api/connections/{connection['id']}"
+        if change is None:
+            assert web.delete(url).status_code == 204
+        else:
+            web.patch(url, json={"connection_type": "nacos", **change}).raise_for_status()
         result = waiting.result(timeout=5)["structuredContent"]
         assert result == {"proposal_id": proposal["id"], "state": "FAILED", "reason": "TARGET_CHANGED"}
         assert "diff" not in web.get(f"{_QUEUE}/nacos/{proposal['id']}").raise_for_status().json()
@@ -244,11 +240,11 @@ def test_submission_rechecks_the_binding_after_the_upstream_read(service, consol
         if change == "token":
             catalog.revoke_token(token["id"])
             return
-        settings = {**_SETTINGS}
+        endpoint_settings = {**_SETTINGS}
         if change == "endpoint":
-            settings["endpoint"] = "https://repointed.example.test"
-        catalog.save_nacos_connection(
-            connection["name"], **settings, readonly=False, prod=True,
+            endpoint_settings["endpoint"] = "https://repointed.example.test"
+        settings.save_settings(
+            connection["name"], **endpoint_settings, readonly=False, prod=True,
             namespaces={"public": "Public"} if change == "endpoint" else {},
             previous=connection,
         )
@@ -562,7 +558,7 @@ def test_approval_claim_rechecks_bindings_under_the_catalog_lock(service, consol
     with _pending(web, headers, connection) as (proposal, waiting):
         calls_before_approval = list(console.calls)
         if change == "credentials":
-            catalog.save_nacos_connection(
+            settings.save_settings(
                 connection["name"], **{**_SETTINGS, "password_env": "OTHER_PASSWORD"},
                 readonly=False, prod=True, namespaces={"public": "Public"}, previous=connection,
             )
@@ -572,9 +568,9 @@ def test_approval_claim_rechecks_bindings_under_the_catalog_lock(service, consol
             sql, key = {
                 "deadline": ("UPDATE duckdb_mcp.nacos_proposals SET deadline_at = now() WHERE id = ?", proposal["id"]),
                 "token": ("UPDATE duckdb_mcp.tokens SET revoked_at = now() WHERE id = ?", token["id"]),
-                "endpoint": ("UPDATE duckdb_mcp.connections SET endpoint = 'https://different.test' WHERE id = ?", connection["id"]),
+                "endpoint": ("UPDATE duckdb_mcp.nacos_connections SET endpoint = 'https://different.test' WHERE connection_id = ?", connection["id"]),
                 "namespace": ("DELETE FROM duckdb_mcp.nacos_namespace_selections WHERE connection_id = ?", connection["id"]),
-                "readonly": ("UPDATE duckdb_mcp.connections SET readonly = true WHERE id = ?", connection["id"]),
+                "readonly": (f"UPDATE {module_rows.MODULE_CONNECTIONS} SET readonly = true WHERE id = ?", connection["id"]),
             }[change]
             catalog.execute(sql, [key])
 

@@ -11,8 +11,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog, app
+from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.connections.nacos import client as nacos_client
 from duckdb_mcp.connections.nacos import mcp_tools as nacos_tools
+from duckdb_mcp.connections.nacos import settings as nacos_settings
 from duckdb_mcp.connections.nacos.baseline import Baseline, BaselineCodec
 from test_mcp_list_connections import _mcp_session, _rpc
 
@@ -215,7 +217,7 @@ def test_nacos_connection_settings_and_exact_read(tmp_path, monkeypatch, console
             assert len(console.calls) == before
             result = read(8)["structuredContent"]
             assert result["content"] == _CONTENT
-            stored = catalog.get_connection_by_id(saved["id"])
+            stored = nacos_settings.get_saved_connection(saved["id"])
             baseline = baselines.resolve(result["baseline"])
             assert baseline == Baseline(
                 saved["id"], _ENDPOINT, stored["endpoint_revision"],
@@ -253,8 +255,120 @@ def test_nacos_connection_settings_and_exact_read(tmp_path, monkeypatch, console
             assert _PASSWORD not in caplog.text
             assert "timeout_seconds" not in caplog.text
 
+            connection_url = f"/api/connections/{saved['id']}"
+            assert web.delete(connection_url).status_code == 204
+            assert web.delete(connection_url).status_code == 404
+            assert read(12)["isError"]
+            assert [row["id"] for row in web.get("/api/connections").json()] == [mysql["id"]]
+            for table, key in (
+                (module_rows.MODULE_CONNECTIONS, "id"), ("duckdb_mcp.connections", "id"),
+                ("duckdb_mcp.nacos_connections", "connection_id"),
+                ("duckdb_mcp.nacos_namespace_selections", "connection_id"),
+            ):
+                assert catalog.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE {key} = ?", [saved["id"]],
+                ).fetchone() == (0,)
+
     monkeypatch.setattr("uvicorn.run", verify)
     app.main(["--catalog", str(tmp_path / "catalog.duckdb"), "--theme", "pebble", "--profile", "debug"])
+
+
+def test_startup_serves_legacy_nacos_saves_after_the_first_copy(tmp_path, monkeypatch, console):
+    path = str(tmp_path / "catalog.duckdb")
+    catalog.init(path)
+    catalog.ensure_connections_table()
+    catalog.execute(
+        "INSERT INTO duckdb_mcp.connections "
+        "(id, name, connection_type, endpoint, endpoint_revision, username, password_env) "
+        "VALUES ('before-copy', 'old_nacos', 'nacos', 'https://old.example.test', "
+        "'old-revision', 'old_user', 'OLD_PASSWORD')"
+    )
+    module_rows.migrate_open_catalog()
+
+    # Before this ticket, Nacos edits and creates changed only the wide row.
+    catalog.execute(
+        "UPDATE duckdb_mcp.connections SET name = 'nacos_live', endpoint = ?, "
+        "endpoint_revision = 'live-revision', username = ?, password_env = ?, "
+        "readonly = true, prod = true WHERE id = 'before-copy'",
+        [_ENDPOINT, _SETTINGS["username"], _SETTINGS["password_env"]],
+    )
+    catalog.execute(
+        "INSERT INTO duckdb_mcp.connections "
+        "(id, name, connection_type, endpoint, endpoint_revision, username, password_env) "
+        "VALUES ('after-copy', 'nacos_new', 'nacos', ?, 'new-revision', ?, ?)",
+        [_ENDPOINT, _SETTINGS["username"], _SETTINGS["password_env"]],
+    )
+    catalog.execute(
+        "INSERT INTO duckdb_mcp.nacos_namespace_selections VALUES "
+        "('before-copy', ?, 'Development', 'dev-selection'), "
+        "('before-copy', 'public', 'Public', 'public-selection'), "
+        "('after-copy', 'public', 'Public', 'new-selection')",
+        [_DEV_ID],
+    )
+    baselines = BaselineCodec()
+    monkeypatch.setenv("UI_PASSWORD", "fixture")
+    monkeypatch.setattr(app, "BaselineCodec", lambda: baselines)
+
+    def verify(application, **_):
+        allowed = [
+            {"namespace_id": _DEV_ID, "namespace_name": "Development"},
+            {"namespace_id": "public", "namespace_name": "Public"},
+        ]
+        saved = nacos_settings.get_saved_connection("before-copy")
+        expected = {
+            **_SETTINGS, "id": "before-copy", "name": "nacos_live", "connection_type": "nacos",
+            "readonly": True, "prod": True,
+        }
+        assert {key: saved[key] for key in expected} == expected
+        assert saved["endpoint_revision"] == "live-revision"
+        assert saved["allowed_namespaces"] == [
+            {**allowed[0], "selection_id": "dev-selection"},
+            {**allowed[1], "selection_id": "public-selection"},
+        ]
+        assert nacos_settings.get_saved_connection("after-copy")["endpoint_revision"] == "new-revision"
+
+        # The module binds lists and reads to its settings once the switch is recorded.
+        catalog.execute(
+            "UPDATE duckdb_mcp.connections SET name = 'wide_only', endpoint = 'https://old.example.test', "
+            "endpoint_revision = 'old-revision', readonly = false, prod = false WHERE id = 'before-copy'"
+        )
+        module_rows.migrate_nacos_connections()
+
+        token = catalog.create_token("migrated-reader")
+        with TestClient(application, base_url="http://127.0.0.1:8000") as web:
+            web.post("/api/login", json={"password": "fixture"}).raise_for_status()
+            entries = {row["id"]: row for row in web.get("/api/connections").raise_for_status().json()}
+            assert set(entries) == {"before-copy", "after-copy"}
+            assert entries["before-copy"] == {
+                **expected, "allowed_namespaces": allowed, "created_at": saved["created_at"].isoformat(),
+            }
+
+            headers = _mcp_session(web, token["secret"])
+            result = _rpc(web, headers, 2, "tools/call", {"name": "list_connections"})
+            entries = {row["id"]: row for row in result["structuredContent"]["result"]}
+            assert entries["before-copy"] == {
+                "id": "before-copy", "name": "nacos_live", "connection_type": "nacos",
+                "readonly": True, "prod": True, "allowed_namespaces": allowed,
+            }
+            result = _rpc(web, headers, 3, "tools/call", {
+                "name": "nacos_read_config",
+                "arguments": {"connection_id": "before-copy", "request": _TARGET},
+            })["structuredContent"]
+            assert result["content"] == _CONTENT
+            assert baselines.resolve(result["baseline"]) == Baseline(
+                "before-copy", _ENDPOINT, "live-revision", "public-selection", "public",
+                "DEFAULT_GROUP", "application.yaml", _RECORD_ID, _DIGEST,
+            )
+
+            edited = web.patch("/api/connections/before-copy", json={
+                "connection_type": "nacos", "name": "nacos_edited",
+            }).raise_for_status().json()
+            assert edited["id"] == "before-copy"
+            assert edited["name"] == "nacos_edited"
+            assert nacos_settings.get_saved_connection("before-copy") == {**saved, "name": "nacos_edited"}
+
+    monkeypatch.setattr("uvicorn.run", verify)
+    app.main(["--catalog", path, "--theme", "pebble", "--profile", "debug"])
 
 
 @pytest.mark.asyncio
@@ -262,12 +376,14 @@ def test_nacos_connection_settings_and_exact_read(tmp_path, monkeypatch, console
 async def test_in_flight_read_checks_endpoint_and_selection(tmp_path, console, change):
     catalog.init(str(tmp_path / "catalog.duckdb"))
     catalog.ensure_connections_table()
-    stored = catalog.save_nacos_connection(
+    module_rows.migrate_open_catalog()
+    module_rows.migrate_nacos_connections()
+    stored = nacos_settings.save_settings(
         "nacos_main", **_SETTINGS, readonly=False, prod=False, namespaces={"public": "Public"},
     )
 
     def edit(previous, *, endpoint=_ENDPOINT, namespaces=None):
-        return catalog.save_nacos_connection(
+        return nacos_settings.save_settings(
             "renamed_connection", **{**_SETTINGS, "endpoint": endpoint}, readonly=False, prod=False,
             namespaces=namespaces if namespaces is not None else {"public": "Renamed namespace"},
             previous=previous,

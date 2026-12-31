@@ -642,35 +642,33 @@ const columns = computed<DataTableColumns<Connection>>(() => [
           () => "Test",
         ),
       ];
-      if (row.connection_type !== "nacos") {
-        actions.push(
-          h(
-            NPopconfirm,
-            {
-              negativeText: "Cancel",
-              positiveText: "Delete",
-              positiveButtonProps: { type: "error" },
-              onPositiveClick: () => handleDelete(row),
-            },
-            {
-              trigger: () =>
-                h(
-                  NButton,
-                  { size: "small", type: "error", disabled: requestInFlight.value },
-                  () => "Delete",
-                ),
-              default: () => "Delete this connection?",
-            },
-          ),
-        );
-      }
+      actions.push(
+        h(
+          NPopconfirm,
+          {
+            negativeText: "Cancel",
+            positiveText: "Delete",
+            positiveButtonProps: { type: "error" },
+            onPositiveClick: () => handleDelete(row),
+          },
+          {
+            trigger: () =>
+              h(
+                NButton,
+                { size: "small", type: "error", disabled: requestInFlight.value },
+                () => "Delete",
+              ),
+            default: () => "Delete this connection?",
+          },
+        ),
+      );
       return h(NSpace, { size: "small", wrap: false }, () => actions);
     },
   },
 ]);
 
 async function handleDelete(conn: Connection) {
-  if (requestInFlight.value || conn.connection_type === "nacos") return false;
+  if (requestInFlight.value) return false;
   pendingRequest.value = "delete";
   try {
     const resp = await fetch(`/api/connections/${conn.id}`, { method: "DELETE" });

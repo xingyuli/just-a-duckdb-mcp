@@ -87,6 +87,7 @@ def main(argv: list[str] | None = None) -> None:
     nacos_proposals.initialize()
     # The copy sees rows after waiting-script expiry and Nacos restart recovery.
     module_rows.migrate_open_catalog()
+    module_rows.migrate_nacos_connections()
 
     # --- In-memory state -------------------------------------------------------
     # The wait registry maps script ids -> threading.Event for approval flow.

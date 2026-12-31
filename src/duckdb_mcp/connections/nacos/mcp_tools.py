@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from duckdb_mcp import catalog
 from duckdb_mcp.tools import require_token
 
-from . import client
+from . import client, settings
 from .baseline import Baseline, BaselineCodec
 from .review import NacosApprovals
 
@@ -70,7 +70,6 @@ def _selection_id(connection: dict, namespace_id: str) -> str | None:
 def _matches_binding(connection: dict | None, baseline: Baseline) -> bool:
     return (
         connection is not None
-        and catalog.connection_type(connection) == "nacos"
         and connection["endpoint"] == baseline.endpoint
         and connection["endpoint_revision"] == baseline.endpoint_revision
         and _selection_id(connection, baseline.namespace_id) == baseline.selection_id
@@ -80,11 +79,11 @@ def _matches_binding(connection: dict | None, baseline: Baseline) -> bool:
 async def read_config(
     connection_id: str, request: NacosReadRequest, baselines: BaselineCodec
 ) -> dict:
-    connection = catalog.get_connection_by_id(connection_id)
+    connection = settings.get_saved_connection(connection_id)
     if connection is None:
+        if _is_other_connection_type(connection_id):
+            raise client.NacosError("The connection is not a Nacos connection.")
         raise client.NacosError("Connection not found.", 404)
-    if catalog.connection_type(connection) != "nacos":
-        raise client.NacosError("The connection is not a Nacos connection.")
     if not connection["endpoint"]:
         raise client.NacosError("The Nacos endpoint is unavailable.", 404)
     selection_id = _selection_id(connection, request.namespace_id)
@@ -106,9 +105,14 @@ async def read_config(
         record_id=record.record_id,
         content_digest=record.content_digest,
     )
-    if not _matches_binding(catalog.get_connection_by_id(connection_id), baseline):
+    if not _matches_binding(settings.get_saved_connection(connection_id), baseline):
         raise client.NacosError("The Nacos connection or namespace selection changed during the read.")
     return {"content": record.content, "baseline": baselines.issue(baseline)}
+
+
+def _is_other_connection_type(connection_id: str) -> bool:
+    connection = catalog.get_connection_by_id(connection_id)
+    return connection is not None and catalog.connection_type(connection) != "nacos"
 
 
 async def _open_proposal(
@@ -127,8 +131,8 @@ async def _open_proposal(
         baseline = baselines.resolve(request.baseline)
     except client.NacosError:
         return stale
-    connection = catalog.get_connection_by_id(connection_id)
-    if connection is not None and catalog.connection_type(connection) != "nacos":
+    connection = settings.get_saved_connection(connection_id)
+    if connection is None and _is_other_connection_type(connection_id):
         raise ToolError("The connection is not a Nacos connection.")
     if baseline.connection_id != connection_id or not _matches_binding(connection, baseline):
         return stale
@@ -154,7 +158,7 @@ async def _open_proposal(
         token_id = require_token(ctx)
     except ValueError:
         return {"state": "EXPIRED", "reason": "TOKEN_REVOKED"}
-    current = catalog.get_connection_by_id(connection_id)
+    current = settings.get_saved_connection(connection_id)
     if not _matches_binding(current, baseline):
         return stale
     if current["readonly"]:
