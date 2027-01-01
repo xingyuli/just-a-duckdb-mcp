@@ -12,8 +12,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import app, catalog
-from duckdb_mcp.catalog import nacos_proposals
+from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.connections.database import scripts as database_scripts
+from duckdb_mcp.connections.nacos import proposals as nacos_proposals
 from duckdb_mcp.connections.nacos import review, settings
 from test_mcp_list_connections import _mcp_session, _rpc
 from test_nacos_connections import (
@@ -68,6 +69,13 @@ def _propose(web, headers, connection_id, request):
     return _rpc(web, headers, 3, "tools/call", _parameters(connection_id, request))
 
 
+def _durable_nacos_rows():
+    return (
+        catalog.execute("SELECT * FROM duckdb_mcp.proposals WHERE connection_type = 'nacos'").fetchall(),
+        catalog.execute("SELECT * FROM duckdb_mcp.nacos_proposal_targets").fetchall(),
+    )
+
+
 @contextmanager
 def _pending(web, headers, connection, *, replacement=_REPLACEMENT, raw_response=False):
     baseline = _read(web, headers, connection["id"])["baseline"]
@@ -97,8 +105,8 @@ def _pending(web, headers, connection, *, replacement=_REPLACEMENT, raw_response
                 time.sleep(0.01)
             pytest.fail("Timed out waiting for a pending proposal")
         finally:
-            for row in nacos_proposals.list_all():
-                if row["state"] == "WAIT_FOR_APPROVAL":
+            for row in web.get(_QUEUE).raise_for_status().json():
+                if row["kind"] == "nacos" and row["state"] == "WAIT_FOR_APPROVAL":
                     web.post(f"{_QUEUE}/nacos/{row['id']}/reject")
 
 
@@ -152,7 +160,7 @@ def test_review_decline_and_keep_only_metadata(service, console, caplog, action)
         assert "diff" not in completed
         assert console.config_reads == 2
 
-    durable = str(nacos_proposals.list_all())
+    durable = str(_durable_nacos_rows())
     for private in ("message: café", _UPSTREAM_TOKEN, _PASSWORD, _DIGEST, _RECORD_ID):
         assert private not in durable
         assert private not in caplog.text
@@ -300,6 +308,26 @@ def test_label_updates_keep_the_review_and_revocation_expires_it(service, consol
         assert "diff" not in completed
 
 
+@pytest.mark.parametrize("action", ["delete", "revoke"])
+def test_passed_deadline_takes_precedence_over_target_deletion_and_revocation(service, console, action):
+    web, headers, connection, token = service
+    with _pending(web, headers, connection) as (proposal, waiting):
+        catalog.execute("UPDATE duckdb_mcp.proposals SET deadline_at = now() WHERE id = ?", [proposal["id"]])
+        if action == "delete":
+            assert web.delete(f"/api/connections/{connection['id']}").status_code == 204
+        else:
+            web.post(f"/api/tokens/{token['id']}/revoke").raise_for_status()
+        result = {"proposal_id": proposal["id"], "state": "EXPIRED", "reason": "DEADLINE"}
+        assert waiting.result(timeout=5)["structuredContent"] == result
+        url = f"{_QUEUE}/nacos/{proposal['id']}"
+        assert web.post(f"{url}/approve").raise_for_status().json() == result
+        completed = web.get(url).raise_for_status().json()
+        assert completed["completed_at"] is not None
+        assert "diff" not in completed
+    assert console.config_reads == 2
+    assert console.publishes == []
+
+
 def test_review_deadline(service, monkeypatch):
     web, headers, connection, _ = service
     monkeypatch.setattr(review, "WAIT_SECONDS", 0.5)
@@ -327,12 +355,13 @@ def test_mcp_cancellation_expires_review(service):
 def test_restart_expires_leftover_review(service, tmp_path):
     web, _, connection, token = service
     assert nacos_proposals.open_review(
-        "leftover", connection_id=connection["id"], endpoint_revision=connection["endpoint_revision"],
+        "leftover", connection_id=connection["id"], endpoint=connection["endpoint"],
+        endpoint_revision=connection["endpoint_revision"],
         namespace_id="public", selection_id=connection["allowed_namespaces"][0]["selection_id"],
         group="DEFAULT_GROUP", data_id="application.yaml", token_id=token["id"], wait_seconds=900,
     ) is None
     catalog.init(str(tmp_path / "catalog.duckdb"))
-    nacos_proposals.initialize()
+    module_rows.initialize_nacos_proposals()
     detail = web.get(f"{_QUEUE}/nacos/leftover").raise_for_status().json()
     assert detail["state"] == "EXPIRED"
     assert detail["reason"] == "RESTART"
@@ -444,7 +473,7 @@ def test_publish_confirmation_and_stock_races(service, console, caplog, race):
         assert console.config["id"] == race
         assert console.config["content"] == _REPLACEMENT
     for private in ("message: café", "# proposed", _UPSTREAM_TOKEN, _PASSWORD, _DIGEST, _RECORD_ID):
-        assert private not in str(nacos_proposals.list_all())
+        assert private not in str(_durable_nacos_rows())
         assert private not in caplog.text
 
 
@@ -568,7 +597,7 @@ def test_approval_claim_rechecks_bindings_under_the_catalog_lock(service, consol
             # Bypass the eager catalog invalidation paths so the claim has to
             # decide whether the durable waiting proposal is still eligible.
             sql, key = {
-                "deadline": ("UPDATE duckdb_mcp.nacos_proposals SET deadline_at = now() WHERE id = ?", proposal["id"]),
+                "deadline": ("UPDATE duckdb_mcp.proposals SET deadline_at = now() WHERE id = ?", proposal["id"]),
                 "token": ("UPDATE duckdb_mcp.tokens SET revoked_at = now() WHERE id = ?", token["id"]),
                 "endpoint": ("UPDATE duckdb_mcp.nacos_connections SET endpoint = 'https://different.test' WHERE connection_id = ?", connection["id"]),
                 "namespace": ("DELETE FROM duckdb_mcp.nacos_namespace_selections WHERE connection_id = ?", connection["id"]),
@@ -586,7 +615,8 @@ def test_restart_records_unresolved_claim_as_unknown(service, console, tmp_path)
     web, _, connection, token = service
     selection_id = connection["allowed_namespaces"][0]["selection_id"]
     assert nacos_proposals.open_review(
-        "unresolved", connection_id=connection["id"], endpoint_revision=connection["endpoint_revision"],
+        "unresolved", connection_id=connection["id"], endpoint=connection["endpoint"],
+        endpoint_revision=connection["endpoint_revision"],
         namespace_id="public", selection_id=selection_id, group="DEFAULT_GROUP", data_id="application.yaml",
         token_id=token["id"], wait_seconds=900,
     ) is None
@@ -597,7 +627,7 @@ def test_restart_records_unresolved_claim_as_unknown(service, console, tmp_path)
     assert proposal["state"] == "PUBLISHING"
     assert credentials is not None
     catalog.init(str(tmp_path / "catalog.duckdb"))
-    nacos_proposals.initialize()
+    module_rows.initialize_nacos_proposals()
     url = f"{_QUEUE}/nacos/unresolved"
     assert web.post(f"{url}/approve").raise_for_status().json() == {
         "proposal_id": "unresolved", "state": "OUTCOME_UNKNOWN", "reason": "RESTART",
@@ -606,3 +636,32 @@ def test_restart_records_unresolved_claim_as_unknown(service, console, tmp_path)
     assert detail["completed_at"] is not None
     assert "diff" not in detail
     assert console.calls == []
+
+
+def test_failed_outcome_write_releases_waiter_and_preserves_claim(service, console, monkeypatch):
+    web, headers, connection, _ = service
+
+    def fail_write(*_):
+        raise RuntimeError("catalog write failed")
+
+    with _pending(web, headers, connection) as (proposal, waiting):
+        url = f"{_QUEUE}/nacos/{proposal['id']}"
+        with monkeypatch.context() as failure:
+            failure.setattr(nacos_proposals, "finish_publishing", fail_write)
+            unconfirmed = {
+                "proposal_id": proposal["id"], "state": "OUTCOME_UNKNOWN", "reason": "PUBLISH_UNCONFIRMED",
+            }
+            assert web.post(f"{url}/approve").raise_for_status().json() == unconfirmed
+            assert waiting.result(timeout=5)["structuredContent"] == unconfirmed
+            assert web.post(f"{url}/approve").raise_for_status().json() == {
+                "proposal_id": proposal["id"], "state": "PUBLISHING",
+            }
+        detail = web.get(url).raise_for_status().json()
+        assert detail["completed_at"] is None
+        assert "diff" not in detail
+
+    module_rows.initialize_nacos_proposals()
+    assert web.post(f"{url}/approve").raise_for_status().json() == {
+        "proposal_id": proposal["id"], "state": "OUTCOME_UNKNOWN", "reason": "RESTART",
+    }
+    assert console.publishes == [{**_CONSOLE_TARGET, **_METADATA, "content": _REPLACEMENT}]

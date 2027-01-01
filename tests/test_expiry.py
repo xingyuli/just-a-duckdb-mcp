@@ -472,7 +472,7 @@ def test_shared_transition_expires_at_exact_deadline(tmp_path):
             "UPDATE duckdb_mcp.proposals SET deadline_at = now() WHERE id = ?", [script["id"]],
         )
         return proposals.transition_waiting(
-            db, "database", "EXECUTING", proposal_id=script["id"], completing=False,
+            db, "database", "EXECUTING", proposal_ids=[script["id"]], completing=False,
         )
 
     [expired] = catalog.transaction(decide_at_deadline)

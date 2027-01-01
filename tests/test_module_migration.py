@@ -7,9 +7,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
-from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.app import main
-from duckdb_mcp.catalog import module_rows, nacos_proposals
+from duckdb_mcp.catalog import module_rows
+from duckdb_mcp.connections.database import scripts as database_scripts
+from duckdb_mcp.connections.nacos import proposals as nacos_proposals
 from duckdb_mcp.connections.nacos import settings as nacos_settings
 from mcp_test_support import create_database_connection
 
@@ -508,12 +509,11 @@ def test_two_open_catalogs_copy_separate_files(tmp_path):
     ) == [("database",)]
 
 
-def test_fresh_catalog_saves_database_rows_to_connections_and_proposals(tmp_path):
-    """Database rows go to the module tables while Nacos proposals use their legacy records."""
+def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
     _open(tmp_path / "fresh.duckdb")
     catalog.ensure_tokens_table()
-    nacos_proposals.initialize()
     module_rows.migrate_open_catalog()
+    module_rows.initialize_nacos_proposals()
 
     assert _query(
         "SELECT column_name, is_nullable FROM information_schema.columns "
@@ -550,22 +550,21 @@ def test_fresh_catalog_saves_database_rows_to_connections_and_proposals(tmp_path
         readonly=False, prod=False, namespaces={"public": "Public"},
     )
     token = catalog.create_token("writer")
-    catalog.execute(
-        "INSERT INTO duckdb_mcp.nacos_proposals "
-        '(id, connection_id, connection_name, namespace_id, namespace_name, "group", data_id, '
-        "token_id, prod_involved, deadline_at) "
-        "VALUES ('prop-after', ?, 'nacos_main', 'public', 'Public', 'DEFAULT_GROUP', "
-        "'application.yaml', ?, false, now() + INTERVAL 30 SECOND)",
-        [nacos["id"], token["id"]],
-    )
+    assert nacos_proposals.open_review(
+        "prop-after", connection_id=nacos["id"], endpoint=nacos["endpoint"],
+        endpoint_revision=nacos["endpoint_revision"], namespace_id="public",
+        selection_id=nacos["allowed_namespaces"][0]["selection_id"], group="DEFAULT_GROUP",
+        data_id="application.yaml", token_id=token["id"], wait_seconds=30,
+    ) is None
 
     module_rows.migrate_open_catalog()
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.connections") == [(2,)]
-    assert _query("SELECT COUNT(*) FROM duckdb_mcp.proposals") == [(1,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.proposals") == [(2,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_connections") == [(1,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_connections") == [(1,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_scripts") == [(1,)]
-    assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_proposal_targets") == [(0,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_proposal_targets") == [(1,)]
+    assert "nacos_proposals" not in _table_names()
     assert catalog.get_connection_by_id(database["id"])["connection_type"] == "database"
     assert database["allowed_databases"] == ["a", "z"]
     assert database["default_schema"] == "a"
@@ -574,7 +573,7 @@ def test_fresh_catalog_saves_database_rows_to_connections_and_proposals(tmp_path
     assert nacos_proposals.get("prop-after")["state"] == "WAIT_FOR_APPROVAL"
 
 
-def test_startup_copies_each_profile_catalog_after_recovery(monkeypatch, tmp_path):
+def test_startup_recovers_proposals_in_each_profile_catalog(monkeypatch, tmp_path):
     """Live and debug startups migrate the catalog file each process was given."""
     monkeypatch.setattr("uvicorn.run", lambda *_args, **_kwargs: None)
     monkeypatch.setenv("UI_PASSWORD", "fixture")
@@ -613,18 +612,19 @@ def test_startup_copies_each_profile_catalog_after_recovery(monkeypatch, tmp_pat
         "WHERE connection_type = 'nacos' ORDER BY id"
     )
     assert recovered == [
+        ("debug-future", "EXPIRED", "RESTART", True),
         ("debug-publishing", "OUTCOME_UNKNOWN", "RESTART", True),
-        ("debug-waiting", "EXPIRED", "RESTART", True),
+        ("debug-waiting", "EXPIRED", "DEADLINE", True),
     ]
     assert _query(
-        "SELECT p.state, p.reason, p.completed_at IS NOT DISTINCT FROM n.completed_at, "
-        "p.deadline_at = n.deadline_at "
+        "SELECT n.state, n.reason, n.completed_at, p.deadline_at = n.deadline_at "
         "FROM duckdb_mcp.proposals p "
         "JOIN duckdb_mcp.nacos_proposals n ON n.id = p.id "
         "ORDER BY p.id"
     ) == [
-        ("OUTCOME_UNKNOWN", "RESTART", True, True),
-        ("EXPIRED", "RESTART", True, True),
+        ("WAIT_FOR_APPROVAL", None, None, True),
+        ("PUBLISHING", None, None, True),
+        ("WAIT_FOR_APPROVAL", None, None, True),
     ]
     assert _query(
         "SELECT connection_type FROM duckdb_mcp.connections WHERE id = 'debug-mysql'"
@@ -674,6 +674,11 @@ def _seed_waiting_recovery(path: Path) -> None:
             '  "group", data_id, token_id, prod_involved, state, created_at, deadline_at'
             ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
+                (
+                    "debug-future", "debug-nacos", "nacos_main", "public", "Public",
+                    "DEFAULT_GROUP", "future.yaml", "token-1", False,
+                    "WAIT_FOR_APPROVAL", "2024-05-02 00:00:00", "2099-05-02 01:00:00",
+                ),
                 (
                     "debug-waiting", "debug-nacos", "nacos_main", "public", "Public",
                     "DEFAULT_GROUP", "application.yaml", "token-1", True,
@@ -735,3 +740,74 @@ def test_first_start_refreshes_scripts_written_after_staged_copy(tmp_path, monke
     main(["--catalog", str(path), "--theme", "ruby", "--profile", "live"])
     assert database_scripts.get("later-waiting")["state"] == "REJECTED"
     assert database_scripts.get("later-approved")["token_id"] == "writer-g"
+
+
+def test_first_start_refreshes_nacos_history_without_losing_staged_token_rename(tmp_path, monkeypatch):
+    path = tmp_path / "staged-nacos.duckdb"
+    _seed_populated(path)
+    _open(path)
+    published_token = catalog.create_token("publisher")
+    catalog.execute("""
+        UPDATE duckdb_mcp.nacos_proposals SET token_id = ? WHERE id = 'nacos-prop-published'
+    """, [published_token["id"]])
+    module_rows.migrate_open_catalog()
+
+    # The prior release updated the shared token ID on completed proposals.
+    renamed = catalog.rename_token(published_token["id"], "renamed-publisher")
+    assert _query("""
+        SELECT token_id FROM duckdb_mcp.nacos_proposals WHERE id = 'nacos-prop-published'
+    """) == [(published_token["id"],)]
+
+    # An older release could only update the legacy token ID on a waiting proposal.
+    catalog.execute("""
+        UPDATE duckdb_mcp.nacos_proposals
+        SET token_id = 'renamed-waiting-g', state = 'STALE', reason = 'BASELINE_MISMATCH',
+            completed_at = '2024-05-02 00:05:00'
+        WHERE id = 'nacos-prop-wait'
+    """)
+    catalog.execute("""
+        INSERT INTO duckdb_mcp.nacos_proposals
+        SELECT 'nacos-prop-later', connection_id, connection_name, namespace_id, namespace_name,
+               "group", 'new.yaml', 'later-g', prod_involved, 'REJECTED', NULL,
+               '2024-05-01 01:00:00', '2024-05-01 01:15:00', '2024-05-01 01:05:00'
+        FROM duckdb_mcp.nacos_proposals WHERE id = 'nacos-prop-published'
+    """)
+
+    monkeypatch.setenv("UI_PASSWORD", "fixture")
+    applications = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **_: applications.append(app))
+    main(["--catalog", str(path), "--theme", "ruby", "--profile", "live"])
+    with TestClient(applications[-1]) as client:
+        client.post("/api/login", json={"password": "fixture"}).raise_for_status()
+        queue = {row["id"]: row for row in client.get("/api/approvals").raise_for_status().json()}
+        assert queue["script-done"]["state"] == "APPROVED"
+        assert queue["nacos-prop-wait"] == {
+            "id": "nacos-prop-wait", "kind": "nacos", "token_id": "renamed-waiting-g",
+            "connection_id": "nacos-1", "connection_name": "nacos_main",
+            "namespace_id": "dev-ns", "namespace_name": "Development", "group": "OPS", "data_id": "other.yaml",
+            "prod_involved": False, "state": "STALE", "reason": "BASELINE_MISMATCH",
+            "created_at": "2024-05-02T00:00:00", "deadline_at": "2024-05-02T01:00:00",
+            "completed_at": "2024-05-02T00:05:00",
+        }
+        assert queue["nacos-prop-published"]["token_id"] == renamed["id"]
+        assert queue["nacos-prop-published"]["state"] == "PUBLISHED"
+        assert queue["nacos-prop-later"]["state"] == "REJECTED"
+        url = "/api/approvals/nacos/nacos-prop-later"
+        assert client.get(url).raise_for_status().json() == {
+            "id": "nacos-prop-later", "token_id": "later-g",
+            "connection_id": "nacos-1", "connection_name": "nacos_main",
+            "namespace_id": "public", "namespace_name": "Public", "group": "DEFAULT_GROUP", "data_id": "new.yaml",
+            "prod_involved": True, "state": "REJECTED", "reason": None,
+            "created_at": "2024-05-01T01:00:00", "deadline_at": "2024-05-01T01:15:00",
+            "completed_at": "2024-05-01T01:05:00",
+        }
+        assert client.post(f"{url}/approve").raise_for_status().json() == {
+            "proposal_id": "nacos-prop-later", "state": "REJECTED",
+        }
+        renamed = client.patch(f"/api/tokens/{renamed['id']}", json={
+            "name": "publisher-history",
+        }).raise_for_status().json()
+
+    main(["--catalog", str(path), "--theme", "ruby", "--profile", "live"])
+    assert nacos_proposals.get("nacos-prop-published")["token_id"] == renamed["id"]
+    assert nacos_proposals.get("nacos-prop-later")["state"] == "REJECTED"

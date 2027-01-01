@@ -171,7 +171,7 @@ def decide(
     """Decide a waiting script, or claim it for execution exactly once."""
     def change(db):
         changed = proposals.transition_waiting(
-            db, CONNECTION_TYPE, state, reason, proposal_id=proposal_id,
+            db, CONNECTION_TYPE, state, reason, proposal_ids=[proposal_id],
             completing=state != "EXECUTING",
         )
         proposal = changed[0] if changed else proposals.get(db, proposal_id, CONNECTION_TYPE)

@@ -9,9 +9,9 @@ This page describes the running implementation. See [accepted feature requests](
 | Code | Responsibility |
 | --- | --- |
 | [`app.py`](../src/duckdb_mcp/app.py) | Opens the catalog and creates the in-memory browser sessions and approval registries. Serves the Vite build, the JSON routes under `/api`, and the MCP SDK's Streamable HTTP app on `/mcp` in a single process. |
-| [`catalog`](../src/duckdb_mcp/catalog/__init__.py) | Owns the long-lived DuckDB connection, saved connection and proposal metadata, projects, and tokens. The Nacos proposal records remain on their current table. Config content stays out of the catalog. |
+| [`catalog`](../src/duckdb_mcp/catalog/__init__.py) | Owns the long-lived DuckDB connection, shared connection and proposal metadata, projects, and tokens. |
 | [`connections.database`](../src/duckdb_mcp/connections/database/__init__.py) | Owns MySQL connection settings, script SQL, and the connections named by each script. Registers `database_read`, `database_propose_change`, and the browser routes under `/api/scripts`. Reads and approved scripts run through short-lived DuckDB connections. |
-| [`connections.nacos`](../src/duckdb_mcp/connections/nacos/__init__.py) | Defines Nacos connection settings, namespace discovery, and the `nacos_read_config` and `nacos_propose_config_change` tools. It issues baselines for exact config reads. An approved proposal claims under the catalog lock, then rechecks the merged Console, rereads the target, and sends one compare-and-swap publish. |
+| [`connections.nacos`](../src/duckdb_mcp/connections/nacos/__init__.py) | Owns Nacos connection settings, namespace selections, and approval targets. Defines `nacos_read_config` and `nacos_propose_config_change`, issues baselines for exact reads, and publishes approved changes. |
 | [`tools`](../src/duckdb_mcp/tools/__init__.py) | Shared MCP adapter for bearer authentication and tool discovery. It lists saved connections with the public resource scope supplied by each registered connection package. |
 | [`api`](../src/duckdb_mcp/api/__init__.py) | JSON adapter for the browser. It checks the login cookie, manages connections and tokens, and combines approval entries from the connection modules. |
 | [`frontend`](../frontend/src/App.vue) | Vue Router and Naive UI render Connections, Projects, Tokens, Approvals, and Routes after sign-in. Approvals is `/approvals`. The frontend loads state from `/api` and uses the same origin as the service in the production build. |
@@ -20,7 +20,7 @@ This package table supersedes the run module in [ADR 0010](adr/0010-run-module-a
 
 The MCP SDK establishes a transport session and sends tool results using server-sent events. Each SQL run gets its own short-lived DuckDB. See [FastAPI host](adr/0013-fastapi-hosts-the-api-and-mounts-mcp.md) and [MCP transport](adr/0016-stateless-mcp-posts.md).
 
-The browser's httpOnly cookie identifies an in-memory login session. MCP tool calls use a bearer token created in **Tokens**. The catalog stores its hash, and revoking a token expires its pending scripts. See [browser and MCP routes](adr/0022-cookie-routes-for-the-pages.md) and [login sessions](adr/0024-ui-cookie-is-an-in-memory-id.md).
+The browser's httpOnly cookie identifies an in-memory login session. MCP tool calls use a bearer token created in **Tokens**. The catalog stores its hash, and revoking a token expires its waiting proposals. See [browser and MCP routes](adr/0022-cookie-routes-for-the-pages.md) and [login sessions](adr/0024-ui-cookie-is-an-in-memory-id.md).
 
 ## Saved connections
 
@@ -56,4 +56,6 @@ The first startup with this layout refreshes the script copy from the legacy cat
 
 Database approval runs the submitted statements in order using the current saved connection settings. The service adds no transaction wrapper, so a failure can leave earlier statements applied. Confirm successful writes by reading the affected rows through a separate `database_read`. See [approved script execution](adr/0008-approved-script-runs-as-written.md).
 
-Nacos approval claims the proposal under the catalog lock. After the lock is released, the publish rechecks that the saved Console can publish, rereads the exact target, and sends at most one compare-and-swap request when the record ID and digest still match. The service records the outcome before waking the MCP caller. See [Nacos config approvals](specs/0001-nacos-config-approvals.md#approval-lifecycle).
+Nacos change proposals store the target and display labels in `nacos_proposal_targets`, with the token, production flag, timestamps, and outcome in `proposals`. The original and replacement config content are held in process memory for review and publishing. The first startup with this layout refreshes the copy from the legacy table. On restart, waiting reviews expire and unresolved publish claims become `OUTCOME_UNKNOWN`. Both stay in Approvals under their original IDs.
+
+Nacos approval claims the proposal under the catalog lock. After the lock is released, the publish rechecks that the saved Console can publish, rereads the exact target, and sends at most one compare-and-swap request when the record ID and digest still match. The service records the outcome before waking the MCP caller. If the catalog write fails after a claim, the caller receives an unconfirmed outcome and startup recovers the durable claim. See [Nacos config approvals](specs/0001-nacos-config-approvals.md#approval-lifecycle).

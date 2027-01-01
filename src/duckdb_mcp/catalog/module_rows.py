@@ -3,11 +3,13 @@
 from duckdb_mcp import catalog
 from duckdb_mcp.connections.database import scripts
 from duckdb_mcp.connections.database import settings as database_settings
+from duckdb_mcp.connections.nacos import proposals as nacos_proposals
 from duckdb_mcp.connections.nacos import settings as nacos_settings
 
 _MARKERS = "duckdb_mcp.migration_markers"
 COPY_MARKER = "copy_connections_and_proposals"
 _DATABASE_SCRIPTS_MARKER = "serve_database_proposals"
+_NACOS_PROPOSALS_MARKER = "serve_nacos_proposals"
 
 
 def migrate_open_catalog() -> None:
@@ -21,7 +23,7 @@ def _migrate(db) -> None:
     if _marker_recorded(db, COPY_MARKER):
         return
     scripts.copy_legacy(db)
-    _copy_nacos_proposals(db)
+    nacos_proposals.copy_legacy(db)
     db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [COPY_MARKER])
 
 
@@ -33,6 +35,17 @@ def initialize_database_proposals() -> None:
             scripts.copy_legacy(db)
             db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [_DATABASE_SCRIPTS_MARKER])
         scripts.recover(db, after_upgrade=first_start)
+
+    catalog.transaction(initialize)
+
+
+def initialize_nacos_proposals() -> None:
+    """Refresh the old Nacos snapshot once and recover interrupted approvals."""
+    def initialize(db):
+        if not _marker_recorded(db, _NACOS_PROPOSALS_MARKER):
+            nacos_proposals.copy_legacy(db, refresh=True)
+            db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [_NACOS_PROPOSALS_MARKER])
+        nacos_proposals.recover(db)
 
     catalog.transaction(initialize)
 
@@ -88,17 +101,7 @@ def _ensure_proposal_tables(db) -> None:
         ")"
     )
     scripts.ensure_tables(db)
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS duckdb_mcp.nacos_proposal_targets ("
-        "  proposal_id TEXT PRIMARY KEY,"
-        "  connection_id TEXT NOT NULL,"
-        "  connection_name TEXT NOT NULL,"
-        "  namespace_id TEXT NOT NULL,"
-        "  namespace_name TEXT NOT NULL,"
-        '  "group" TEXT NOT NULL,'
-        "  data_id TEXT NOT NULL"
-        ")"
-    )
+    nacos_proposals.ensure_tables(db)
     db.execute(
         f"CREATE TABLE IF NOT EXISTS {_MARKERS} ("
         "  name TEXT PRIMARY KEY,"
@@ -111,26 +114,3 @@ def _marker_recorded(db, marker: str) -> bool:
     return db.execute(
         f"SELECT 1 FROM {_MARKERS} WHERE name = ?", [marker],
     ).fetchone() is not None
-
-
-def _copy_nacos_proposals(db) -> None:
-    if not catalog._table_exists(db, "nacos_proposals"):
-        return
-    db.execute(
-        "INSERT INTO duckdb_mcp.proposals ("
-        "  id, connection_type, token_id, prod_involved, state, reason,"
-        "  created_at, deadline_at, completed_at"
-        ") "
-        "SELECT id, 'nacos', token_id, prod_involved, state, reason,"
-        "       created_at, deadline_at, completed_at "
-        "FROM duckdb_mcp.nacos_proposals"
-    )
-    db.execute(
-        "INSERT INTO duckdb_mcp.nacos_proposal_targets ("
-        "  proposal_id, connection_id, connection_name, namespace_id,"
-        "  namespace_name, \"group\", data_id"
-        ") "
-        "SELECT id, connection_id, connection_name, namespace_id,"
-        "       namespace_name, \"group\", data_id "
-        "FROM duckdb_mcp.nacos_proposals"
-    )

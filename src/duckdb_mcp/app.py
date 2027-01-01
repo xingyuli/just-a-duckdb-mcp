@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from duckdb_mcp import catalog, tools
 from duckdb_mcp.api import create_api_router
-from duckdb_mcp.catalog import module_rows, nacos_proposals
+from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.connections.database import mcp_tools as database_tools
 from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.database.review import DatabaseApprovals
@@ -80,9 +80,9 @@ def main(argv: list[str] | None = None) -> None:
     catalog.init(str(args.catalog))
     catalog.ensure_tokens_table()
     catalog.ensure_projects_table()
-    nacos_proposals.initialize()
     module_rows.migrate_open_catalog()
     module_rows.initialize_database_proposals()
+    module_rows.initialize_nacos_proposals()
 
     # --- In-memory state -------------------------------------------------------
     database_approvals = DatabaseApprovals()

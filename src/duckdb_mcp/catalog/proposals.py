@@ -10,7 +10,7 @@ _SELECT = ", ".join(_COLUMNS)
 
 
 def create(
-    db, proposal_id: str, connection_type: str, token_id: str, prod_involved: bool, wait_seconds: int,
+    db, proposal_id: str, connection_type: str, token_id: str, prod_involved: bool, wait_seconds: float,
 ) -> dict:
     row = db.execute(f"""
         INSERT INTO duckdb_mcp.proposals (id, connection_type, token_id, prod_involved, deadline_at)
@@ -37,8 +37,8 @@ def list_all(db, connection_types: list[str]) -> list[dict]:
 
 
 def transition_waiting(
-    db, connection_type: str, state: str, reason: str | None = None, *,
-    proposal_id: str | None = None, token_id: str | None = None,
+    db, connection_type: str | None, state: str, reason: str | None = None, *,
+    proposal_ids: list[str] | None = None, token_id: str | None = None,
     completing: bool = True, only_due: bool = False,
 ) -> list[dict]:
     """Change only waiting rows, with the persisted deadline taking precedence."""
@@ -47,12 +47,13 @@ def transition_waiting(
         SET state = CASE WHEN deadline_at <= now() THEN 'EXPIRED' ELSE ? END,
             reason = CASE WHEN deadline_at <= now() THEN 'DEADLINE' ELSE ? END,
             completed_at = CASE WHEN deadline_at <= now() OR ? THEN now() ELSE NULL END
-        WHERE connection_type = ? AND state = 'WAIT_FOR_APPROVAL'
-          AND (?::TEXT IS NULL OR id = ?) AND (?::TEXT IS NULL OR token_id = ?)
+        WHERE (?::TEXT IS NULL OR connection_type = ?) AND state = 'WAIT_FOR_APPROVAL'
+          AND (?::TEXT[] IS NULL OR id IN (SELECT unnest(?::TEXT[])))
+          AND (?::TEXT IS NULL OR token_id = ?)
           AND (NOT ? OR deadline_at <= now())
         RETURNING {_SELECT}
-    """, [state, reason, completing, connection_type, proposal_id, proposal_id,
-          token_id, token_id, only_due]).fetchall()
+    """, [state, reason, completing, connection_type, connection_type,
+          proposal_ids, proposal_ids, token_id, token_id, only_due]).fetchall()
     return [dict(zip(_COLUMNS, row)) for row in rows]
 
 

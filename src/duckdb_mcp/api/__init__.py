@@ -24,11 +24,9 @@ from duckdb_mcp.connections.database.settings import (
     update_settings as update_database_settings,
 )
 from duckdb_mcp.connections.database.sql import test_connection as test_database_connection
+from duckdb_mcp.connections.nacos import proposals as nacos_proposals
 from duckdb_mcp.connections.nacos import settings as nacos_settings
-from duckdb_mcp.connections.nacos.api import (
-    list_legacy_approvals as list_legacy_nacos_approvals,
-    register_routes as register_nacos_routes,
-)
+from duckdb_mcp.connections.nacos.api import register_routes as register_nacos_routes
 from duckdb_mcp.connections.nacos.client import NacosError
 from duckdb_mcp.connections.nacos.review import NacosApprovals
 
@@ -361,6 +359,8 @@ def create_api_router(
 
     register_database_routes(router, _check_cookie, database_approvals)
     summaries = {scripts.CONNECTION_TYPE: scripts.summaries}
+    if nacos_approvals is not None:
+        summaries[nacos_proposals.CONNECTION_TYPE] = nacos_proposals.summaries
 
     @router.get("/approvals")
     async def list_approvals(request: Request):
@@ -376,8 +376,6 @@ def create_api_router(
             ]
 
         entries = catalog.transaction(read)
-        if nacos_approvals is not None:
-            entries.extend(list_legacy_nacos_approvals())
         return sorted(entries, key=lambda entry: entry["created_at"], reverse=True)
 
     return router

@@ -279,12 +279,6 @@ def rename_token(token_id: str, name: str) -> dict | None:
                     "UPDATE duckdb_mcp.proposals SET token_id = ? WHERE token_id = ?",
                     [new_id, token_id],
                 )
-            if _table_exists(db, "nacos_proposals"):
-                db.execute(
-                    "UPDATE duckdb_mcp.nacos_proposals SET token_id = ? "
-                    "WHERE token_id = ? AND state = 'WAIT_FOR_APPROVAL'",
-                    [new_id, token_id],
-                )
             db.execute("COMMIT")
         except Exception:
             db.execute("ROLLBACK")
@@ -306,14 +300,7 @@ def revoke_token(token_id: str) -> dict | None:
             ).fetchone()
             if row is not None and _table_exists(db, "proposals"):
                 proposals.transition_waiting(
-                    db, "database", "EXPIRED", "TOKEN_REVOKED", token_id=token_id,
-                )
-            if row is not None and _table_exists(db, "nacos_proposals"):
-                db.execute(
-                    "UPDATE duckdb_mcp.nacos_proposals "
-                    "SET state = 'EXPIRED', reason = 'TOKEN_REVOKED', completed_at = now() "
-                    "WHERE token_id = ? AND state = 'WAIT_FOR_APPROVAL'",
-                    [token_id],
+                    db, None, "EXPIRED", "TOKEN_REVOKED", token_id=token_id,
                 )
             db.execute("COMMIT")
         except Exception:

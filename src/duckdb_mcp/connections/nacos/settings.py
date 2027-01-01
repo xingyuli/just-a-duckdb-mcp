@@ -8,9 +8,8 @@ import duckdb
 from pydantic import BaseModel
 
 from duckdb_mcp import catalog
-from duckdb_mcp.catalog import nacos_proposals
 
-from . import client
+from . import client, proposals
 
 _ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -245,7 +244,7 @@ def save_settings(
                 ],
             )
         if current is not None:
-            nacos_proposals.invalidate_waiting(db, connection_id, all_namespaces=readonly or not same_binding)
+            proposals.invalidate_waiting(db, connection_id, all_namespaces=readonly or not same_binding)
         saved = _read_saved(db, connection_id)
         assert saved is not None
         return saved
@@ -265,7 +264,7 @@ def delete_connection(connection_id: str) -> bool:
             "DELETE FROM duckdb_mcp.nacos_namespace_selections WHERE connection_id = ?",
             [connection_id],
         )
-        nacos_proposals.invalidate_waiting(db, connection_id, all_namespaces=True)
+        proposals.invalidate_waiting(db, connection_id, all_namespaces=True)
         return True
 
     return catalog.transaction(delete)

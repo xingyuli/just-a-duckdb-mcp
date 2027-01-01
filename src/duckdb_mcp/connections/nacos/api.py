@@ -6,16 +6,9 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
-from duckdb_mcp.catalog import nacos_proposals
-
-from . import settings
+from . import proposals, settings
 from .client import NacosError
 from .review import NacosApprovals, outcome
-
-
-def list_legacy_approvals() -> list[dict]:
-    """List Nacos approvals from their operational records during the migration."""
-    return [{"kind": "nacos", **proposal} for proposal in nacos_proposals.list_all()]
 
 
 def register_routes(
@@ -64,7 +57,7 @@ def register_routes(
             check_cookie(request)
             proposal = approvals.finish(proposal_id, state)
             if proposal is None:
-                if nacos_proposals.get(proposal_id) is None:
+                if proposals.get(proposal_id) is None:
                     raise HTTPException(status_code=404, detail="Nacos proposal not found")
                 raise HTTPException(status_code=409, detail="The Nacos proposal is no longer waiting.")
             return outcome(proposal)
