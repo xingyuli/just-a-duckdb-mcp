@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
 from duckdb_mcp.catalog import module_rows
+from duckdb_mcp.connections.database import register as register_database
 from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.connections.database.review import DatabaseApprovals
 from duckdb_mcp.api import create_api_router
@@ -50,7 +51,7 @@ def _build_app(
     app = FastAPI(lifespan=lifespan)
     app.mount("/mcp", mcp_app.streamable_http_app())
     api_router = create_api_router(
-        ui_password, active_sessions, database_approvals=approvals
+        ui_password, active_sessions, modules=(register_database(approvals=approvals),),
     )
     app.include_router(api_router, prefix="/api")
     return app

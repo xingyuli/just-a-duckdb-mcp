@@ -1,6 +1,7 @@
 """JSON API adapter — checks the browser cookie."""
 
 import secrets
+from typing import Union
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.routing import iter_route_contexts
@@ -9,26 +10,7 @@ from starlette.routing import Mount
 
 from duckdb_mcp import catalog
 from duckdb_mcp.catalog import proposals
-from duckdb_mcp.connections.database import scripts
-from duckdb_mcp.connections.database.api import register_routes as register_database_routes
-from duckdb_mcp.connections.database.review import DatabaseApprovals
-from duckdb_mcp.connections.database.settings import (
-    CreateConnectionRequest,
-    UpdateConnectionRequest,
-    browser_connection as database_browser_connection,
-    create_connection as save_database_connection,
-    create_settings as create_database_settings,
-    delete_connection as delete_database_connection,
-    get_saved_connection as get_database_connection,
-    update_connection as update_database_connection,
-    update_settings as update_database_settings,
-)
-from duckdb_mcp.connections.database.sql import test_connection as test_database_connection
-from duckdb_mcp.connections.nacos import proposals as nacos_proposals
-from duckdb_mcp.connections.nacos import settings as nacos_settings
-from duckdb_mcp.connections.nacos.api import register_routes as register_nacos_routes
-from duckdb_mcp.connections.nacos.client import NacosError
-from duckdb_mcp.connections.nacos.review import NacosApprovals
+from duckdb_mcp.connections import ConnectionModule, built_in_modules
 
 
 class LoginRequest(BaseModel):
@@ -56,13 +38,16 @@ def create_api_router(
     ui_password: str,
     active_sessions: set[str],
     *,
-    database_approvals: DatabaseApprovals | None = None,
-    nacos_approvals: NacosApprovals | None = None,
+    modules: tuple[ConnectionModule, ...] | None = None,
 ) -> APIRouter:
-    """Create the ``/api`` router wired to the login password and session store."""
+    """Create the ``/api`` router for the session store and registered modules."""
 
-    if database_approvals is None:
-        database_approvals = DatabaseApprovals()
+    if modules is None:
+        modules = built_in_modules()
+    modules_by_type = {module.connection_type: module for module in modules}
+    modules_by_create_request = {module.create_request: module for module in modules}
+    CreateConnection = Union[tuple(modules_by_create_request)]
+    UpdateConnection = Union[tuple(module.update_request for module in modules)]
 
     router = APIRouter()
 
@@ -162,10 +147,8 @@ def create_api_router(
         if row is None:
             raise HTTPException(status_code=404, detail="Token not found")
 
-        if nacos_approvals is not None:
-            nacos_approvals.wake_completed()
-
-        database_approvals.wake_completed()
+        for module in modules:
+            module.wake_completed()
 
         return row
 
@@ -231,6 +214,9 @@ def create_api_router(
         if outcome == "missing":
             raise HTTPException(status_code=404, detail="Token not found")
 
+    for module in modules:
+        module.register_routes(router, _check_cookie)
+
     @router.get("/connections")
     async def list_connections(request: Request):
         """List all connections. Includes ``password_env``, omits the password value."""
@@ -238,10 +224,10 @@ def create_api_router(
         def read(db):
             connections = []
             for connection in catalog.list_connections(db=db):
-                if connection["connection_type"] == "nacos":
-                    saved = nacos_settings.browser_connection(db, connection)
-                else:
-                    saved = database_browser_connection(db, connection)
+                module = modules_by_type.get(connection["connection_type"])
+                if module is None:
+                    continue
+                saved = module.browser_connection(db, connection)
                 if saved is not None:
                     connections.append(saved)
             return connections
@@ -249,50 +235,20 @@ def create_api_router(
         return catalog.transaction(read)
 
     @router.post("/connections")
-    async def create_connection(
-        body: CreateConnectionRequest | nacos_settings.CreateNacosConnectionRequest,
-        request: Request,
-    ):
+    async def create_connection(body: CreateConnection, request: Request):
         """Create a new connection. Returns 400 when validation rules are violated."""
         _check_cookie(request)
 
-        if isinstance(body, nacos_settings.CreateNacosConnectionRequest):
-            try:
-                return await nacos_settings.save_connection(body)
-            except (catalog.CatalogError, NacosError) as exc:
-                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
-
+        module = modules_by_create_request[type(body)]
         try:
-            settings = create_database_settings(body)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        try:
-            conn = save_database_connection(settings)
+            return await module.create_connection(body)
         except catalog.CatalogError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        return conn
-
-    register_nacos_routes(router, _check_cookie, nacos_approvals)
-
-    @router.post("/connections/test")
-    async def test_connection(body: CreateConnectionRequest, request: Request):
-        """Test a connection without saving it."""
-        _check_cookie(request)
-
-        try:
-            test_database_connection(create_database_settings(body))
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"ok": True}
 
     @router.patch("/connections/{conn_id}")
     async def update_connection(
         conn_id: str,
-        body: UpdateConnectionRequest | nacos_settings.UpdateNacosConnectionRequest,
+        body: UpdateConnection,
         request: Request,
     ):
         """Update (rename) a connection, keeping its id. Returns 400 on validation errors."""
@@ -302,41 +258,19 @@ def create_api_router(
         if existing is None:
             raise HTTPException(status_code=404, detail="Connection not found")
 
-        is_nacos = existing["connection_type"] == "nacos"
-        if isinstance(body, nacos_settings.UpdateNacosConnectionRequest):
-            if not is_nacos:
-                raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
-            previous = nacos_settings.get_saved_connection(conn_id)
-            if previous is None:
-                raise HTTPException(status_code=404, detail="Connection not found")
-            try:
-                saved = await nacos_settings.save_connection(body, previous=previous)
-            except (catalog.CatalogError, NacosError) as exc:
-                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
-            if nacos_approvals is not None:
-                nacos_approvals.wake_completed()
-            return saved
-        if is_nacos:
+        module = modules_by_type.get(existing["connection_type"])
+        if module is None or not isinstance(body, module.update_request):
             raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
 
-        current = get_database_connection(conn_id)
-        if current is None:
-            raise HTTPException(status_code=404, detail="Connection not found")
         try:
-            settings = update_database_settings(body, current)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        try:
-            updated = update_database_connection(conn_id, settings)
+            updated = await module.update_connection(conn_id, body)
         except catalog.CatalogError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         if updated is None:
             raise HTTPException(status_code=404, detail="Connection not found")
 
+        module.wake_completed()
         return updated
 
     @router.delete("/connections/{conn_id}", status_code=204)
@@ -344,23 +278,18 @@ def create_api_router(
         """Delete a saved connection using its connection module."""
         _check_cookie(request)
         existing = catalog.get_connection_by_id(conn_id)
-        is_nacos = existing is not None and existing["connection_type"] == "nacos"
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Connection not found")
+        module = modules_by_type.get(existing["connection_type"])
+        if module is None:
+            raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
         try:
-            deleted = (
-                nacos_settings.delete_connection(conn_id) if is_nacos
-                else delete_database_connection(conn_id)
-            )
+            deleted = module.delete_connection(conn_id)
         except catalog.CatalogError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         if not deleted:
             raise HTTPException(status_code=404, detail="Connection not found")
-        if is_nacos and nacos_approvals is not None:
-            nacos_approvals.wake_completed()
-
-    register_database_routes(router, _check_cookie, database_approvals)
-    summaries = {scripts.CONNECTION_TYPE: scripts.summaries}
-    if nacos_approvals is not None:
-        summaries[nacos_proposals.CONNECTION_TYPE] = nacos_proposals.summaries
+        module.wake_completed()
 
     @router.get("/approvals")
     async def list_approvals(request: Request):
@@ -368,11 +297,13 @@ def create_api_router(
         _check_cookie(request)
 
         def read(db):
-            rows = proposals.list_all(db, list(summaries))
+            rows = proposals.list_all(db, list(modules_by_type))
             return [
                 entry
-                for connection_type, summarize in summaries.items()
-                for entry in summarize(db, [row for row in rows if row["connection_type"] == connection_type])
+                for module in modules
+                for entry in module.summarize_approvals(
+                    db, [row for row in rows if row["connection_type"] == module.connection_type],
+                )
             ]
 
         entries = catalog.transaction(read)

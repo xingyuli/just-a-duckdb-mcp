@@ -15,13 +15,7 @@ from duckdb_mcp import catalog, tools
 from duckdb_mcp.api import create_api_router
 from duckdb_mcp.approval_deadlines import ApprovalDeadlines
 from duckdb_mcp.catalog import module_rows
-from duckdb_mcp.connections.database import mcp_tools as database_tools
-from duckdb_mcp.connections.database import settings as database_settings
-from duckdb_mcp.connections.database.review import DatabaseApprovals
-from duckdb_mcp.connections.nacos import mcp_tools as nacos_tools
-from duckdb_mcp.connections.nacos import settings as nacos_settings
-from duckdb_mcp.connections.nacos.baseline import BaselineCodec
-from duckdb_mcp.connections.nacos.review import NacosApprovals
+from duckdb_mcp.connections import built_in_modules
 
 _PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
@@ -77,37 +71,28 @@ def main(argv: list[str] | None = None) -> None:
         ui_password = secrets.token_urlsafe(16)
         print(ui_password, flush=True)
 
+    deadlines = ApprovalDeadlines()
+    modules = built_in_modules(deadlines.notify)
+
     # --- Catalog ---------------------------------------------------------------
     catalog.init(str(args.catalog))
     catalog.ensure_tokens_table()
     catalog.ensure_projects_table()
-    module_rows.migrate_open_catalog()
+    module_rows.migrate_open_catalog(modules)
 
     # --- In-memory state -------------------------------------------------------
-    deadlines = ApprovalDeadlines()
-    database_approvals = DatabaseApprovals(deadline_changed=deadlines.notify)
-    nacos_approvals = NacosApprovals(deadline_changed=deadlines.notify)
-    wake_approval_waiters = {
-        approvals.connection_type: approvals.wake_waiter
-        for approvals in (database_approvals, nacos_approvals)
-    }
+    wake_approval_waiters = {module.connection_type: module.wake_waiter for module in modules}
 
     # Active browser sessions (cookie values).
     active_sessions: set[str] = set()
 
     # --- Built-in connection packages -----------------------------------------
     mcp_app = tools.create_mcp_server({
-        "database": database_settings.describe_resources,
-        "nacos": nacos_settings.describe_resources,
+        module.connection_type: module.describe_resources for module in modules
     })
-    database_tools.register_tools(mcp_app, database_approvals)
-    nacos_tools.register_tools(mcp_app, BaselineCodec(), nacos_approvals)
-    api_router = create_api_router(
-        ui_password,
-        active_sessions,
-        database_approvals=database_approvals,
-        nacos_approvals=nacos_approvals,
-    )
+    for module in modules:
+        module.register_tools(mcp_app)
+    api_router = create_api_router(ui_password, active_sessions, modules=modules)
 
     # --- FastAPI app with MCP lifespan -----------------------------------------
     @asynccontextmanager
@@ -116,7 +101,9 @@ def main(argv: list[str] | None = None) -> None:
             try:
                 yield
             finally:
-                await nacos_approvals.drain()
+                for module in modules:
+                    if module.drain is not None:
+                        await module.drain()
 
     app = FastAPI(lifespan=lifespan)
 

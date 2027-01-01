@@ -1,16 +1,50 @@
-"""Browser routes for database script review."""
+"""Browser handlers for database connection settings and script review."""
 
 from collections.abc import Callable
 
 from fastapi import APIRouter, HTTPException, Request
 
-from . import scripts
+from duckdb_mcp import catalog
+
+from . import scripts, settings, sql
 from .review import DatabaseApprovals
+
+
+async def create_connection(body: settings.CreateConnectionRequest) -> dict:
+    try:
+        return settings.create_connection(settings.create_settings(body))
+    except catalog.CatalogError:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def update_connection(connection_id: str, body: settings.UpdateConnectionRequest) -> dict | None:
+    current = settings.get_saved_connection(connection_id)
+    if current is None:
+        return None
+
+    try:
+        return settings.update_connection(connection_id, settings.update_settings(body, current))
+    except catalog.CatalogError:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def register_routes(
     router: APIRouter, check_cookie: Callable[[Request], None], approvals: DatabaseApprovals,
 ) -> None:
+    @router.post("/connections/test")
+    async def test_connection(body: settings.CreateConnectionRequest, request: Request):
+        """Test a database connection without saving it."""
+        check_cookie(request)
+        try:
+            sql.test_connection(settings.create_settings(body))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True}
+
     def decision(result: dict | None, changed: bool) -> dict:
         if result is None:
             raise HTTPException(status_code=404, detail="Script not found")

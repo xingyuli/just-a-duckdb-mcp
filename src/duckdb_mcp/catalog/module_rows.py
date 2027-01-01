@@ -1,6 +1,7 @@
 """Upgrade the open catalog to the connection modules and recover approvals."""
 
 from duckdb_mcp import catalog
+from duckdb_mcp.connections import ConnectionModule, built_in_modules
 from duckdb_mcp.connections.database import scripts
 from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.nacos import proposals as nacos_proposals
@@ -12,29 +13,43 @@ _DATABASE_SCRIPTS_MARKER = "serve_database_proposals"
 _NACOS_PROPOSALS_MARKER = "serve_nacos_proposals"
 
 
-def migrate_open_catalog() -> None:
+def migrate_open_catalog(modules: tuple[ConnectionModule, ...] | None = None) -> None:
     """Upgrade the catalog and recover approvals after the token table is ready."""
-    catalog.transaction(_migrate)
+    if modules is None:
+        modules = built_in_modules()
+    catalog.transaction(lambda db: _migrate(db, modules))
 
 
-def _migrate(db) -> None:
+def _migrate(db, modules: tuple[ConnectionModule, ...]) -> None:
     db.execute(
         f"CREATE TABLE IF NOT EXISTS {_MARKERS} ("
         "  name TEXT PRIMARY KEY,"
         "  applied_at TIMESTAMP NOT NULL DEFAULT now()"
         ")"
     )
-    first_database_start = False
-    if not _marker_recorded(db, _CUTOVER_MARKER):
-        first_database_start = not _marker_recorded(db, _DATABASE_SCRIPTS_MARKER)
+    has_legacy_catalog = not _marker_recorded(db, _CUTOVER_MARKER)
+    if has_legacy_catalog:
         _migrate_connections(db)
-        _ensure_proposal_tables(db)
-        _drop_legacy_proposal_tables(db, first_database_start=first_database_start)
-        db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [_CUTOVER_MARKER])
+        _ensure_proposals_table(db)
 
-    scripts.recover(db, after_upgrade=first_database_start)
-    nacos_proposals.recover(db)
+    for module in modules:
+        module.ensure_tables(db)
 
+    recovered = _finish_legacy_upgrade(db) if has_legacy_catalog else set()
+    for module in modules:
+        if module.connection_type not in recovered:
+            module.recover_approvals(db)
+
+
+def _finish_legacy_upgrade(db) -> set[str]:
+    first_database_start = not _marker_recorded(db, _DATABASE_SCRIPTS_MARKER)
+    _drop_legacy_proposal_tables(db, first_database_start=first_database_start)
+    db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [_CUTOVER_MARKER])
+    if first_database_start:
+        # Unexpired write scripts from the original queue can still be decided.
+        scripts.recover(db, after_upgrade=True)
+        return {scripts.CONNECTION_TYPE}
+    return set()
 
 def _drop_legacy_proposal_tables(db, *, first_database_start: bool) -> None:
     # Each serve marker means its old table stopped receiving updates.
@@ -51,28 +66,24 @@ def _drop_legacy_proposal_tables(db, *, first_database_start: bool) -> None:
 
 
 def _migrate_connections(db) -> None:
-    wide = catalog._column_exists("connections", "host", db=db)
-    if wide:
-        unknown = db.execute(
-            "SELECT DISTINCT connection_type FROM duckdb_mcp.connections "
-            "WHERE connection_type NOT IN ('mysql', 'database', 'nacos') "
-            "ORDER BY connection_type"
-        ).fetchall()
-        if unknown:
-            found = ", ".join(repr(row[0]) for row in unknown)
-            raise RuntimeError(f"Cannot copy connection type {found}.")
-
-        # The old parent was a one-time copy and may still have names the wide
-        # rows no longer use. Rebuild from the current rows to keep those names
-        # available, and refresh both extensions from that same snapshot.
-        db.execute("ALTER TABLE duckdb_mcp.connections RENAME TO legacy_connections")
-        db.execute("DROP TABLE IF EXISTS duckdb_mcp.module_connections")
-
-    catalog._ensure_connections_table(db)
-    if not wide:
-        database_settings.ensure_settings_table(db)
-        nacos_settings.ensure_settings_tables(db)
+    if not catalog._column_exists("connections", "host", db=db):
+        catalog._ensure_connections_table(db)
         return
+
+    unknown = db.execute(
+        "SELECT DISTINCT connection_type FROM duckdb_mcp.connections "
+        "WHERE connection_type NOT IN ('mysql', 'database', 'nacos') "
+        "ORDER BY connection_type"
+    ).fetchall()
+    if unknown:
+        found = ", ".join(repr(row[0]) for row in unknown)
+        raise RuntimeError(f"Cannot copy connection type {found}.")
+
+    # Rebuild from the current rows and refresh both historical extensions
+    # from the same snapshot so the staging copy cannot reserve old names.
+    db.execute("ALTER TABLE duckdb_mcp.connections RENAME TO legacy_connections")
+    db.execute("DROP TABLE IF EXISTS duckdb_mcp.module_connections")
+    catalog._ensure_connections_table(db)
 
     username = "username" if catalog._column_exists("legacy_connections", "username", db=db) else "''"
     db.execute(
@@ -86,7 +97,7 @@ def _migrate_connections(db) -> None:
     db.execute("DROP TABLE duckdb_mcp.legacy_connections")
 
 
-def _ensure_proposal_tables(db) -> None:
+def _ensure_proposals_table(db) -> None:
     db.execute(
         "CREATE TABLE IF NOT EXISTS duckdb_mcp.proposals ("
         "  id TEXT PRIMARY KEY,"
@@ -100,8 +111,6 @@ def _ensure_proposal_tables(db) -> None:
         "  completed_at TIMESTAMP"
         ")"
     )
-    scripts.ensure_tables(db)
-    nacos_proposals.ensure_tables(db)
 
 
 def _marker_recorded(db, marker: str) -> bool:

@@ -12,6 +12,7 @@ from duckdb_mcp import catalog
 from duckdb_mcp.app import main
 from duckdb_mcp.api import create_api_router
 from duckdb_mcp.catalog import module_rows
+from duckdb_mcp.connections import built_in_modules
 from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.database import sql as database_sql
 from duckdb_mcp.connections.database.mcp_tools import DatabaseReadRequest, database_read
@@ -346,9 +347,6 @@ def test_connections_page_still_labels_mysql():
 
 
 def test_app_registers_the_database_module_explicitly():
-    """Database tools are registered by name, not discovered through a loader."""
-    source = Path("src/duckdb_mcp/app.py").read_text()
-    assert '"database": database_settings.describe_resources' in source
-    assert "database_tools.register_tools(mcp_app, database_approvals)" in source
-    assert "entry_points" not in source
-    assert "pkgutil" not in source
+    database, nacos = built_in_modules()
+    assert (database.connection_type, nacos.connection_type) == ("database", "nacos")
+    assert database.describe_resources is database_settings.describe_resources

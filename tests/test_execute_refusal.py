@@ -11,6 +11,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from duckdb_mcp import catalog
 from duckdb_mcp.catalog import module_rows
+from duckdb_mcp.connections.database import register as register_database
 from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.connections.database.review import DatabaseApprovals
 from mcp_test_support import bearer_context, create_database_connection
@@ -465,7 +466,7 @@ class TestNotAllReadOnlySucceeds:
             app = FastAPI(lifespan=lifespan)
             app.mount("/mcp", mcp_app.streamable_http_app())
             api_router = create_api_router(
-                pw, active_sessions, database_approvals=approvals
+                pw, active_sessions, modules=(register_database(approvals=approvals),),
             )
             app.include_router(api_router, prefix="/api")
 

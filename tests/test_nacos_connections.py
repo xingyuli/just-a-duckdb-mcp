@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog, app
 from duckdb_mcp.catalog import module_rows
+from duckdb_mcp.connections.nacos import baseline as nacos_baseline
 from duckdb_mcp.connections.nacos import client as nacos_client
 from duckdb_mcp.connections.nacos import mcp_tools as nacos_tools
 from duckdb_mcp.connections.nacos import settings as nacos_settings
@@ -140,7 +141,7 @@ def test_nacos_connection_settings_and_exact_read(tmp_path, monkeypatch, console
     monkeypatch.setenv("UI_PASSWORD", "fixture")
     caplog.set_level("INFO", logger="httpx")
     baselines = BaselineCodec()
-    monkeypatch.setattr(app, "BaselineCodec", lambda: baselines)
+    monkeypatch.setattr(nacos_baseline, "BaselineCodec", lambda: baselines)
 
     def verify(application, **_):
         token = catalog.create_token("nacos-test")
@@ -359,7 +360,7 @@ def test_startup_reconciles_legacy_connections(tmp_path, monkeypatch, console, n
     _seed_legacy_connections(path, nacos_module_started)
     baselines = BaselineCodec()
     monkeypatch.setenv("UI_PASSWORD", "fixture")
-    monkeypatch.setattr(app, "BaselineCodec", lambda: baselines)
+    monkeypatch.setattr(nacos_baseline, "BaselineCodec", lambda: baselines)
 
     def verify(application, **_):
         allowed = [

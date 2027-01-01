@@ -251,7 +251,9 @@ def _open(path: Path) -> None:
 
 def _stage_proposals(db) -> None:
     """Set up the snapshot kept beside the legacy tables in earlier releases."""
-    module_rows._ensure_proposal_tables(db)
+    module_rows._ensure_proposals_table(db)
+    database_scripts.ensure_tables(db)
+    nacos_proposals.ensure_tables(db)
     database_scripts.copy_legacy(db)
     nacos_proposals.copy_legacy(db)
     db.execute("""

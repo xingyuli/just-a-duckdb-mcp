@@ -48,7 +48,7 @@ class NacosApprovals:
 
     connection_type = proposals.CONNECTION_TYPE
 
-    def __init__(self, *, deadline_changed: Callable[[], None]) -> None:
+    def __init__(self, *, deadline_changed: Callable[[], None] | None = None) -> None:
         self._deadline_changed = deadline_changed
         self._pending: dict[str, PendingReview] = {}
         self._publishing: dict[str, asyncio.Task] = {}
@@ -67,7 +67,7 @@ class NacosApprovals:
                 token_id=token_id, wait_seconds=WAIT_SECONDS,
             )
             opened = reason is None
-            if opened:
+            if opened and self._deadline_changed is not None:
                 self._deadline_changed()
             return (proposal_id if opened else None), reason
         finally:

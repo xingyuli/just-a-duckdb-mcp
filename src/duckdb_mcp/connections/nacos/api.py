@@ -11,6 +11,23 @@ from .client import NacosError
 from .review import NacosApprovals, PublishOutcomeStorageError, outcome
 
 
+async def create_connection(body: settings.CreateNacosConnectionRequest) -> dict:
+    try:
+        return await settings.save_connection(body)
+    except NacosError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+async def update_connection(connection_id: str, body: settings.UpdateNacosConnectionRequest) -> dict | None:
+    previous = settings.get_saved_connection(connection_id)
+    if previous is None:
+        return None
+    try:
+        return await settings.save_connection(body, previous=previous)
+    except NacosError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
 def register_routes(
     router: APIRouter, check_cookie: Callable[[Request], None], approvals: NacosApprovals | None,
 ) -> None:
