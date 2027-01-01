@@ -328,13 +328,48 @@ def test_passed_deadline_takes_precedence_over_target_deletion_and_revocation(se
     assert console.publishes == []
 
 
-def test_review_deadline(service, monkeypatch):
+def test_nacos_submission_wakes_idle_deadline_worker(service, monkeypatch):
     web, headers, connection, _ = service
     monkeypatch.setattr(review, "WAIT_SECONDS", 0.5)
     with _pending(web, headers, connection) as (proposal, waiting):
         result = waiting.result(timeout=5)["structuredContent"]
         assert result == {"proposal_id": proposal["id"], "state": "EXPIRED", "reason": "DEADLINE"}
         assert "diff" not in web.get(f"{_QUEUE}/nacos/{proposal['id']}").raise_for_status().json()
+
+
+def test_shared_worker_expires_database_and_nacos_at_their_stored_deadlines(service, console, monkeypatch):
+    web, headers, connection, _ = service
+    mysql = create_database_connection(
+        "mysql_live", "db.example.test", 3306, "SQL_PASSWORD", ["orders"], default_schema="orders"
+    )
+    monkeypatch.setattr(database_scripts, "WAIT_SECONDS", 0.5)
+    open_review = nacos_proposals.open_review
+
+    def open_with_shorter_deadline(proposal_id, **target):
+        target["wait_seconds"] = 1
+        return open_review(proposal_id, **target)
+
+    monkeypatch.setattr(nacos_proposals, "open_review", open_with_shorter_deadline)
+    with _pending(web, headers, connection) as (proposal, waiting):
+        result = _rpc(web, headers, 4, "tools/call", {
+            "name": "database_propose_change",
+            "arguments": {
+                "connection_ids": [mysql["id"]],
+                "request": {"sql": "UPDATE mysql_live.orders.items SET enabled = true"},
+            },
+        })
+        assert result["structuredContent"] == {"state": "EXPIRED"}
+        result = waiting.result(timeout=5)["structuredContent"]
+        assert result == {"proposal_id": proposal["id"], "state": "EXPIRED", "reason": "DEADLINE"}
+
+    completed = web.get(_QUEUE).raise_for_status().json()
+    assert {row["kind"] for row in completed} == {"database", "nacos"}
+    for row in completed:
+        assert (row["state"], row["reason"]) == ("EXPIRED", "DEADLINE")
+        assert row["completed_at"] >= row["deadline_at"]
+    detail = web.get(f"{_QUEUE}/nacos/{proposal['id']}").raise_for_status().json()
+    assert "diff" not in detail
+    assert console.publishes == []
 
 
 def test_mcp_cancellation_expires_review(service):

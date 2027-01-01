@@ -3,8 +3,7 @@
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from duckdb_mcp import catalog
@@ -36,44 +35,15 @@ def _outcome(script: dict, result: dict) -> dict:
 
 
 class DatabaseApprovals:
-    def __init__(self, execute_approved: Callable[[dict], dict] = execute_approved_script) -> None:
+    connection_type = scripts.CONNECTION_TYPE
+
+    def __init__(
+        self, execute_approved: Callable[[dict], dict] = execute_approved_script, *,
+        deadline_changed: Callable[[], None] | None = None,
+    ) -> None:
         self._execute_approved = execute_approved
+        self._deadline_changed = deadline_changed
         self._pending: dict[str, PendingScript] = {}
-        self._deadlines_changed: asyncio.Event | None = None
-
-    @asynccontextmanager
-    async def watch_deadlines(self) -> AsyncIterator[None]:
-        """Run one deadline worker for the lifetime of the application."""
-        changed = asyncio.Event()
-        self._deadlines_changed = changed
-        async with asyncio.TaskGroup() as tasks:
-            worker = tasks.create_task(self._expire_waiting_scripts(changed))
-            try:
-                yield
-            finally:
-                self._deadlines_changed = None
-                worker.cancel()
-
-    async def _expire_waiting_scripts(self, changed: asyncio.Event) -> None:
-        loop = asyncio.get_running_loop()
-        while True:
-            changed.clear()
-            scan_started = loop.time()
-            try:
-                expired, delay = proposals.expire_due(scripts.CONNECTION_TYPE)
-            except Exception:
-                _logger.exception("Could not expire overdue database reviews")
-                wake_at = loop.time() + 1
-            else:
-                for proposal_id in expired:
-                    self._wake(proposal_id)
-                wake_at = None if delay is None else scan_started + delay
-
-            try:
-                async with asyncio.timeout_at(wake_at):
-                    await changed.wait()
-            except TimeoutError:
-                pass
 
     async def submit(
         self, connection_ids: list[str], sql: str, prod_involved: bool, token_id: str,
@@ -88,8 +58,8 @@ class DatabaseApprovals:
             except catalog.CatalogError:
                 return {"state": "EXPIRED"}
 
-            if self._deadlines_changed is not None:
-                self._deadlines_changed.set()
+            if self._deadline_changed is not None:
+                self._deadline_changed()
             await pending.event.wait()
             if pending.completion_error is not None:
                 return {"state": "FAILED", "error": pending.completion_error}
@@ -111,7 +81,7 @@ class DatabaseApprovals:
         if not changed:
             return script, False
         if script["state"] == "EXPIRED":
-            self._wake(proposal_id)
+            self.wake_waiter(proposal_id)
             return _outcome(script, {}) | {"reason": script["reason"]}, True
 
         try:
@@ -134,13 +104,13 @@ class DatabaseApprovals:
                 pending.completion_error = error
             return {"state": "FAILED", "error": error}, True
         finally:
-            self._wake(proposal_id)
+            self.wake_waiter(proposal_id)
         return _outcome({"state": state, "reason": reason}, result), True
 
     def decline(self, proposal_id: str, state: str, reason: str | None = None) -> tuple[dict | None, bool]:
         script, changed = scripts.decide(proposal_id, state, reason)
         if changed:
-            self._wake(proposal_id)
+            self.wake_waiter(proposal_id)
             result = _outcome(script, {})
             if script["state"] == "EXPIRED":
                 result["reason"] = script["reason"]
@@ -149,10 +119,10 @@ class DatabaseApprovals:
 
     def wake_completed(self) -> None:
         if self._pending:
-            for proposal_id in proposals.completed_ids(scripts.CONNECTION_TYPE, list(self._pending)):
-                self._wake(proposal_id)
+            for proposal_id in proposals.completed_ids(self.connection_type, list(self._pending)):
+                self.wake_waiter(proposal_id)
 
-    def _wake(self, proposal_id: str) -> None:
+    def wake_waiter(self, proposal_id: str) -> None:
         pending = self._pending.get(proposal_id)
         if pending is not None:
             pending.loop.call_soon_threadsafe(pending.event.set)

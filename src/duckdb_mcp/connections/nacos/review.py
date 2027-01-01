@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from difflib import unified_diff
 
@@ -39,7 +40,10 @@ def outcome(proposal: dict) -> dict:
 class NacosApprovals:
     """Share review content between MCP and the browser on the application event loop."""
 
-    def __init__(self):
+    connection_type = proposals.CONNECTION_TYPE
+
+    def __init__(self, *, deadline_changed: Callable[[], None]) -> None:
+        self._deadline_changed = deadline_changed
         self._pending: dict[str, PendingReview] = {}
         self._publishing: dict[str, asyncio.Task] = {}
 
@@ -57,6 +61,8 @@ class NacosApprovals:
                 token_id=token_id, wait_seconds=WAIT_SECONDS,
             )
             opened = reason is None
+            if opened:
+                self._deadline_changed()
             return (proposal_id if opened else None), reason
         finally:
             if not opened:
@@ -65,15 +71,7 @@ class NacosApprovals:
     async def wait(self, proposal_id: str) -> dict:
         pending = self._pending[proposal_id]
         try:
-            async with asyncio.timeout(WAIT_SECONDS):
-                await pending.event.wait()
-        except TimeoutError:
-            if self.finish(proposal_id, "EXPIRED", "DEADLINE") is None:
-                proposal = proposals.get(proposal_id)
-                if proposal["state"] == "PUBLISHING":
-                    await pending.event.wait()
-                else:
-                    self._wake(proposal_id)
+            await pending.event.wait()
         finally:
             if proposal_id in self._pending:
                 self.finish(proposal_id, "EXPIRED", "CALL_CANCELLED")
@@ -100,7 +98,7 @@ class NacosApprovals:
             selection_id=baseline.selection_id if baseline is not None else None,
         )
         if proposal is None or proposal["state"] != "PUBLISHING":
-            self._wake(proposal_id)
+            self.wake_waiter(proposal_id)
         if credentials is None:
             return proposal
 
@@ -126,7 +124,7 @@ class NacosApprovals:
                 state, reason = "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"
             return self._record_publish(proposal_id, pending, state, reason)
         finally:
-            self._wake(proposal_id)
+            self.wake_waiter(proposal_id)
             self._publishing.pop(proposal_id)
 
     def _record_publish(
@@ -150,16 +148,16 @@ class NacosApprovals:
     ) -> dict | None:
         proposal = proposals.finish_waiting(proposal_id, state, reason)
         if proposal is not None:
-            self._wake(proposal_id)
+            self.wake_waiter(proposal_id)
         return proposal
 
     def wake_completed(self) -> None:
         """Release reviews completed by a connection edit or token revocation."""
         if self._pending:
-            for proposal_id in shared_proposals.completed_ids(proposals.CONNECTION_TYPE, list(self._pending)):
-                self._wake(proposal_id)
+            for proposal_id in shared_proposals.completed_ids(self.connection_type, list(self._pending)):
+                self.wake_waiter(proposal_id)
 
-    def _wake(self, proposal_id: str) -> None:
+    def wake_waiter(self, proposal_id: str) -> None:
         pending = self._pending.pop(proposal_id, None)
         if pending is not None:
             pending.event.set()

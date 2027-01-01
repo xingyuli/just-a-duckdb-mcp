@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from duckdb_mcp import catalog, tools
 from duckdb_mcp.api import create_api_router
+from duckdb_mcp.approval_deadlines import ApprovalDeadlines
 from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.connections.database import mcp_tools as database_tools
 from duckdb_mcp.connections.database import settings as database_settings
@@ -83,8 +84,13 @@ def main(argv: list[str] | None = None) -> None:
     module_rows.migrate_open_catalog()
 
     # --- In-memory state -------------------------------------------------------
-    database_approvals = DatabaseApprovals()
-    nacos_approvals = NacosApprovals()
+    deadlines = ApprovalDeadlines()
+    database_approvals = DatabaseApprovals(deadline_changed=deadlines.notify)
+    nacos_approvals = NacosApprovals(deadline_changed=deadlines.notify)
+    wake_approval_waiters = {
+        approvals.connection_type: approvals.wake_waiter
+        for approvals in (database_approvals, nacos_approvals)
+    }
 
     # Active browser sessions (cookie values).
     active_sessions: set[str] = set()
@@ -106,7 +112,7 @@ def main(argv: list[str] | None = None) -> None:
     # --- FastAPI app with MCP lifespan -----------------------------------------
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async with database_approvals.watch_deadlines(), mcp_app.session_manager.run():
+        async with deadlines.watch(wake_approval_waiters), mcp_app.session_manager.run():
             try:
                 yield
             finally:
