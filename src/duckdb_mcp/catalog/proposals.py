@@ -9,6 +9,22 @@ _COLUMNS = (
 _SELECT = ", ".join(_COLUMNS)
 
 
+def ensure_table(db) -> None:
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS duckdb_mcp.proposals (
+            id TEXT PRIMARY KEY,
+            connection_type TEXT NOT NULL,
+            token_id TEXT NOT NULL,
+            prod_involved BOOLEAN NOT NULL,
+            state TEXT NOT NULL DEFAULT 'WAIT_FOR_APPROVAL',
+            reason TEXT,
+            created_at TIMESTAMP NOT NULL DEFAULT now(),
+            deadline_at TIMESTAMP NOT NULL,
+            completed_at TIMESTAMP
+        )
+    """)
+
+
 def create(
     db, proposal_id: str, connection_type: str, token_id: str, prod_involved: bool, wait_seconds: float,
 ) -> dict:

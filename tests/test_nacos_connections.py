@@ -18,7 +18,6 @@ from duckdb_mcp.connections.nacos import mcp_tools as nacos_tools
 from duckdb_mcp.connections.nacos import settings as nacos_settings
 from duckdb_mcp.connections.nacos.baseline import Baseline, BaselineCodec
 from test_mcp_list_connections import _mcp_session, _rpc
-from test_module_migration import _STAGED_COPY_MARKER, _connect, _create_legacy_tables, _insert_connection
 from mcp_test_support import create_database_connection
 
 _ENDPOINT = "https://nacos.example.test/console"
@@ -279,170 +278,11 @@ def test_nacos_connection_settings_and_exact_read(tmp_path, monkeypatch, console
     app.main(["--catalog", str(tmp_path / "catalog.duckdb"), "--theme", "pebble", "--profile", "debug"])
 
 
-def _seed_legacy_connections(path, nacos_module_started):
-    db = _connect(path)
-    try:
-        _create_legacy_tables(db)
-        _insert_connection(
-            db, id="billing-db", name="billing", username="billing_user", host="initial.example.test",
-            port=3306, password_env="DB_PASSWORD", allowed_databases='["old"]',
-            default_schema="old", created_at="2024-01-02",
-        )
-        _insert_connection(
-            db, id="before-copy", name="old_nacos", username="old_user", password_env="OLD_PASSWORD",
-            connection_type="nacos", endpoint="https://old.example.test", endpoint_revision="old-revision",
-            created_at="2024-01-03",
-        )
-
-        def copy_connections():
-            db.execute("""
-                INSERT INTO module_connections
-                SELECT id, name, CASE WHEN connection_type = 'mysql' THEN 'database' ELSE connection_type END,
-                       username, password_env, readonly, prod, created_at FROM connections
-            """)
-            db.execute("""
-                CREATE TABLE database_connections AS
-                SELECT id AS connection_id, 'mysql' AS engine, host, port, allowed_databases, default_schema
-                FROM connections WHERE connection_type = 'mysql'
-            """)
-            db.execute("""
-                CREATE TABLE nacos_connections AS
-                SELECT id AS connection_id, endpoint, endpoint_revision
-                FROM connections WHERE connection_type = 'nacos'
-            """)
-
-        db.execute("""
-            CREATE TABLE module_connections (
-                id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, connection_type TEXT NOT NULL,
-                username TEXT NOT NULL DEFAULT '', password_env TEXT, readonly BOOLEAN NOT NULL DEFAULT false,
-                prod BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMP NOT NULL DEFAULT now()
-            )
-        """)
-        db.execute("CREATE TABLE migration_markers (name TEXT PRIMARY KEY, applied_at TIMESTAMP DEFAULT now())")
-        db.execute("INSERT INTO migration_markers (name) VALUES (?)", [_STAGED_COPY_MARKER])
-        if not nacos_module_started:
-            copy_connections()
-
-        # The legacy routes wrote these edits and creates to the wide rows.
-        db.execute("""
-            UPDATE connections SET name = 'billing_renamed', host = 'latest.example.test', port = 3307,
-                   allowed_databases = '["new", "latest"]', default_schema = 'latest'
-            WHERE id = 'billing-db'
-        """)
-        db.execute(
-            "UPDATE connections SET name = 'nacos_live', endpoint = ?, "
-            "endpoint_revision = 'live-revision', username = ?, password_env = ?, "
-            "readonly = true, prod = true WHERE id = 'before-copy'",
-            [_ENDPOINT, _SETTINGS["username"], _SETTINGS["password_env"]],
-        )
-        _insert_connection(
-            db, id="after-copy", name="billing", username=_SETTINGS["username"],
-            password_env=_SETTINGS["password_env"], connection_type="nacos",
-            endpoint=_ENDPOINT, endpoint_revision="new-revision", created_at="2024-01-04",
-        )
-        db.execute(
-            "INSERT INTO nacos_namespace_selections VALUES "
-            "('before-copy', ?, 'Development', 'dev-selection'), "
-            "('before-copy', 'public', 'Public', 'public-selection'), "
-            "('after-copy', 'public', 'Public', 'new-selection')",
-            [_DEV_ID],
-        )
-        if nacos_module_started:
-            copy_connections()
-            db.execute("INSERT INTO migration_markers (name) VALUES ('serve_nacos_connections')")
-    finally:
-        db.close()
-
-
-@pytest.mark.parametrize("nacos_module_started", [False, True], ids=["first-copy", "nacos-module"])
-def test_startup_reconciles_legacy_connections(tmp_path, monkeypatch, console, nacos_module_started):
-    path = tmp_path / "catalog.duckdb"
-    _seed_legacy_connections(path, nacos_module_started)
-    baselines = BaselineCodec()
-    monkeypatch.setenv("UI_PASSWORD", "fixture")
-    monkeypatch.setattr(nacos_baseline, "BaselineCodec", lambda: baselines)
-
-    def verify(application, **_):
-        allowed = [
-            {"namespace_id": _DEV_ID, "namespace_name": "Development"},
-            {"namespace_id": "public", "namespace_name": "Public"},
-        ]
-        saved = nacos_settings.get_saved_connection("before-copy")
-        expected = {
-            **_SETTINGS, "id": "before-copy", "name": "nacos_live", "connection_type": "nacos",
-            "readonly": True, "prod": True,
-        }
-        assert {key: saved[key] for key in expected} == expected
-        assert saved["endpoint_revision"] == "live-revision"
-        assert saved["allowed_namespaces"] == [
-            {**allowed[0], "selection_id": "dev-selection"},
-            {**allowed[1], "selection_id": "public-selection"},
-        ]
-        assert nacos_settings.get_saved_connection("after-copy")["endpoint_revision"] == "new-revision"
-
-        token = catalog.create_token("migrated-reader")
-        with TestClient(application, base_url="http://127.0.0.1:8000") as web:
-            web.post("/api/login", json={"password": "fixture"}).raise_for_status()
-            entries = {row["id"]: row for row in web.get("/api/connections").raise_for_status().json()}
-            assert set(entries) == {"billing-db", "before-copy", "after-copy"}
-            assert entries["before-copy"] == {
-                **expected, "allowed_namespaces": allowed, "endpoint_revision": "live-revision",
-                "created_at": saved["created_at"].isoformat(),
-            }
-            billing = entries["billing-db"]
-            assert billing["name"] == "billing_renamed"
-            assert billing["host"] == "latest.example.test"
-            assert billing["port"] == 3307
-            assert billing["allowed_databases"] == ["latest", "new"]
-            assert billing["default_schema"] == "latest"
-            assert entries["after-copy"]["name"] == "billing"
-            assert entries["after-copy"]["endpoint_revision"] == "new-revision"
-
-            headers = _mcp_session(web, token["secret"])
-            result = _rpc(web, headers, 2, "tools/call", {"name": "list_connections"})
-            entries = {row["id"]: row for row in result["structuredContent"]["result"]}
-            assert entries["before-copy"] == {
-                "id": "before-copy", "name": "nacos_live", "connection_type": "nacos",
-                "readonly": True, "prod": True, "allowed_namespaces": allowed,
-            }
-            assert entries["billing-db"] == {
-                "id": "billing-db", "name": "billing_renamed", "connection_type": "database",
-                "engine": "mysql", "readonly": False, "prod": False,
-                "allowed_databases": ["latest", "new"],
-            }
-            result = _rpc(web, headers, 3, "tools/call", {
-                "name": "nacos_read_config",
-                "arguments": {"connection_id": "after-copy", "request": _TARGET},
-            })["structuredContent"]
-            assert result["content"] == _CONTENT
-            assert baselines.resolve(result["baseline"]) == Baseline(
-                "after-copy", _ENDPOINT, "new-revision", "new-selection", "public",
-                "DEFAULT_GROUP", "application.yaml", _RECORD_ID, _DIGEST,
-            )
-
-            edited = web.patch("/api/connections/before-copy", json={
-                "connection_type": "nacos", "name": "nacos_edited",
-            }).raise_for_status().json()
-            assert edited["id"] == "before-copy"
-            assert edited["name"] == "nacos_edited"
-            assert edited in web.get("/api/connections").raise_for_status().json()
-            assert nacos_settings.get_saved_connection("before-copy") == {**saved, "name": "nacos_edited"}
-
-    args = ["--catalog", str(path), "--theme", "pebble", "--profile", "debug"]
-    monkeypatch.setattr("uvicorn.run", verify)
-    app.main(args)
-    saved = catalog.list_connections()
-    monkeypatch.setattr("uvicorn.run", lambda *_args, **_kwargs: None)
-    app.main(args)
-    assert catalog.list_connections() == saved
-    assert nacos_settings.get_saved_connection("after-copy")["allowed_namespaces"][0]["selection_id"] == "new-selection"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["labels", "deselect", "reselect", "repoint", "credentials"])
 async def test_in_flight_read_checks_endpoint_and_selection(tmp_path, console, change):
     catalog.init(str(tmp_path / "catalog.duckdb"))
-    module_rows.migrate_open_catalog()
+    module_rows.initialize_open_catalog()
     stored = nacos_settings.save_settings(
         "nacos_main", **_SETTINGS, readonly=False, prod=False, namespaces={"public": "Public"},
     )

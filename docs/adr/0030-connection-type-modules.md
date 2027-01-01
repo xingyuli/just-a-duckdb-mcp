@@ -2,7 +2,7 @@
 
 A connection type is a module under `duckdb_mcp.connections`. Database and Nacos ship in this process. They are not separate deployments. The app registers each built-in module explicitly. A new type adds a module and one registration. It does not add columns to the shared tables, and it does not edit another connection module.
 
-This narrows [ADR 0010](0010-run-module-and-catalog-module.md) and [ADR 0012](0012-four-packages.md). The catalog module still owns the catalog file, the catalog lock, tokens, and projects. It also owns the parent rows below. Type-specific settings, proposal payloads, MCP tools, and approval effects live in the connection module. The running implementation design still describes the wide tables until that migration lands.
+This narrows [ADR 0010](0010-run-module-and-catalog-module.md) and [ADR 0012](0012-four-packages.md). The catalog module owns the catalog file, the catalog lock, tokens, projects, and the parent rows below. Type-specific settings, proposal payloads, MCP tools, and approval effects live in the connection module. The [implementation design](../design.md) describes the current layout.
 
 ## Parent tables
 
@@ -37,7 +37,11 @@ State stays free text. A script can still be `APPROVED`. A Nacos change proposal
 
 The catalog applies one deadline assignment to every waiting proposal: a passed `deadline_at` stores `EXPIRED` and `DEADLINE` before any other outcome. Approve refuses a waiting script after that deadline while its MCP call is still waiting. Token revocation expires every waiting proposal for that token. Renaming a token rewrites `proposals.token_id` in every state so completed history stays on the renamed token.
 
-Startup migrates a current catalog once. A stored `mysql` or `database` connection becomes `connection_type = 'database'` with `engine = 'mysql'`. A stored `nacos` connection becomes `connection_type = 'nacos'`. Each script and each Nacos proposal becomes a parent row plus its extension. Migrated scripts have an empty `completed_at`. Their `deadline_at` is `created_at` plus 900 seconds. The migration then drops `scripts`, `nacos_proposals`, and the type-specific columns on `connections`.
+## Catalog cutover
+
+The one-time upgrade moved connection settings and proposals into the shared rows and their extensions. It preserved connection, namespace selection, and proposal IDs. Old `mysql` connections became `database` connections with `engine = 'mysql'`. The upgrade removed the old `scripts` and `nacos_proposals` tables and the type-specific columns on `connections`.
+
+If an older backup still uses the previous layout, make a copy and open it once using commit `1546800`. Then use the upgraded copy with the current version.
 
 ## Extensions owned by the modules
 

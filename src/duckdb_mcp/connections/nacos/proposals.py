@@ -32,56 +32,6 @@ def ensure_tables(db) -> None:
     """)
 
 
-def repair_legacy_token_attribution(db) -> None:
-    """Restore the recorded token ID where the staged token postdates the proposal."""
-    db.execute("""
-        UPDATE duckdb_mcp.proposals AS p
-        SET token_id = n.token_id
-        FROM duckdb_mcp.nacos_proposals n
-        WHERE p.id = n.id AND p.connection_type = 'nacos' AND p.token_id <> n.token_id
-          AND EXISTS (
-              SELECT 1 FROM duckdb_mcp.tokens t
-              WHERE t.id = p.token_id AND t.created_at > p.created_at
-          )
-    """)
-
-
-def copy_legacy(db) -> None:
-    """Import the target and metadata recorded by the legacy approval flow."""
-    # Before shared token renames, only a waiting legacy row could get a
-    # newer token ID. Keep a staged rename when its token predates submission.
-    db.execute("""
-        UPDATE duckdb_mcp.proposals AS p
-        SET token_id = CASE WHEN p.state = 'WAIT_FOR_APPROVAL' AND NOT EXISTS (
-                SELECT 1 FROM duckdb_mcp.tokens t
-                WHERE t.id = p.token_id AND t.created_at <= n.created_at
-            ) THEN n.token_id ELSE p.token_id END,
-            prod_involved = n.prod_involved, state = n.state, reason = n.reason,
-            created_at = n.created_at, deadline_at = n.deadline_at, completed_at = n.completed_at
-        FROM duckdb_mcp.nacos_proposals n
-        WHERE p.id = n.id AND p.connection_type = 'nacos'
-    """)
-    db.execute("""
-        INSERT INTO duckdb_mcp.proposals (
-            id, connection_type, token_id, prod_involved, state, reason,
-            created_at, deadline_at, completed_at
-        )
-        SELECT id, 'nacos', token_id, prod_involved, state, reason,
-               created_at, deadline_at, completed_at
-        FROM duckdb_mcp.nacos_proposals n
-        WHERE NOT EXISTS (
-            SELECT 1 FROM duckdb_mcp.proposals p WHERE p.id = n.id AND p.connection_type = 'nacos'
-        )
-    """)
-    db.execute("""
-        INSERT OR REPLACE INTO duckdb_mcp.nacos_proposal_targets (
-            proposal_id, connection_id, connection_name, namespace_id, namespace_name, "group", data_id
-        )
-        SELECT id, connection_id, connection_name, namespace_id, namespace_name, "group", data_id
-        FROM duckdb_mcp.nacos_proposals
-    """)
-
-
 def recover(db) -> None:
     """Expire abandoned reviews and record unresolved publish attempts."""
     proposals.transition_waiting(db, CONNECTION_TYPE, "EXPIRED", "RESTART")

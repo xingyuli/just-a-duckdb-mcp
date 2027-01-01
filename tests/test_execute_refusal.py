@@ -30,8 +30,7 @@ def _setup_catalog_with_connections(
     conn_a is ``srv1`` (writable), conn_b is ``srv2`` (writable).
     """
     catalog.init(db_path)
-    catalog.ensure_tokens_table()
-    module_rows.migrate_open_catalog()
+    module_rows.initialize_open_catalog()
 
     token = catalog.create_token("test-token")
 
@@ -62,8 +61,7 @@ def _setup_catalog_with_readonly_connections(
 ) -> tuple[str, dict, dict]:
     """Initialise a fresh catalog with two READ-ONLY connections."""
     catalog.init(db_path)
-    catalog.ensure_tokens_table()
-    module_rows.migrate_open_catalog()
+    module_rows.initialize_open_catalog()
 
     token = catalog.create_token("test-token")
 
@@ -402,8 +400,7 @@ class TestNotAllReadOnlySucceeds:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             catalog.init(db_path)
-            catalog.ensure_tokens_table()
-            module_rows.migrate_open_catalog()
+            module_rows.initialize_open_catalog()
 
             token = catalog.create_token("test-token")
             secret = token["secret"]

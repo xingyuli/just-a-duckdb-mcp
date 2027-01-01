@@ -397,7 +397,7 @@ def test_restart_expires_leftover_review(service, tmp_path):
         group="DEFAULT_GROUP", data_id="application.yaml", token_id=token["id"], wait_seconds=900,
     ) is None
     catalog.init(str(tmp_path / "catalog.duckdb"))
-    module_rows.migrate_open_catalog()
+    module_rows.initialize_open_catalog()
     detail = web.get(f"{_QUEUE}/nacos/leftover").raise_for_status().json()
     assert detail["state"] == "EXPIRED"
     assert detail["reason"] == "RESTART"
@@ -663,7 +663,7 @@ def test_restart_records_unresolved_claim_as_unknown(service, console, tmp_path)
     assert proposal["state"] == "PUBLISHING"
     assert credentials is not None
     catalog.init(str(tmp_path / "catalog.duckdb"))
-    module_rows.migrate_open_catalog()
+    module_rows.initialize_open_catalog()
     url = f"{_QUEUE}/nacos/unresolved"
     assert web.post(f"{url}/approve").raise_for_status().json() == {
         "proposal_id": "unresolved", "state": "OUTCOME_UNKNOWN", "reason": "RESTART",
@@ -726,7 +726,7 @@ def test_persistent_outcome_write_failure_reports_error_and_preserves_claim(serv
         assert "diff" not in detail
 
     assert writes == 2
-    module_rows.migrate_open_catalog()
+    module_rows.initialize_open_catalog()
     assert web.post(f"{url}/approve").raise_for_status().json() == {
         "proposal_id": proposal["id"], "state": "OUTCOME_UNKNOWN", "reason": "RESTART",
     }

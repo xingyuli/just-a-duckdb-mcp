@@ -115,8 +115,7 @@ def _register_fixture(deadline_changed):
 def test_third_registration_works_on_an_already_upgraded_catalog(tmp_path, monkeypatch):
     catalog_path = str(tmp_path / "catalog.duckdb")
     catalog.init(catalog_path)
-    catalog.ensure_tokens_table()
-    module_rows.migrate_open_catalog()
+    module_rows.initialize_open_catalog()
     old_token = catalog.create_token("fixture-restart")
     catalog.transaction(lambda db: proposals.create(db, "fixture-restart", "fixture", old_token["id"], False, 900))
 

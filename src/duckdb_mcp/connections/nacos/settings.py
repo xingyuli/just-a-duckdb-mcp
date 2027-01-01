@@ -46,20 +46,6 @@ def ensure_settings_tables(db) -> None:
     """)
 
 
-def migrate_legacy_settings(db) -> None:
-    db.execute("DROP TABLE IF EXISTS duckdb_mcp.nacos_connections")
-    ensure_settings_tables(db)
-    endpoint, revision = (
-        column if catalog._column_exists("legacy_connections", column, db=db) else "NULL"
-        for column in ("endpoint", "endpoint_revision")
-    )
-    db.execute(
-        "INSERT INTO duckdb_mcp.nacos_connections (connection_id, endpoint, endpoint_revision) "
-        f"SELECT id, {endpoint}, {revision} FROM duckdb_mcp.legacy_connections "
-        "WHERE connection_type = 'nacos'"
-    )
-
-
 class NamespaceDiscoveryRequest(BaseModel):
     endpoint: str
     username: str

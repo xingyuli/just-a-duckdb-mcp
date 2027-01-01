@@ -22,7 +22,6 @@ from duckdb_mcp.connections.database.review import DatabaseApprovals
 from duckdb_mcp.api import create_api_router
 from mcp_test_support import bearer_context, create_database_connection, mcp_app
 from test_mcp_list_connections import _mcp_session, _rpc
-from test_module_migration import _connect, _create_legacy_tables
 
 
 # ---------------------------------------------------------------------------
@@ -41,8 +40,7 @@ def _build_app(
         active_sessions = set()
     if catalog_path is not None:
         catalog.init(catalog_path)
-        catalog.ensure_tokens_table()
-        module_rows.migrate_open_catalog()
+        module_rows.initialize_open_catalog()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -71,8 +69,7 @@ def _login(client: TestClient, password: str) -> str:
 def _setup_catalog_and_token(db_path: str) -> str:
     """Initialise a fresh catalog and return a valid bearer token."""
     catalog.init(db_path)
-    catalog.ensure_tokens_table()
-    module_rows.migrate_open_catalog()
+    module_rows.initialize_open_catalog()
 
     token = catalog.create_token("test-token")
     return token["secret"]
@@ -119,8 +116,7 @@ class TestStartupExpiry:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             catalog.init(db_path)
-            catalog.ensure_tokens_table()
-            module_rows.migrate_open_catalog()
+            module_rows.initialize_open_catalog()
 
             # Create a script that is WAIT_FOR_APPROVAL.
             script = database_scripts.create(
@@ -138,7 +134,7 @@ class TestStartupExpiry:
             database_scripts.decide(interrupted["id"], "EXECUTING")
 
             # Run startup expiry.
-            module_rows.migrate_open_catalog()
+            module_rows.initialize_open_catalog()
 
             # The waiting script is now EXPIRED.
             s1 = database_scripts.get(script["id"])
@@ -163,19 +159,11 @@ class TestStartupExpiry:
 
 def test_shared_deadline_worker_expires_scripts_with_full_executor(tmp_path, monkeypatch):
     catalog_path = tmp_path / "test.duckdb"
-    with _connect(catalog_path) as legacy:
-        _create_legacy_tables(legacy)
-        legacy.execute("""
-            INSERT INTO scripts (id, connection_ids, sql, created_at)
-            VALUES ('migrated-review', '[]', 'UPDATE t SET x = 1', now())
-        """)
-
     monkeypatch.setenv("UI_PASSWORD", "fixture")
-    monkeypatch.setattr(database_scripts, "WAIT_SECONDS", 4)
+    monkeypatch.setattr(database_scripts, "WAIT_SECONDS", 1)
     applications = []
     monkeypatch.setattr("uvicorn.run", lambda instance, **_: applications.append(instance))
     app.main(["--catalog", str(catalog_path), "--theme", "pebble", "--profile", "debug"])
-    monkeypatch.setattr(database_scripts, "WAIT_SECONDS", 1)
     token = catalog.create_token("test-token")
     connection = _create_test_connection()
     connection_ids = [connection["id"]]
@@ -213,15 +201,7 @@ def test_shared_deadline_worker_expires_scripts_with_full_executor(tmp_path, mon
                 assert request.result(timeout=5)["structuredContent"] == {"state": "EXPIRED"}
 
             reviews = web.get("/api/approvals").raise_for_status().json()
-            waiting = [row for row in reviews if row["state"] == "WAIT_FOR_APPROVAL"]
-            assert [row["id"] for row in waiting] == ["migrated-review"]
-
-            limit = time.monotonic() + 5
-            while waiting and time.monotonic() < limit:
-                time.sleep(.05)
-                reviews = web.get("/api/approvals").raise_for_status().json()
-                waiting = [row for row in reviews if row["state"] == "WAIT_FOR_APPROVAL"]
-            assert len(reviews) == 3
+            assert len(reviews) == 2
             for review in reviews:
                 assert review["state"] == "EXPIRED"
                 assert review["reason"] == "DEADLINE"
@@ -341,8 +321,7 @@ class TestLateApproveRejected:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             catalog.init(db_path)
-            catalog.ensure_tokens_table()
-            module_rows.migrate_open_catalog()
+            module_rows.initialize_open_catalog()
 
             script = database_scripts.create(
                 ["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False,
@@ -385,8 +364,7 @@ class TestExecutedSqlEmpty:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             catalog.init(db_path)
-            catalog.ensure_tokens_table()
-            module_rows.migrate_open_catalog()
+            module_rows.initialize_open_catalog()
 
             script = database_scripts.create(
                 ["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False,
@@ -405,8 +383,7 @@ class TestExecutedSqlEmpty:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             catalog.init(db_path)
-            catalog.ensure_tokens_table()
-            module_rows.migrate_open_catalog()
+            module_rows.initialize_open_catalog()
 
             token = catalog.create_token("my-token")
             script = database_scripts.create(

@@ -76,9 +76,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # --- Catalog ---------------------------------------------------------------
     catalog.init(str(args.catalog))
-    catalog.ensure_tokens_table()
-    catalog.ensure_projects_table()
-    module_rows.migrate_open_catalog(modules)
+    module_rows.initialize_open_catalog(modules)
 
     # --- In-memory state -------------------------------------------------------
     wake_approval_waiters = {module.connection_type: module.wake_waiter for module in modules}

@@ -1,6 +1,5 @@
 """Durable SQL and connection links for database proposals."""
 
-import json
 import uuid
 
 from duckdb_mcp import catalog
@@ -25,50 +24,6 @@ def ensure_tables(db) -> None:
             PRIMARY KEY (proposal_id, connection_id)
         )
     """)
-
-
-def copy_legacy(db) -> None:
-    """Import scripts, replacing any rows from the earlier staging copy."""
-    token_id = (
-        "COALESCE(token_id, '')" if catalog._column_exists("scripts", "token_id", db=db) else "''"
-    )
-    db.execute("""
-        DELETE FROM duckdb_mcp.proposals
-        WHERE connection_type = 'database' AND id IN (SELECT id FROM duckdb_mcp.scripts)
-    """)
-    db.execute(f"""
-        INSERT INTO duckdb_mcp.proposals (
-            id, connection_type, token_id, prod_involved, state, reason,
-            created_at, deadline_at, completed_at
-        )
-        SELECT id, 'database', {token_id}, prod_involved, state, reason,
-               created_at, created_at + INTERVAL {WAIT_SECONDS} SECOND, NULL
-        FROM duckdb_mcp.scripts
-    """)
-    db.execute("""
-        INSERT OR REPLACE INTO duckdb_mcp.database_scripts (proposal_id, sql, executed_sql)
-        SELECT id, sql, executed_sql FROM duckdb_mcp.scripts
-    """)
-    db.execute("""
-        DELETE FROM duckdb_mcp.database_script_connections
-        WHERE proposal_id IN (SELECT id FROM duckdb_mcp.scripts)
-    """)
-    rows = db.execute("SELECT id, connection_ids FROM duckdb_mcp.scripts").fetchall()
-    _store_links(db, [
-        (proposal_id, connection_id)
-        for proposal_id, raw in rows
-        for connection_id in _legacy_connection_ids(raw)
-    ])
-
-
-def _legacy_connection_ids(raw: str | None) -> list[str]:
-    try:
-        ids = json.loads(raw)
-    except (TypeError, json.JSONDecodeError):
-        return []
-    if not isinstance(ids, list):
-        return []
-    return list(dict.fromkeys(value for value in ids if isinstance(value, str)))
 
 
 def _store_links(db, links: list[tuple[str, str]]) -> None:
@@ -192,11 +147,9 @@ def finish_execution(proposal_id: str, state: str, reason: str | None = None) ->
     catalog.transaction(change)
 
 
-def recover(db, *, after_upgrade: bool) -> None:
+def recover(db) -> None:
     """Expire abandoned reviews and record an interrupted execution."""
-    proposals.transition_waiting(
-        db, CONNECTION_TYPE, "EXPIRED", "RESTART", only_due=after_upgrade,
-    )
+    proposals.transition_waiting(db, CONNECTION_TYPE, "EXPIRED", "RESTART")
     proposals.finish_claimed(
         db, CONNECTION_TYPE, "EXECUTING", "FAILED",
         "The service restarted while running the script. The SQL outcome is unknown.",

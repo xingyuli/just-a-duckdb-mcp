@@ -27,7 +27,7 @@ def register(
     return ConnectionModule(
         connection_type=scripts.CONNECTION_TYPE,
         ensure_tables=_ensure_tables,
-        recover_approvals=partial(scripts.recover, after_upgrade=False),
+        recover_approvals=scripts.recover,
         create_request=settings.CreateConnectionRequest,
         update_request=settings.UpdateConnectionRequest,
         create_connection=api.create_connection,

@@ -40,8 +40,7 @@ def _build_app(
         active_sessions = set()
     if catalog_path is not None:
         catalog.init(catalog_path)
-        catalog.ensure_tokens_table()
-        module_rows.migrate_open_catalog()
+        module_rows.initialize_open_catalog()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -70,8 +69,7 @@ def _login(client: TestClient, password: str) -> str:
 def _setup_catalog_and_token(db_path: str) -> str:
     """Initialise a fresh catalog and return a valid bearer token."""
     catalog.init(db_path)
-    catalog.ensure_tokens_table()
-    module_rows.migrate_open_catalog()
+    module_rows.initialize_open_catalog()
 
     token = catalog.create_token("test-token")
     return token["secret"]
@@ -1042,8 +1040,7 @@ class TestScriptsList:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             catalog.init(db_path)
-            catalog.ensure_tokens_table()
-            module_rows.migrate_open_catalog()
+            module_rows.initialize_open_catalog()
 
             # Create scripts directly in the catalog.
             database_scripts.create(["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False)

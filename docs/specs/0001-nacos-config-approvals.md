@@ -4,7 +4,7 @@
 
 **Tracking issue** — [#16 Nacos config approvals](https://github.com/xingyuli/just-a-duckdb-mcp/issues/16).
 
-This records the requirements for the first release. See the [request workflow](README.md) and the [current implementation design](../design.md). The implementation design describes the tables in the running code. [ADR 0030](../adr/0030-connection-type-modules.md) is the accepted catalog shape for the migration that follows this revision.
+This records the requirements for the first release. See the [request workflow](README.md), the [current implementation design](../design.md), and [ADR 0030](../adr/0030-connection-type-modules.md) for the catalog layout.
 
 An agent can propose replacing the content of one existing Nacos configuration. A person reviews the exact change in the same Web UI queue as MySQL write scripts. Approval rereads the config and, if the record ID and content digest still match the reviewed baseline, sends one stock Nacos compare-and-swap (CAS) publish. The read and publish are separate operations. Stock Nacos can recreate a config deleted after the final read or update a replacement record with the same digest.
 

@@ -31,8 +31,7 @@ def _build_app(
 
     if catalog_path is not None:
         catalog.init(catalog_path)
-        catalog.ensure_tokens_table()
-        module_rows.migrate_open_catalog()
+        module_rows.initialize_open_catalog()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

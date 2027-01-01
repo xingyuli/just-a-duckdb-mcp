@@ -26,23 +26,6 @@ def ensure_settings_table(db) -> None:
     """)
 
 
-def migrate_legacy_settings(db) -> None:
-    db.execute("DROP TABLE IF EXISTS duckdb_mcp.database_connections")
-    ensure_settings_table(db)
-    default_schema = (
-        "default_schema"
-        if catalog._column_exists("legacy_connections", "default_schema", db=db)
-        else "json_extract_string(allowed_databases, '$[0]')"
-    )
-    db.execute(
-        "INSERT INTO duckdb_mcp.database_connections "
-        "(connection_id, engine, host, port, allowed_databases, default_schema) "
-        f"SELECT id, ?, host, port, allowed_databases, {default_schema} "
-        "FROM duckdb_mcp.legacy_connections WHERE connection_type IN ('mysql', 'database')",
-        [MYSQL_ENGINE],
-    )
-
-
 class CreateConnectionRequest(BaseModel):
     connection_type: Literal["database", "mysql"] = "database"
     name: str

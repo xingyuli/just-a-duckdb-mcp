@@ -26,7 +26,7 @@ The browser's httpOnly cookie identifies an in-memory login session. MCP tool ca
 
 The catalog stores each connection's ID, name, connection type, username, credential environment variable, flags, and creation time in `connections`. The database module stores the engine, host, port, allowed databases, and default schema in `database_connections`. The Nacos module stores the Console endpoint and endpoint revision in `nacos_connections` and the selections in `nacos_namespace_selections`. See [connection type modules](adr/0030-connection-type-modules.md).
 
-The catalog upgrades older files in one transaction. It moves connection settings into module tables, imports legacy proposals for types that still served them from the old tables, and drops `scripts` and `nacos_proposals`. Connection IDs, namespace selection IDs, and proposal IDs stay the same. For Nacos history, the upgrade restores the token ID recorded in the legacy proposal if the current token ID refers to a token created after submission. Later starts use the shared rows.
+Startup creates the shared tables for a new catalog and uses each registered module to set up its extension tables and recover approvals. Catalogs with the older layout require the [one-time upgrade](adr/0030-connection-type-modules.md#catalog-cutover) before startup.
 
 ## Nacos connection reads
 
@@ -51,13 +51,13 @@ stateDiagram-v2
 
 `database_propose_change` stores the SQL and connection IDs in the database extension and stores the token, production flag, deadline, and outcome in the shared proposal. The call awaits an asynchronous event. A timely approval claims the script and returns the execution result to the waiting call when it finishes. See [catalog locking](adr/0015-catalog-lock-and-approval-event.md) and [connection modules](adr/0030-connection-type-modules.md).
 
-The first import from the old script table preserves unexpired reviews and completed history with their original IDs. Approve and Reject work for migrated reviews. Ignore requires an open MCP call. Later restarts expire abandoned reviews and record a failure when the process stopped during execution. An interrupted script's SQL outcome may be unknown.
+Ignore requires an open MCP call. Startup expires abandoned reviews and records a failure when the process stopped during execution. An interrupted script's SQL outcome may be unknown.
 
 ## Approvals
 
 **Approvals** at `/approvals` lists pending and completed database scripts and Nacos proposals. **Review** opens a waiting script's submitted SQL, or a waiting Nacos proposal's target and content diff. The dialog shows the state and the production flag recorded at submission. **Approve and run**, **Approve and publish**, **Reject**, and **Ignore** call the decision routes. Completed rows open in **View details**. See [ApprovalsView.vue](../frontend/src/views/ApprovalsView.vue).
 
-One [background task](../src/duckdb_mcp/approval_deadlines.py) waits for the next stored deadline or a new submission. The catalog expires all due waiting proposals in one transaction, including migrated write scripts with no live call. The worker then asks each proposal's connection module to signal its waiter. A browser decision on a still-waiting proposal at or after its deadline records `EXPIRED` with reason `DEADLINE`. Revoking a token expires its waiting proposals and wakes their calls. See [the wait registries](adr/0020-wait-registry-is-created-in-app.md).
+One [background task](../src/duckdb_mcp/approval_deadlines.py) waits for the next stored deadline or a new submission. The catalog expires all due waiting proposals in one transaction. The worker then asks each proposal's connection module to signal its waiter. A browser decision on a still-waiting proposal at or after its deadline records `EXPIRED` with reason `DEADLINE`. Revoking a token expires its waiting proposals and wakes their calls. See [the wait registries](adr/0020-wait-registry-is-created-in-app.md).
 
 Database approval runs the submitted statements in order using the current saved connection settings. The service adds no transaction wrapper, so a failure can leave earlier statements applied. Confirm successful writes by reading the affected rows through a separate `database_read`. See [approved script execution](adr/0008-approved-script-runs-as-written.md).
 

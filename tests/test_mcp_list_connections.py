@@ -25,8 +25,7 @@ from mcp_test_support import bearer_context, create_database_connection
 def _setup_catalog(db_path: str) -> str:
     """Initialise a fresh catalog and return a valid bearer token."""
     catalog.init(db_path)
-    catalog.ensure_tokens_table()
-    module_rows.migrate_open_catalog()
+    module_rows.initialize_open_catalog()
 
     token = catalog.create_token("test-token")
     return token["secret"]

@@ -34,8 +34,7 @@ def _build_app(
 
     if catalog_path is not None:
         catalog.init(catalog_path)
-        catalog.ensure_tokens_table()
-        module_rows.migrate_open_catalog()
+        module_rows.initialize_open_catalog()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -530,44 +529,6 @@ class TestAllowedDatabaseOrder:
             )
         finally:
             tmpdir.cleanup()
-
-
-def test_catalog_migrates_legacy_default_schema_once(tmp_path):
-    catalog.init(str(tmp_path / "legacy.duckdb"))
-    catalog.execute("""
-        CREATE TABLE duckdb_mcp.connections (
-            id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, username TEXT NOT NULL,
-            host TEXT, port INTEGER, password_env TEXT NOT NULL, allowed_databases TEXT,
-            readonly BOOLEAN DEFAULT false, prod BOOLEAN DEFAULT false,
-            connection_type TEXT NOT NULL, endpoint TEXT, endpoint_revision TEXT,
-            created_at TIMESTAMP DEFAULT now()
-        )
-    """)
-    stored = '["z_default", "a_archive", "b_current"]'
-    catalog.execute("""
-        INSERT INTO duckdb_mcp.connections
-            (id, name, username, password_env, host, port, allowed_databases,
-             connection_type, endpoint, endpoint_revision)
-        VALUES ('mysql-id', 'mysql_fixture', 'reader', 'DB_PASSWORD', 'db.example.com', 3306, ?,
-                'mysql', NULL, NULL),
-               ('nacos-id', 'nacos_fixture', 'reader', 'NACOS_PASSWORD', NULL, NULL, NULL,
-                'nacos', 'https://nacos.example.test/console', 'old-revision')
-    """, [stored])
-
-    module_rows.migrate_open_catalog()
-    mysql = database_settings.get_saved_connection("mysql-id")
-    assert mysql["default_schema"] == "z_default"
-    assert mysql["allowed_databases"] == ["a_archive", "b_current", "z_default"]
-    assert catalog.execute(
-        "SELECT default_schema FROM duckdb_mcp.database_connections WHERE connection_id = 'nacos-id'"
-    ).fetchone() is None
-
-    database_settings.update_connection("mysql-id", {"default_schema": "b_current"})
-    module_rows.migrate_open_catalog()
-    assert catalog.execute("""
-        SELECT allowed_databases, default_schema FROM duckdb_mcp.database_connections WHERE connection_id = 'mysql-id'
-    """).fetchone() == (stored, "b_current")
-    assert database_settings.get_saved_connection("mysql-id")["default_schema"] == "b_current"
 
 
 # ---------------------------------------------------------------------------

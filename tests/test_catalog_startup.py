@@ -1,0 +1,191 @@
+"""Exercise initialization and recovery of the current catalog."""
+
+import duckdb
+import pytest
+from fastapi.testclient import TestClient
+
+from duckdb_mcp import catalog
+from duckdb_mcp.app import main
+from duckdb_mcp.catalog import module_rows, proposals
+from duckdb_mcp.connections.database import scripts as database_scripts
+from duckdb_mcp.connections.nacos import proposals as nacos_proposals
+from duckdb_mcp.connections.nacos import settings as nacos_settings
+from mcp_test_support import create_database_connection
+
+
+def _query(sql: str, params: list | None = None):
+    return catalog.execute(sql, params).fetchall()
+
+
+def _table_names() -> set[str]:
+    return {row[0] for row in _query(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_catalog = 'duckdb_mcp'"
+    )}
+
+
+def test_transaction_commits_and_rolls_back_together(tmp_path):
+    """Two statements commit together, and a raised exception rolls both back."""
+    catalog.init(str(tmp_path / "tx.duckdb"))
+
+    def setup(db):
+        db.execute("CREATE TABLE duckdb_mcp.tx_probe (id INTEGER)")
+
+    catalog.transaction(setup)
+
+    def insert_both(db):
+        db.execute("INSERT INTO duckdb_mcp.tx_probe VALUES (1)")
+        db.execute("INSERT INTO duckdb_mcp.tx_probe VALUES (2)")
+
+    catalog.transaction(insert_both)
+    assert _query("SELECT id FROM duckdb_mcp.tx_probe ORDER BY id") == [(1,), (2,)]
+
+    def insert_and_fail(db):
+        db.execute("INSERT INTO duckdb_mcp.tx_probe VALUES (3)")
+        db.execute("INSERT INTO duckdb_mcp.tx_probe VALUES (4)")
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        catalog.transaction(insert_and_fail)
+    assert _query("SELECT id FROM duckdb_mcp.tx_probe ORDER BY id") == [(1,), (2,)]
+
+
+def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
+    catalog.init(str(tmp_path / "fresh.duckdb"))
+    module_rows.initialize_open_catalog()
+
+    assert _query(
+        "SELECT column_name, is_nullable FROM information_schema.columns "
+        "WHERE table_catalog = 'duckdb_mcp' AND table_name = 'connections' "
+        "ORDER BY ordinal_position"
+    ) == [
+        ("id", "NO"),
+        ("name", "NO"),
+        ("connection_type", "NO"),
+        ("username", "NO"),
+        ("password_env", "YES"),
+        ("readonly", "NO"),
+        ("prod", "NO"),
+        ("created_at", "NO"),
+    ]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.connections") == [(0,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.proposals") == [(0,)]
+    assert "nacos_namespace_selections" in _table_names()
+    assert not any(name.startswith("nacos_namespace_selections_") for name in _table_names())
+
+    database = create_database_connection(
+        name="billing",
+        host="db.example.com",
+        port=3306,
+        password_env="BILLING_PASSWORD",
+        allowed_databases=["z", "a"],
+        default_schema="a",
+        username="root",
+        prod=True,
+    )
+    script = database_scripts.create([database["id"]], "SELECT 1", True, None)
+    nacos = nacos_settings.save_settings(
+        "nacos_main", "https://nacos.example.test/console", "reader", "NACOS_PASSWORD",
+        readonly=False, prod=False, namespaces={"public": "Public"},
+    )
+    token = catalog.create_token("writer")
+    assert nacos_proposals.open_review(
+        "prop-after", connection_id=nacos["id"], endpoint=nacos["endpoint"],
+        endpoint_revision=nacos["endpoint_revision"], namespace_id="public",
+        selection_id=nacos["allowed_namespaces"][0]["selection_id"], group="DEFAULT_GROUP",
+        data_id="application.yaml", token_id=token["id"], wait_seconds=30,
+    ) is None
+
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.connections") == [(2,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.proposals") == [(2,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_connections") == [(1,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_connections") == [(1,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_scripts") == [(1,)]
+    assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_proposal_targets") == [(1,)]
+    assert {"scripts", "nacos_proposals", "migration_markers"}.isdisjoint(_table_names())
+    assert catalog.get_connection_by_id(database["id"])["connection_type"] == "database"
+    assert database["allowed_databases"] == ["a", "z"]
+    assert database["default_schema"] == "a"
+    assert nacos_settings.get_saved_connection(nacos["id"]) == nacos
+    assert database_scripts.get(script["id"])["token_id"] is None
+    assert nacos_proposals.get("prop-after")["state"] == "WAIT_FOR_APPROVAL"
+
+    waiting = database_scripts.create([database["id"]], "UPDATE t SET a = 2", True, token["id"])
+    completed = database_scripts.create([database["id"]], "UPDATE t SET a = 3", True, token["id"])
+    database_scripts.decide(completed["id"], "REJECTED")
+    renamed = catalog.rename_token(token["id"], "renamed-writer")
+    assert database_scripts.get(waiting["id"])["token_id"] == renamed["id"]
+    assert database_scripts.get(completed["id"])["token_id"] == renamed["id"]
+    assert nacos_proposals.get("prop-after")["token_id"] == renamed["id"]
+
+    catalog.revoke_token(renamed["id"])
+    assert _query(
+        "SELECT connection_type, state, reason FROM duckdb_mcp.proposals WHERE token_id = ? "
+        "ORDER BY connection_type, state", [renamed["id"]],
+    ) == [
+        ("database", "EXPIRED", "TOKEN_REVOKED"),
+        ("database", "REJECTED", None),
+        ("nacos", "EXPIRED", "TOKEN_REVOKED"),
+    ]
+
+
+@pytest.mark.parametrize(("table", "columns"), [
+    ("connections", "id TEXT, host TEXT"),
+    ("module_connections", "id TEXT"),
+    ("scripts", "id TEXT"),
+    ("nacos_proposals", "id TEXT"),
+])
+def test_startup_rejects_a_legacy_catalog_before_writing(tmp_path, monkeypatch, table, columns):
+    path = tmp_path / "legacy.duckdb"
+    with duckdb.connect(str(path)) as old:
+        old.execute(f"CREATE TABLE {table} ({columns})")
+        old.execute(f"INSERT INTO {table} (id) VALUES ('existing')")
+
+    monkeypatch.setenv("UI_PASSWORD", "fixture")
+    with pytest.raises(RuntimeError, match="Legacy catalog layout.*1546800"):
+        main(["--catalog", str(path), "--theme", "pebble", "--profile", "debug"])
+
+    assert _table_names() == {table}
+    assert _query(f"SELECT id FROM duckdb_mcp.{table}") == [("existing",)]
+
+
+def test_startup_recovers_only_the_open_profile_catalog(tmp_path, monkeypatch):
+    monkeypatch.setenv("UI_PASSWORD", "fixture")
+    monkeypatch.setattr("uvicorn.run", lambda *_args, **_kwargs: None)
+    live_path = tmp_path / "live.duckdb"
+    debug_path = tmp_path / "debug.duckdb"
+
+    def start(path, theme, profile):
+        main(["--catalog", str(path), "--theme", theme, "--profile", profile])
+
+    def save_database(name):
+        return create_database_connection(
+            name, "db.example.com", 3306, "DB_PASSWORD", ["main"],
+            username="reader", default_schema="main",
+        )
+
+    start(live_path, "ruby", "live")
+    live = save_database("live_db")
+    start(debug_path, "pebble", "debug")
+    debug = save_database("debug_db")
+
+    def seed(db):
+        proposals.create(db, "debug-script", "database", "", False, -1)
+        proposals.create(db, "debug-future", "nacos", "", False, 900)
+        proposals.create(db, "debug-publishing", "nacos", "", False, 900)
+        proposals.transition_waiting(db, "nacos", "PUBLISHING", proposal_ids=["debug-publishing"], completing=False)
+
+    catalog.transaction(seed)
+    start(live_path, "ruby", "live")
+    assert _query("SELECT id FROM duckdb_mcp.connections") == [(live["id"],)]
+    assert _query("SELECT id FROM duckdb_mcp.proposals") == []
+
+    start(debug_path, "pebble", "debug")
+    assert _query("SELECT id FROM duckdb_mcp.connections") == [(debug["id"],)]
+    assert _query(
+        "SELECT id, state, reason, completed_at IS NOT NULL FROM duckdb_mcp.proposals ORDER BY id"
+    ) == [
+        ("debug-future", "EXPIRED", "RESTART", True),
+        ("debug-publishing", "OUTCOME_UNKNOWN", "RESTART", True),
+        ("debug-script", "EXPIRED", "DEADLINE", True),
+    ]
