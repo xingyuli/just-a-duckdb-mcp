@@ -28,9 +28,7 @@ def ensure_tables(db) -> None:
 
 
 def copy_legacy(db) -> None:
-    """Refresh the staged script rows from the legacy table before serving them."""
-    if not catalog._table_exists(db, "scripts"):
-        return
+    """Import scripts, replacing any rows from the earlier staging copy."""
     token_id = (
         "COALESCE(token_id, '')" if catalog._column_exists("scripts", "token_id", db=db) else "''"
     )

@@ -874,7 +874,7 @@ class TestConcurrentQueryAndExecute:
 
             pw = secrets.token_urlsafe(16)
             active_sessions: set[str] = set()
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = _build_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 

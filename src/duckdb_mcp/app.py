@@ -81,8 +81,6 @@ def main(argv: list[str] | None = None) -> None:
     catalog.ensure_tokens_table()
     catalog.ensure_projects_table()
     module_rows.migrate_open_catalog()
-    module_rows.initialize_database_proposals()
-    module_rows.initialize_nacos_proposals()
 
     # --- In-memory state -------------------------------------------------------
     database_approvals = DatabaseApprovals()

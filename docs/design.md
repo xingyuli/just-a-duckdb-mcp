@@ -24,7 +24,9 @@ The browser's httpOnly cookie identifies an in-memory login session. MCP tool ca
 
 ## Saved connections
 
-The catalog stores each connection's ID, name, connection type, username, credential environment variable, flags, and creation time in `connections`. The database module stores the engine, host, port, allowed databases, and default schema in `database_connections`. The Nacos module stores the Console endpoint and endpoint revision in `nacos_connections` and the selections in `nacos_namespace_selections`. Startup moves settings from older catalog rows into these tables and preserves connection IDs and namespace selection IDs. See [connection type modules](adr/0030-connection-type-modules.md).
+The catalog stores each connection's ID, name, connection type, username, credential environment variable, flags, and creation time in `connections`. The database module stores the engine, host, port, allowed databases, and default schema in `database_connections`. The Nacos module stores the Console endpoint and endpoint revision in `nacos_connections` and the selections in `nacos_namespace_selections`. See [connection type modules](adr/0030-connection-type-modules.md).
+
+The catalog upgrades older files in one transaction. It moves connection settings into module tables, imports legacy proposals for types that still served them from the old tables, and drops `scripts` and `nacos_proposals`. Connection IDs, namespace selection IDs, and proposal IDs stay the same. For Nacos history, the upgrade restores the token ID recorded in the legacy proposal if the current token ID refers to a token created after submission. Later starts use the shared rows.
 
 ## Nacos connection reads
 
@@ -48,7 +50,7 @@ stateDiagram-v2
 
 `database_propose_change` stores the SQL and connection IDs in the database extension and stores the token, production flag, deadline, and outcome in the shared proposal. The call waits up to 900 seconds for a decision on a per-script `threading.Event`. A decision after the deadline records `EXPIRED` with reason `DEADLINE`. Revoking the submitting token expires its waiting proposals and wakes their calls. A timely approval claims the script and returns the execution result to the waiting call when it finishes. See [catalog locking](adr/0015-catalog-lock-and-approval-event.md), the [wait registry](adr/0020-wait-registry-is-created-in-app.md), and [connection modules](adr/0030-connection-type-modules.md).
 
-The first startup with this layout refreshes the script copy from the legacy catalog and preserves unexpired reviews and completed history with their original IDs. Approve and Reject work for migrated reviews. Ignore requires an open MCP call. Later restarts expire abandoned reviews and record a failure when the process stopped during execution. An interrupted script's SQL outcome may be unknown.
+The first import from the old script table preserves unexpired reviews and completed history with their original IDs. Approve and Reject work for migrated reviews. Ignore requires an open MCP call. Later restarts expire abandoned reviews and record a failure when the process stopped during execution. An interrupted script's SQL outcome may be unknown.
 
 ## Approvals
 
@@ -56,6 +58,6 @@ The first startup with this layout refreshes the script copy from the legacy cat
 
 Database approval runs the submitted statements in order using the current saved connection settings. The service adds no transaction wrapper, so a failure can leave earlier statements applied. Confirm successful writes by reading the affected rows through a separate `database_read`. See [approved script execution](adr/0008-approved-script-runs-as-written.md).
 
-Nacos change proposals store the target and display labels in `nacos_proposal_targets`, with the token, production flag, timestamps, and outcome in `proposals`. The original and replacement config content are held in process memory for review and publishing. The first startup with this layout refreshes the copy from the legacy table. On restart, waiting reviews expire and unresolved publish claims become `OUTCOME_UNKNOWN`. Both stay in Approvals under their original IDs.
+Nacos change proposals store the target and display labels in `nacos_proposal_targets`, with the token, production flag, timestamps, and outcome in `proposals`. The original and replacement config content are held in process memory for review and publishing. On restart, waiting reviews expire and unresolved publish claims become `OUTCOME_UNKNOWN`. Both stay in Approvals under their original IDs.
 
 Nacos approval claims the proposal under the catalog lock. After the lock is released, the publish rechecks that the saved Console can publish, rereads the exact target, and sends at most one compare-and-swap request when the record ID and digest still match. The service records the outcome before waking the MCP caller. If the catalog write fails after a claim, the caller receives an unconfirmed outcome and startup recovers the durable claim. See [Nacos config approvals](specs/0001-nacos-config-approvals.md#approval-lifecycle).

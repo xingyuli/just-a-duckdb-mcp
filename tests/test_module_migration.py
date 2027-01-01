@@ -1,4 +1,4 @@
-"""Exercise catalog upgrades and the staged proposal copy."""
+"""Exercise the catalog cutover from legacy and staged layouts."""
 
 from pathlib import Path
 
@@ -18,6 +18,8 @@ _MYSQL_CREATED = "2024-01-02 03:04:05.123456"
 _DATABASE_CREATED = "2024-02-03 04:05:06"
 _NACOS_CREATED = "2024-03-04 05:06:07"
 _ALLOWED = '["z", "a"]'
+_STAGED_COPY_MARKER = "copy_connections_and_proposals"
+_LEGACY_PROPOSAL_TABLES = {"scripts", "nacos_proposals"}
 
 
 def _query(sql: str, params: list | None = None):
@@ -244,6 +246,20 @@ def _seed_named_connection(path: Path, connection_id: str, name: str) -> None:
 
 def _open(path: Path) -> None:
     catalog.init(str(path))
+    catalog.ensure_tokens_table()
+
+
+def _stage_proposals(db) -> None:
+    """Set up the snapshot kept beside the legacy tables in earlier releases."""
+    module_rows._ensure_proposal_tables(db)
+    database_scripts.copy_legacy(db)
+    nacos_proposals.copy_legacy(db)
+    db.execute("""
+        CREATE TABLE duckdb_mcp.migration_markers (
+            name TEXT PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT now()
+        )
+    """)
+    db.execute("INSERT INTO duckdb_mcp.migration_markers (name) VALUES (?)", [_STAGED_COPY_MARKER])
 
 
 def test_transaction_commits_and_rolls_back_together(tmp_path):
@@ -272,11 +288,11 @@ def test_transaction_commits_and_rolls_back_together(tmp_path):
     assert _query("SELECT id FROM duckdb_mcp.tx_probe ORDER BY id") == [(1,), (2,)]
 
 
-def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
-    """Connections move into the module tables and old proposal rows stay available."""
+def test_legacy_catalog_is_migrated_once_and_keeps_ids(tmp_path):
     path = tmp_path / "populated.duckdb"
     _seed_populated(path)
     _open(path)
+    catalog.execute("UPDATE duckdb_mcp.scripts SET created_at = now() WHERE id = 'script-wait'")
 
     old_connections = _query(
         "SELECT id, name, CASE WHEN connection_type = 'mysql' THEN 'database' ELSE connection_type END, "
@@ -288,13 +304,18 @@ def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
         "ORDER BY connection_id, namespace_id"
     )
     old_scripts = _query(
-        "SELECT id, connection_ids, sql, state, reason, executed_sql, prod_involved, "
-        "token_id, created_at FROM duckdb_mcp.scripts ORDER BY id"
+        "SELECT id, 'database', COALESCE(token_id, ''), prod_involved, state, reason, "
+        "created_at, created_at + INTERVAL 900 SECOND, NULL FROM duckdb_mcp.scripts ORDER BY id"
     )
-    old_nacos = _query(
-        "SELECT id, connection_id, connection_name, namespace_id, namespace_name, "
-        '"group", data_id, token_id, prod_involved, state, reason, created_at, '
-        "deadline_at, completed_at FROM duckdb_mcp.nacos_proposals ORDER BY id"
+    old_script_payloads = _query("SELECT id, sql, executed_sql FROM duckdb_mcp.scripts ORDER BY id")
+    old_nacos_times = _query("SELECT id, created_at, deadline_at FROM duckdb_mcp.nacos_proposals ORDER BY id")
+    old_nacos_history = _query(
+        "SELECT id, 'nacos', token_id, prod_involved, state, reason, created_at, deadline_at, completed_at "
+        "FROM duckdb_mcp.nacos_proposals WHERE state = 'PUBLISHED'"
+    )
+    old_nacos_targets = _query(
+        'SELECT id, connection_id, connection_name, namespace_id, namespace_name, "group", data_id '
+        "FROM duckdb_mcp.nacos_proposals ORDER BY id"
     )
 
     module_rows.migrate_open_catalog()
@@ -305,6 +326,7 @@ def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
     ) == old_connections
     assert "module_connections" not in _table_names()
     assert "legacy_connections" not in _table_names()
+    assert _LEGACY_PROPOSAL_TABLES.isdisjoint(_table_names())
     assert _query(
         "SELECT connection_id, namespace_id, namespace_name, selection_id "
         "FROM duckdb_mcp.nacos_namespace_selections "
@@ -314,18 +336,6 @@ def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
         ("nacos-1", "dev-ns", "Development", "sel-dev"),
         ("nacos-1", "public", "Public", "sel-public"),
     ]
-    assert _query(
-        "SELECT id, connection_ids, sql, state, reason, executed_sql, prod_involved, "
-        "token_id, created_at FROM duckdb_mcp.scripts ORDER BY id"
-    ) == old_scripts
-    assert _query(
-        "SELECT token_id FROM duckdb_mcp.scripts WHERE id = 'script-notoken'"
-    ) == [(None,)]
-    assert _query(
-        "SELECT id, connection_id, connection_name, namespace_id, namespace_name, "
-        '"group", data_id, token_id, prod_involved, state, reason, created_at, '
-        "deadline_at, completed_at FROM duckdb_mcp.nacos_proposals ORDER BY id"
-    ) == old_nacos
     assert _query(
         "SELECT table_name FROM information_schema.tables "
         "WHERE table_catalog = 'duckdb_mcp' AND table_name LIKE '%selection%'"
@@ -356,27 +366,12 @@ def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
     )]
 
     assert _query(
-        "SELECT id, connection_type, token_id, prod_involved, state, reason, completed_at "
+        "SELECT id, connection_type, token_id, prod_involved, state, reason, created_at, deadline_at, completed_at "
         "FROM duckdb_mcp.proposals WHERE connection_type = 'database' ORDER BY id"
-    ) == [
-        ("script-badlinks", "database", "token-2", False, "FAILED", "boom", None),
-        ("script-done", "database", "token-1", False, "APPROVED", None, None),
-        ("script-ignored", "database", "token-2", True, "IGNORED", None, None),
-        ("script-notoken", "database", "", False, "EXPIRED", "DEADLINE", None),
-        ("script-rejected", "database", "token-2", False, "REJECTED", "no", None),
-        ("script-wait", "database", "token-1", True, "WAIT_FOR_APPROVAL", None, None),
-    ]
+    ) == old_scripts
     assert _query(
-        "SELECT COUNT(*) FROM duckdb_mcp.proposals p "
-        "JOIN duckdb_mcp.scripts s ON s.id = p.id "
-        "WHERE p.created_at = s.created_at "
-        "AND p.deadline_at = s.created_at + INTERVAL 900 SECOND "
-        "AND p.completed_at IS NULL"
-    ) == [(6,)]
-    assert _query(
-        "SELECT proposal_id, sql, executed_sql FROM duckdb_mcp.database_scripts "
-        "WHERE proposal_id = 'script-done'"
-    ) == [("script-done", "UPDATE t SET a = 1", "UPDATE t SET a = 1")]
+        "SELECT proposal_id, sql, executed_sql FROM duckdb_mcp.database_scripts ORDER BY proposal_id"
+    ) == old_script_payloads
     assert set(_query(
         "SELECT proposal_id, connection_id FROM duckdb_mcp.database_script_connections"
     )) == {
@@ -386,29 +381,20 @@ def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
     }
 
     assert _query(
-        "SELECT p.id, p.connection_type, p.token_id, p.prod_involved, p.state, p.reason, "
-        "p.deadline_at = n.deadline_at, p.completed_at IS NOT DISTINCT FROM n.completed_at, "
-        "p.created_at = n.created_at "
-        "FROM duckdb_mcp.proposals p "
-        "JOIN duckdb_mcp.nacos_proposals n ON n.id = p.id "
-        "ORDER BY p.id"
-    ) == [
-        ("nacos-prop-published", "nacos", "token-1", True, "PUBLISHED", None, True, True, True),
-        ("nacos-prop-wait", "nacos", "token-9", False, "WAIT_FOR_APPROVAL", None, True, True, True),
-    ]
+        "SELECT id, connection_type, token_id, prod_involved, state, reason, created_at, deadline_at, completed_at "
+        "FROM duckdb_mcp.proposals WHERE id = 'nacos-prop-published'"
+    ) == old_nacos_history
+    assert _query(
+        "SELECT id, created_at, deadline_at FROM duckdb_mcp.proposals WHERE connection_type = 'nacos' ORDER BY id"
+    ) == old_nacos_times
+    assert _query(
+        "SELECT token_id, prod_involved, state, reason, completed_at IS NOT NULL "
+        "FROM duckdb_mcp.proposals WHERE id = 'nacos-prop-wait'"
+    ) == [("token-9", False, "EXPIRED", "DEADLINE", True)]
     assert _query(
         "SELECT proposal_id, connection_id, connection_name, namespace_id, namespace_name, "
         '"group", data_id FROM duckdb_mcp.nacos_proposal_targets ORDER BY proposal_id'
-    ) == [
-        (
-            "nacos-prop-published", "nacos-1", "nacos_main", "public", "Public",
-            "DEFAULT_GROUP", "application.yaml",
-        ),
-        (
-            "nacos-prop-wait", "nacos-1", "nacos_main", "dev-ns", "Development",
-            "OPS", "other.yaml",
-        ),
-    ]
+    ) == old_nacos_targets
 
     module_rows.migrate_open_catalog()
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.connections") == [(3,)]
@@ -416,11 +402,14 @@ def test_fixture_catalog_is_copied_once_and_keeps_ids(tmp_path):
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_script_connections") == [(3,)]
     assert _query(
         f"SELECT name FROM {module_rows._MARKERS} ORDER BY name"
-    ) == [(module_rows.COPY_MARKER,)]
+    ) == [(module_rows._CUTOVER_MARKER,)]
+    assert _LEGACY_PROPOSAL_TABLES.isdisjoint(_table_names())
+    assert _query("SELECT state, reason FROM duckdb_mcp.proposals WHERE id = 'script-wait'") == [
+        ("EXPIRED", "RESTART"),
+    ]
 
 
-def test_failed_copy_rolls_back_and_can_be_retried(tmp_path):
-    """A mid-copy failure leaves no marker and no copied rows, so the next call can finish."""
+def test_failed_cutover_rolls_back_and_can_be_retried(tmp_path, monkeypatch):
     path = tmp_path / "retry.duckdb"
     db = _connect(path)
     try:
@@ -471,8 +460,31 @@ def test_failed_copy_rolls_back_and_can_be_retried(tmp_path):
         "UPDATE duckdb_mcp.connections SET endpoint = ? WHERE id = 'retry-nacos'",
         ["https://nacos.example.test/console"],
     )
+
+    def fail_after_drop(db):
+        tables = db.execute("""
+            SELECT table_name FROM information_schema.tables WHERE table_catalog = 'duckdb_mcp'
+        """).fetchall()
+        assert _LEGACY_PROPOSAL_TABLES.isdisjoint(name for (name,) in tables)
+        assert db.execute("SELECT id FROM duckdb_mcp.proposals").fetchall() == [("retry-script",)]
+        assert db.execute(f"SELECT name FROM {module_rows._MARKERS}").fetchall() == [(module_rows._CUTOVER_MARKER,)]
+        raise RuntimeError("recovery failed after the drop")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(nacos_proposals, "recover", fail_after_drop)
+        with pytest.raises(RuntimeError, match="recovery failed after the drop"):
+            module_rows.migrate_open_catalog()
+
+    catalog.get_connection().close()
+    _open(path)
+    assert _LEGACY_PROPOSAL_TABLES <= _table_names()
+    assert "migration_markers" not in _table_names()
+    assert "proposals" not in _table_names()
+    assert _query("SELECT id, sql FROM duckdb_mcp.scripts") == [("retry-script", "SELECT 1")]
+
     module_rows.migrate_open_catalog()
     module_rows.migrate_open_catalog()
+    assert _LEGACY_PROPOSAL_TABLES.isdisjoint(_table_names())
     assert _query(
         "SELECT id, connection_type FROM duckdb_mcp.connections ORDER BY id"
     ) == [("retry-mysql", "database"), ("retry-nacos", "nacos")]
@@ -511,9 +523,7 @@ def test_two_open_catalogs_copy_separate_files(tmp_path):
 
 def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
     _open(tmp_path / "fresh.duckdb")
-    catalog.ensure_tokens_table()
     module_rows.migrate_open_catalog()
-    module_rows.initialize_nacos_proposals()
 
     assert _query(
         "SELECT column_name, is_nullable FROM information_schema.columns "
@@ -544,7 +554,7 @@ def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
         username="root",
         prod=True,
     )
-    database_scripts.create([database["id"]], "SELECT 1", True, None)
+    script = database_scripts.create([database["id"]], "SELECT 1", True, None)
     nacos = nacos_settings.save_settings(
         "nacos_main", "https://nacos.example.test/console", "reader", "NACOS_PASSWORD",
         readonly=False, prod=False, namespaces={"public": "Public"},
@@ -557,20 +567,37 @@ def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
         data_id="application.yaml", token_id=token["id"], wait_seconds=30,
     ) is None
 
-    module_rows.migrate_open_catalog()
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.connections") == [(2,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.proposals") == [(2,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_connections") == [(1,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_connections") == [(1,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.database_scripts") == [(1,)]
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.nacos_proposal_targets") == [(1,)]
-    assert "nacos_proposals" not in _table_names()
+    assert _LEGACY_PROPOSAL_TABLES.isdisjoint(_table_names())
     assert catalog.get_connection_by_id(database["id"])["connection_type"] == "database"
     assert database["allowed_databases"] == ["a", "z"]
     assert database["default_schema"] == "a"
     assert nacos_settings.get_saved_connection(nacos["id"]) == nacos
-    assert database_scripts.get(database_scripts.list_all()[0]["id"])["token_id"] is None
+    assert database_scripts.get(script["id"])["token_id"] is None
     assert nacos_proposals.get("prop-after")["state"] == "WAIT_FOR_APPROVAL"
+
+    waiting = database_scripts.create([database["id"]], "UPDATE t SET a = 2", True, token["id"])
+    completed = database_scripts.create([database["id"]], "UPDATE t SET a = 3", True, token["id"])
+    database_scripts.decide(completed["id"], "REJECTED")
+    renamed = catalog.rename_token(token["id"], "renamed-writer")
+    assert database_scripts.get(waiting["id"])["token_id"] == renamed["id"]
+    assert database_scripts.get(completed["id"])["token_id"] == renamed["id"]
+    assert nacos_proposals.get("prop-after")["token_id"] == renamed["id"]
+
+    catalog.revoke_token(renamed["id"])
+    assert _query(
+        "SELECT connection_type, state, reason FROM duckdb_mcp.proposals WHERE token_id = ? "
+        "ORDER BY connection_type, state", [renamed["id"]],
+    ) == [
+        ("database", "EXPIRED", "TOKEN_REVOKED"),
+        ("database", "REJECTED", None),
+        ("nacos", "EXPIRED", "TOKEN_REVOKED"),
+    ]
 
 
 def test_startup_recovers_proposals_in_each_profile_catalog(monkeypatch, tmp_path):
@@ -583,6 +610,7 @@ def test_startup_recovers_proposals_in_each_profile_catalog(monkeypatch, tmp_pat
     _seed_waiting_recovery(debug_path)
 
     main(["--catalog", str(live_path), "--theme", "ruby", "--profile", "live"])
+    assert _LEGACY_PROPOSAL_TABLES.isdisjoint(_table_names())
     assert _query(
         "SELECT id FROM duckdb_mcp.connections"
     ) == [("live-conn",)]
@@ -591,6 +619,7 @@ def test_startup_recovers_proposals_in_each_profile_catalog(monkeypatch, tmp_pat
     ) == [("database",)]
 
     main(["--catalog", str(debug_path), "--theme", "pebble", "--profile", "debug"])
+    assert _LEGACY_PROPOSAL_TABLES.isdisjoint(_table_names())
     assert _query(
         "SELECT id, connection_type FROM duckdb_mcp.connections ORDER BY id"
     ) == [("debug-mysql", "database"), ("debug-nacos", "nacos")]
@@ -604,9 +633,6 @@ def test_startup_recovers_proposals_in_each_profile_catalog(monkeypatch, tmp_pat
         "SELECT deadline_at = created_at + INTERVAL 900 SECOND FROM duckdb_mcp.proposals "
         "WHERE id = 'debug-script'"
     ) == [(True,)]
-    assert _query(
-        "SELECT state FROM duckdb_mcp.scripts WHERE id = 'debug-script'"
-    ) == [("WAIT_FOR_APPROVAL",)]
     recovered = _query(
         "SELECT id, state, reason, completed_at IS NOT NULL FROM duckdb_mcp.proposals "
         "WHERE connection_type = 'nacos' ORDER BY id"
@@ -617,14 +643,12 @@ def test_startup_recovers_proposals_in_each_profile_catalog(monkeypatch, tmp_pat
         ("debug-waiting", "EXPIRED", "DEADLINE", True),
     ]
     assert _query(
-        "SELECT n.state, n.reason, n.completed_at, p.deadline_at = n.deadline_at "
-        "FROM duckdb_mcp.proposals p "
-        "JOIN duckdb_mcp.nacos_proposals n ON n.id = p.id "
-        "ORDER BY p.id"
+        "SELECT CAST(deadline_at AS DATE)::TEXT FROM duckdb_mcp.proposals "
+        "WHERE connection_type = 'nacos' ORDER BY id"
     ) == [
-        ("WAIT_FOR_APPROVAL", None, None, True),
-        ("PUBLISHING", None, None, True),
-        ("WAIT_FOR_APPROVAL", None, None, True),
+        ("2099-05-02",),
+        ("2024-05-03",),
+        ("2024-05-02",),
     ]
     assert _query(
         "SELECT connection_type FROM duckdb_mcp.connections WHERE id = 'debug-mysql'"
@@ -699,7 +723,7 @@ def test_first_start_refreshes_scripts_written_after_staged_copy(tmp_path, monke
     path = tmp_path / "staged.duckdb"
     _seed_populated(path)
     _open(path)
-    module_rows.migrate_open_catalog()
+    catalog.transaction(_stage_proposals)
     catalog.execute("""
         UPDATE duckdb_mcp.scripts SET state = 'EXPIRED', reason = 'CALL_CANCELLED'
         WHERE id = 'script-wait'
@@ -717,6 +741,7 @@ def test_first_start_refreshes_scripts_written_after_staged_copy(tmp_path, monke
     applications = []
     monkeypatch.setattr("uvicorn.run", lambda app, **_: applications.append(app))
     main(["--catalog", str(path), "--theme", "ruby", "--profile", "live"])
+    assert _LEGACY_PROPOSAL_TABLES.isdisjoint(_table_names())
     with TestClient(applications[-1]) as client:
         client.post("/api/login", json={"password": "fixture"}).raise_for_status()
         queue = {row["id"]: row for row in client.get("/api/approvals").raise_for_status().json()}
@@ -747,10 +772,11 @@ def test_first_start_refreshes_nacos_history_without_losing_staged_token_rename(
     _seed_populated(path)
     _open(path)
     published_token = catalog.create_token("publisher")
+    catalog.execute("UPDATE duckdb_mcp.tokens SET created_at = '2024-01-01' WHERE id = ?", [published_token["id"]])
     catalog.execute("""
         UPDATE duckdb_mcp.nacos_proposals SET token_id = ? WHERE id = 'nacos-prop-published'
     """, [published_token["id"]])
-    module_rows.migrate_open_catalog()
+    catalog.transaction(_stage_proposals)
 
     # The prior release updated the shared token ID on completed proposals.
     renamed = catalog.rename_token(published_token["id"], "renamed-publisher")
@@ -777,6 +803,7 @@ def test_first_start_refreshes_nacos_history_without_losing_staged_token_rename(
     applications = []
     monkeypatch.setattr("uvicorn.run", lambda app, **_: applications.append(app))
     main(["--catalog", str(path), "--theme", "ruby", "--profile", "live"])
+    assert _LEGACY_PROPOSAL_TABLES.isdisjoint(_table_names())
     with TestClient(applications[-1]) as client:
         client.post("/api/login", json={"password": "fixture"}).raise_for_status()
         queue = {row["id"]: row for row in client.get("/api/approvals").raise_for_status().json()}
@@ -811,3 +838,54 @@ def test_first_start_refreshes_nacos_history_without_losing_staged_token_rename(
     main(["--catalog", str(path), "--theme", "ruby", "--profile", "live"])
     assert nacos_proposals.get("nacos-prop-published")["token_id"] == renamed["id"]
     assert nacos_proposals.get("nacos-prop-later")["state"] == "REJECTED"
+
+
+@pytest.mark.parametrize("shared_nacos", [False, True], ids=["database-marker", "both-markers"])
+def test_cutover_preserves_served_rows_and_repairs_proven_nacos_token_reuse(tmp_path, shared_nacos):
+    path = tmp_path / "served.duckdb"
+    _seed_populated(path)
+    _open(path)
+    catalog.execute("UPDATE duckdb_mcp.scripts SET created_at = now() WHERE id = 'script-wait'")
+    catalog.execute("""
+        UPDATE duckdb_mcp.nacos_proposals SET state = 'REJECTED', completed_at = '2024-05-02 00:05:00'
+        WHERE id = 'nacos-prop-wait'
+    """)
+
+    def stage(db):
+        module_rows._migrate_connections(db)
+        _stage_proposals(db)
+        db.execute("INSERT INTO duckdb_mcp.migration_markers (name) VALUES ('serve_database_proposals')")
+        if shared_nacos:
+            db.execute("INSERT INTO duckdb_mcp.migration_markers (name) VALUES ('serve_nacos_proposals')")
+
+    catalog.transaction(stage)
+    database_scripts.decide("script-wait", "EXECUTING")
+    database_scripts.finish_execution("script-wait", "APPROVED")
+    decided = database_scripts.get("script-wait")
+    assert decided["state"] == "APPROVED"
+    assert decided["completed_at"] is not None
+
+    unrelated = catalog.create_token("unrelated")
+    catalog.execute("UPDATE duckdb_mcp.tokens SET created_at = '2024-06-01' WHERE id = ?", [unrelated["id"]])
+    catalog.execute("""
+        UPDATE duckdb_mcp.proposals SET token_id = ? WHERE id = 'nacos-prop-published'
+    """, [unrelated["id"]])
+    catalog.execute("""
+        UPDATE duckdb_mcp.proposals SET token_id = 'absent-token-g' WHERE id = 'nacos-prop-wait'
+    """)
+    published = nacos_proposals.get("nacos-prop-published")
+    historical = nacos_proposals.get("nacos-prop-wait")
+    assert published["token_id"] != "token-1"
+
+    if shared_nacos:
+        # The legacy snapshot can differ from the state served by the module.
+        catalog.execute("""
+            UPDATE duckdb_mcp.nacos_proposals SET state = 'PUBLISHING', completed_at = NULL,
+                data_id = 'old.yaml' WHERE id = 'nacos-prop-published'
+        """)
+
+    module_rows.migrate_open_catalog()
+    assert _LEGACY_PROPOSAL_TABLES.isdisjoint(_table_names())
+    assert database_scripts.get("script-wait") == decided
+    assert nacos_proposals.get("nacos-prop-published") == {**published, "token_id": "token-1"}
+    assert nacos_proposals.get("nacos-prop-wait") == historical

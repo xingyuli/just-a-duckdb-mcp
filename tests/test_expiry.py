@@ -118,8 +118,6 @@ class TestStartupExpiry:
             catalog.ensure_tokens_table()
             module_rows.migrate_open_catalog()
 
-            module_rows.initialize_database_proposals()
-
             # Create a script that is WAIT_FOR_APPROVAL.
             script = database_scripts.create(
                 ["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False,
@@ -136,7 +134,7 @@ class TestStartupExpiry:
             database_scripts.decide(interrupted["id"], "EXECUTING")
 
             # Run startup expiry.
-            module_rows.initialize_database_proposals()
+            module_rows.migrate_open_catalog()
 
             # The waiting script is now EXPIRED.
             s1 = database_scripts.get(script["id"])

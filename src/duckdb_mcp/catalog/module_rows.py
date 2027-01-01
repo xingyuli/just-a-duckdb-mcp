@@ -1,4 +1,4 @@
-"""Upgrade connections and stage legacy proposals in the open catalog."""
+"""Upgrade the open catalog to the connection modules and recover approvals."""
 
 from duckdb_mcp import catalog
 from duckdb_mcp.connections.database import scripts
@@ -7,47 +7,47 @@ from duckdb_mcp.connections.nacos import proposals as nacos_proposals
 from duckdb_mcp.connections.nacos import settings as nacos_settings
 
 _MARKERS = "duckdb_mcp.migration_markers"
-COPY_MARKER = "copy_connections_and_proposals"
+_CUTOVER_MARKER = "drop_legacy_proposal_tables"
 _DATABASE_SCRIPTS_MARKER = "serve_database_proposals"
 _NACOS_PROPOSALS_MARKER = "serve_nacos_proposals"
 
 
 def migrate_open_catalog() -> None:
-    """Migrate connection settings and stage the legacy proposal rows."""
+    """Upgrade the catalog and recover approvals after the token table is ready."""
     catalog.transaction(_migrate)
 
 
 def _migrate(db) -> None:
-    _migrate_connections(db)
-    _ensure_proposal_tables(db)
-    if _marker_recorded(db, COPY_MARKER):
-        return
-    scripts.copy_legacy(db)
-    nacos_proposals.copy_legacy(db)
-    db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [COPY_MARKER])
+    db.execute(
+        f"CREATE TABLE IF NOT EXISTS {_MARKERS} ("
+        "  name TEXT PRIMARY KEY,"
+        "  applied_at TIMESTAMP NOT NULL DEFAULT now()"
+        ")"
+    )
+    first_database_start = False
+    if not _marker_recorded(db, _CUTOVER_MARKER):
+        first_database_start = not _marker_recorded(db, _DATABASE_SCRIPTS_MARKER)
+        _migrate_connections(db)
+        _ensure_proposal_tables(db)
+        _drop_legacy_proposal_tables(db, first_database_start=first_database_start)
+        db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [_CUTOVER_MARKER])
+
+    scripts.recover(db, after_upgrade=first_database_start)
+    nacos_proposals.recover(db)
 
 
-def initialize_database_proposals() -> None:
-    """Refresh the old script snapshot once, then recover on subsequent starts."""
-    def initialize(db):
-        first_start = not _marker_recorded(db, _DATABASE_SCRIPTS_MARKER)
-        if first_start:
+def _drop_legacy_proposal_tables(db, *, first_database_start: bool) -> None:
+    # Each serve marker means its old table stopped receiving updates.
+    if catalog._table_exists(db, "scripts"):
+        if first_database_start:
             scripts.copy_legacy(db)
-            db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [_DATABASE_SCRIPTS_MARKER])
-        scripts.recover(db, after_upgrade=first_start)
+        db.execute("DROP TABLE duckdb_mcp.scripts")
 
-    catalog.transaction(initialize)
-
-
-def initialize_nacos_proposals() -> None:
-    """Refresh the old Nacos snapshot once and recover interrupted approvals."""
-    def initialize(db):
+    if catalog._table_exists(db, "nacos_proposals"):
+        nacos_proposals.repair_legacy_token_attribution(db)
         if not _marker_recorded(db, _NACOS_PROPOSALS_MARKER):
-            nacos_proposals.copy_legacy(db, refresh=True)
-            db.execute(f"INSERT INTO {_MARKERS} (name) VALUES (?)", [_NACOS_PROPOSALS_MARKER])
-        nacos_proposals.recover(db)
-
-    catalog.transaction(initialize)
+            nacos_proposals.copy_legacy(db)
+        db.execute("DROP TABLE duckdb_mcp.nacos_proposals")
 
 
 def _migrate_connections(db) -> None:
@@ -102,12 +102,6 @@ def _ensure_proposal_tables(db) -> None:
     )
     scripts.ensure_tables(db)
     nacos_proposals.ensure_tables(db)
-    db.execute(
-        f"CREATE TABLE IF NOT EXISTS {_MARKERS} ("
-        "  name TEXT PRIMARY KEY,"
-        "  applied_at TIMESTAMP NOT NULL DEFAULT now()"
-        ")"
-    )
 
 
 def _marker_recorded(db, marker: str) -> bool:

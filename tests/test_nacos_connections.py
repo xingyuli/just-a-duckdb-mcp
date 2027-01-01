@@ -17,7 +17,7 @@ from duckdb_mcp.connections.nacos import mcp_tools as nacos_tools
 from duckdb_mcp.connections.nacos import settings as nacos_settings
 from duckdb_mcp.connections.nacos.baseline import Baseline, BaselineCodec
 from test_mcp_list_connections import _mcp_session, _rpc
-from test_module_migration import _connect, _create_legacy_tables, _insert_connection
+from test_module_migration import _STAGED_COPY_MARKER, _connect, _create_legacy_tables, _insert_connection
 from mcp_test_support import create_database_connection
 
 _ENDPOINT = "https://nacos.example.test/console"
@@ -318,7 +318,7 @@ def _seed_legacy_connections(path, nacos_module_started):
             )
         """)
         db.execute("CREATE TABLE migration_markers (name TEXT PRIMARY KEY, applied_at TIMESTAMP DEFAULT now())")
-        db.execute("INSERT INTO migration_markers (name) VALUES (?)", [module_rows.COPY_MARKER])
+        db.execute("INSERT INTO migration_markers (name) VALUES (?)", [_STAGED_COPY_MARKER])
         if not nacos_module_started:
             copy_connections()
 
