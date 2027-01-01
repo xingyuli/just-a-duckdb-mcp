@@ -106,7 +106,7 @@ def main(argv: list[str] | None = None) -> None:
     # --- FastAPI app with MCP lifespan -----------------------------------------
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async with mcp_app.session_manager.run():
+        async with database_approvals.watch_deadlines(), mcp_app.session_manager.run():
             try:
                 yield
             finally:

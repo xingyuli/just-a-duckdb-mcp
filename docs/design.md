@@ -16,7 +16,7 @@ This page describes the running implementation. See [accepted feature requests](
 | [`api`](../src/duckdb_mcp/api/__init__.py) | JSON adapter for the browser. It checks the login cookie, manages connections and tokens, and combines approval entries from the connection modules. |
 | [`frontend`](../frontend/src/App.vue) | Vue Router and Naive UI render Connections, Projects, Tokens, Approvals, and Routes after sign-in. Approvals is `/approvals`. The frontend loads state from `/api` and uses the same origin as the service in the production build. |
 
-This package table supersedes the run module in [ADR 0010](adr/0010-run-module-and-catalog-module.md) and the four-package tool split in [ADR 0012](adr/0012-four-packages.md). `connections.database` owns the short-lived DuckDB, temporary secrets, MySQL attachments, SQL execution, and capped results. It registers `database_read` and `database_propose_change`. Those tools replace `query` and `execute`, which are no longer registered. The shared tools adapter keeps bearer checks, connection discovery, and the database-script wait.
+This package table supersedes the run module in [ADR 0010](adr/0010-run-module-and-catalog-module.md) and the four-package tool split in [ADR 0012](adr/0012-four-packages.md). `connections.database` owns the short-lived DuckDB, temporary secrets, MySQL attachments, SQL execution, capped results, and the write-script approval wait. It registers `database_read` and `database_propose_change`. Those tools replace `query` and `execute`, which are no longer registered. The shared tools adapter keeps bearer checks and connection discovery.
 
 The MCP SDK establishes a transport session and sends tool results using server-sent events. Each SQL run gets its own short-lived DuckDB. See [FastAPI host](adr/0013-fastapi-hosts-the-api-and-mounts-mcp.md) and [MCP transport](adr/0016-stateless-mcp-posts.md).
 
@@ -41,14 +41,15 @@ The exact read returns the complete Nacos content and an authenticated, encrypte
 ```mermaid
 stateDiagram-v2
     [*] --> WAIT_FOR_APPROVAL: database_propose_change accepts script
-    WAIT_FOR_APPROVAL --> APPROVED: approve and SQL succeeds
-    WAIT_FOR_APPROVAL --> FAILED: approve and execution fails
+    WAIT_FOR_APPROVAL --> EXECUTING: approve before the deadline
+    EXECUTING --> APPROVED: SQL succeeds
+    EXECUTING --> FAILED: SQL fails or startup finds an unfinished execution
     WAIT_FOR_APPROVAL --> REJECTED: reject with reason
     WAIT_FOR_APPROVAL --> IGNORED: ignore with call open
     WAIT_FOR_APPROVAL --> EXPIRED: timeout, call ends, token revoked, or restart
 ```
 
-`database_propose_change` stores the SQL and connection IDs in the database extension and stores the token, production flag, deadline, and outcome in the shared proposal. The call waits up to 900 seconds for a decision on a per-script `threading.Event`. A decision after the deadline records `EXPIRED` with reason `DEADLINE`. Revoking the submitting token expires its waiting proposals and wakes their calls. A timely approval claims the script and returns the execution result to the waiting call when it finishes. See [catalog locking](adr/0015-catalog-lock-and-approval-event.md), the [wait registry](adr/0020-wait-registry-is-created-in-app.md), and [connection modules](adr/0030-connection-type-modules.md).
+`database_propose_change` stores the SQL and connection IDs in the database extension and stores the token, production flag, deadline, and outcome in the shared proposal. The call awaits an asynchronous event. One background task uses the next stored deadline to expire due write scripts, including migrated reviews with no live call. If a person tries to decide a still-waiting script at or after its deadline, the catalog records `EXPIRED` with reason `DEADLINE`. Revoking the submitting token expires its waiting proposals and wakes their calls. A timely approval claims the script and returns the execution result to the waiting call when it finishes. See [catalog locking](adr/0015-catalog-lock-and-approval-event.md), the [wait registry](adr/0020-wait-registry-is-created-in-app.md), and [connection modules](adr/0030-connection-type-modules.md).
 
 The first import from the old script table preserves unexpired reviews and completed history with their original IDs. Approve and Reject work for migrated reviews. Ignore requires an open MCP call. Later restarts expire abandoned reviews and record a failure when the process stopped during execution. An interrupted script's SQL outcome may be unknown.
 

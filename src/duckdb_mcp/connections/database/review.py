@@ -2,9 +2,9 @@
 
 import asyncio
 import logging
-import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from duckdb_mcp import catalog
@@ -18,7 +18,8 @@ _logger = logging.getLogger(__name__)
 
 @dataclass
 class PendingScript:
-    event: threading.Event = field(default_factory=threading.Event)
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    loop: asyncio.AbstractEventLoop = field(default_factory=asyncio.get_running_loop)
     result: dict = field(default_factory=dict)
     completion_error: str | None = None
 
@@ -38,6 +39,41 @@ class DatabaseApprovals:
     def __init__(self, execute_approved: Callable[[dict], dict] = execute_approved_script) -> None:
         self._execute_approved = execute_approved
         self._pending: dict[str, PendingScript] = {}
+        self._deadlines_changed: asyncio.Event | None = None
+
+    @asynccontextmanager
+    async def watch_deadlines(self) -> AsyncIterator[None]:
+        """Run one deadline worker for the lifetime of the application."""
+        changed = asyncio.Event()
+        self._deadlines_changed = changed
+        async with asyncio.TaskGroup() as tasks:
+            worker = tasks.create_task(self._expire_waiting_scripts(changed))
+            try:
+                yield
+            finally:
+                self._deadlines_changed = None
+                worker.cancel()
+
+    async def _expire_waiting_scripts(self, changed: asyncio.Event) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            changed.clear()
+            scan_started = loop.time()
+            try:
+                expired, delay = proposals.expire_due(scripts.CONNECTION_TYPE)
+            except Exception:
+                _logger.exception("Could not expire overdue database reviews")
+                wake_at = loop.time() + 1
+            else:
+                for proposal_id in expired:
+                    self._wake(proposal_id)
+                wake_at = None if delay is None else scan_started + delay
+
+            try:
+                async with asyncio.timeout_at(wake_at):
+                    await changed.wait()
+            except TimeoutError:
+                pass
 
     async def submit(
         self, connection_ids: list[str], sql: str, prod_involved: bool, token_id: str,
@@ -52,13 +88,9 @@ class DatabaseApprovals:
             except catalog.CatalogError:
                 return {"state": "EXPIRED"}
 
-            loop = asyncio.get_running_loop()
-            if not await loop.run_in_executor(None, pending.event.wait, scripts.WAIT_SECONDS):
-                script, _ = scripts.decide(proposal_id, "EXPIRED", "DEADLINE")
-                if script is not None and script["state"] == "EXECUTING":
-                    # A timely approval has claimed the script. The deadline no
-                    # longer applies while its statements are running.
-                    await loop.run_in_executor(None, pending.event.wait)
+            if self._deadlines_changed is not None:
+                self._deadlines_changed.set()
+            await pending.event.wait()
             if pending.completion_error is not None:
                 return {"state": "FAILED", "error": pending.completion_error}
             script = scripts.get(proposal_id)
@@ -70,7 +102,6 @@ class DatabaseApprovals:
             raise
         finally:
             self._pending.pop(proposal_id, None)
-            pending.event.set()
 
     def has_waiter(self, proposal_id: str) -> bool:
         return proposal_id in self._pending
@@ -124,4 +155,4 @@ class DatabaseApprovals:
     def _wake(self, proposal_id: str) -> None:
         pending = self._pending.get(proposal_id)
         if pending is not None:
-            pending.event.set()
+            pending.loop.call_soon_threadsafe(pending.event.set)

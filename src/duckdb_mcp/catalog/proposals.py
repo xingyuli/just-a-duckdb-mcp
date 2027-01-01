@@ -57,6 +57,20 @@ def transition_waiting(
     return [dict(zip(_COLUMNS, row)) for row in rows]
 
 
+def expire_due(connection_type: str) -> tuple[list[str], float | None]:
+    """Expire overdue reviews and return the delay to the next stored deadline."""
+    def expire(db):
+        expired = transition_waiting(db, connection_type, "EXPIRED", "DEADLINE", only_due=True)
+        seconds, = db.execute("""
+            SELECT epoch(MIN(deadline_at)::TIMESTAMPTZ - now())
+            FROM duckdb_mcp.proposals
+            WHERE connection_type = ? AND state = 'WAIT_FOR_APPROVAL'
+        """, [connection_type]).fetchone()
+        return [proposal["id"] for proposal in expired], seconds
+
+    return catalog.transaction(expire)
+
+
 def finish_claimed(
     db, connection_type: str, claimed_state: str, state: str, reason: str | None, *,
     proposal_id: str | None = None,

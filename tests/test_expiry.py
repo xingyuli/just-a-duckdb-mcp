@@ -5,6 +5,7 @@ import secrets
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -12,13 +13,15 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from duckdb_mcp import catalog
+from duckdb_mcp import app, catalog
 from duckdb_mcp.catalog import module_rows, proposals
 from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.connections.database.mcp_tools import DatabaseChangeRequest, database_propose_change
 from duckdb_mcp.connections.database.review import DatabaseApprovals
 from duckdb_mcp.api import create_api_router
 from mcp_test_support import bearer_context, create_database_connection, mcp_app
+from test_mcp_list_connections import _mcp_session, _rpc
+from test_module_migration import _connect, _create_legacy_tables
 
 
 # ---------------------------------------------------------------------------
@@ -157,43 +160,75 @@ class TestStartupExpiry:
 # ---------------------------------------------------------------------------
 
 
-class TestTimeout:
-    """When the 900-second timeout fires, the agent receives EXPIRED."""
+def test_shared_deadline_worker_expires_scripts_with_full_executor(tmp_path, monkeypatch):
+    catalog_path = tmp_path / "test.duckdb"
+    with _connect(catalog_path) as legacy:
+        _create_legacy_tables(legacy)
+        legacy.execute("""
+            INSERT INTO scripts (id, connection_ids, sql, created_at)
+            VALUES ('migrated-review', '[]', 'UPDATE t SET x = 1', now())
+        """)
 
-    def test_timeout_agent_receives_expired(self, monkeypatch):
-        """Agent receives {"state": "EXPIRED"} when the script times out."""
-        monkeypatch.setattr(database_scripts, "WAIT_SECONDS", 1)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+    monkeypatch.setenv("UI_PASSWORD", "fixture")
+    monkeypatch.setattr(database_scripts, "WAIT_SECONDS", 4)
+    applications = []
+    monkeypatch.setattr("uvicorn.run", lambda instance, **_: applications.append(instance))
+    app.main(["--catalog", str(catalog_path), "--theme", "pebble", "--profile", "debug"])
+    monkeypatch.setattr(database_scripts, "WAIT_SECONDS", 1)
+    token = catalog.create_token("test-token")
+    connection = _create_test_connection()
+    connection_ids = [connection["id"]]
+    sql = "INSERT INTO test_conn.testdb.t VALUES (1)"
 
-            conn = _create_test_connection()
-            conn_ids = [conn["id"]]
+    worker_started = threading.Event()
+    release_worker = threading.Event()
 
-            approvals = DatabaseApprovals()
+    def occupy_worker():
+        worker_started.set()
+        assert release_worker.wait(12)
 
-            result_holder: dict = {}
+    async def saturate_executor():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        return loop.run_in_executor(None, occupy_worker)
 
-            def do_execute():
-                result_holder["result"] = _call_execute_tool(
-                    "INSERT INTO test_conn.testdb.t VALUES (1)",
-                    conn_ids,
-                    secret,
-                    approvals,
-                )
+    with (
+        TestClient(applications[0], base_url="http://127.0.0.1:8000") as web,
+        ThreadPoolExecutor(max_workers=2) as callers,
+    ):
+        _login(web, "fixture")
+        headers = _mcp_session(web, token["secret"])
+        blocked_worker = web.portal.call(saturate_executor)
+        try:
+            assert worker_started.wait(2)
+            requests = [
+                callers.submit(_rpc, web, headers, request_id, "tools/call", {
+                    "name": "database_propose_change",
+                    "arguments": {"connection_ids": connection_ids, "request": {"sql": sql}},
+                })
+                for request_id in (2, 3)
+            ]
+            for request in requests:
+                assert request.result(timeout=5)["structuredContent"] == {"state": "EXPIRED"}
 
-            t = threading.Thread(target=do_execute)
-            t.start()
+            reviews = web.get("/api/approvals").raise_for_status().json()
+            waiting = [row for row in reviews if row["state"] == "WAIT_FOR_APPROVAL"]
+            assert [row["id"] for row in waiting] == ["migrated-review"]
 
-            t.join(timeout=5)
-            assert not t.is_alive()
-
-            result = result_holder.get("result", {})
-            assert result["state"] == "EXPIRED"
-
-            [script] = database_scripts.list_all()
-            assert script["reason"] == "DEADLINE"
-            assert script["executed_sql"] is None
+            limit = time.monotonic() + 5
+            while waiting and time.monotonic() < limit:
+                time.sleep(.05)
+                reviews = web.get("/api/approvals").raise_for_status().json()
+                waiting = [row for row in reviews if row["state"] == "WAIT_FOR_APPROVAL"]
+            assert len(reviews) == 3
+            for review in reviews:
+                assert review["state"] == "EXPIRED"
+                assert review["reason"] == "DEADLINE"
+                assert review["completed_at"] >= review["deadline_at"]
+                assert review["executed_sql"] is None
+            assert not blocked_worker.done()
+        finally:
+            release_worker.set()
 
 
 # ---------------------------------------------------------------------------
