@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from . import proposals, settings
 from .client import NacosError
-from .review import NacosApprovals, outcome
+from .review import NacosApprovals, PublishOutcomeStorageError, outcome
 
 
 def register_routes(
@@ -48,7 +48,10 @@ def register_routes(
         async def approve_nacos(proposal_id: str, request: Request):
             """Claim and publish a waiting Nacos proposal, or return its current outcome."""
             check_cookie(request)
-            proposal = await approvals.approve(proposal_id)
+            try:
+                proposal = await approvals.approve(proposal_id)
+            except PublishOutcomeStorageError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from None
             if proposal is None:
                 raise HTTPException(status_code=404, detail="Nacos proposal not found")
             return outcome(proposal)

@@ -192,6 +192,8 @@ stateDiagram-v2
 
 Register the waiter and the review content before exposing the proposal in the queue. The service persists the outcome before waking the original MCP call, following the existing separation of the catalog and approval wait. The Nacos publish attempt has a bounded network timeout. See [catalog locking](../adr/0015-catalog-lock-and-approval-event.md) and [the wait registry](../adr/0020-wait-registry-is-created-in-app.md).
 
+If saving the outcome fails, the service retries the catalog write once. If the retry fails, the browser approval returns HTTP 503 and the MCP call returns a tool error. The durable claim stays in `PUBLISHING` for startup recovery and prevents a second publish.
+
 | Result | What the agent does |
 | --- | --- |
 | `PUBLISHED` | Reports that Nacos confirmed the publish. The agent can independently read the config to verify its current record ID and content. |

@@ -11,7 +11,7 @@ from duckdb_mcp.tools import require_token
 
 from . import client, settings
 from .baseline import Baseline, BaselineCodec
-from .review import NacosApprovals
+from .review import NacosApprovals, PublishOutcomeStorageError
 
 NacosConnectionID = Annotated[
     str,
@@ -198,6 +198,8 @@ def register_tools(server: MCPServer, baselines: BaselineCodec, approvals: Nacos
             if isinstance(started, dict):
                 return started
             return await approvals.wait(started)
+        except PublishOutcomeStorageError as exc:
+            raise ToolError(str(exc)) from None
         except ToolError:
             raise
         except Exception:

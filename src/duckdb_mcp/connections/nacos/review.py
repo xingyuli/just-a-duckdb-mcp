@@ -14,8 +14,14 @@ from . import client, proposals
 from .baseline import Baseline
 
 WAIT_SECONDS = 900
+_OUTCOME_WRITE_RETRY_SECONDS = 0.1
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$")
 _logger = logging.getLogger(__name__)
+
+
+class PublishOutcomeStorageError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("Could not save the Nacos publish outcome. The configuration may have changed.")
 
 
 @dataclass
@@ -24,7 +30,7 @@ class PendingReview:
     before: str = field(repr=False)
     after: str = field(repr=False)
     event: asyncio.Event = field(default_factory=asyncio.Event)
-    unrecorded_outcome: dict | None = field(default=None, init=False)
+    outcome_write_failed: bool = field(default=False, init=False)
 
     def diff(self) -> list[str]:
         return list(unified_diff(_LINE.findall(self.before), _LINE.findall(self.after)))[2:]
@@ -76,8 +82,9 @@ class NacosApprovals:
             if proposal_id in self._pending:
                 self.finish(proposal_id, "EXPIRED", "CALL_CANCELLED")
 
-        proposal = pending.unrecorded_outcome or proposals.get(proposal_id)
-        return outcome(proposal)
+        if pending.outcome_write_failed:
+            raise PublishOutcomeStorageError()
+        return outcome(proposals.get(proposal_id))
 
     def detail(self, proposal_id: str) -> dict | None:
         proposal = proposals.get(proposal_id)
@@ -117,27 +124,34 @@ class NacosApprovals:
                     pending.baseline, pending.after,
                 )
             except asyncio.CancelledError:
-                self._record_publish(proposal_id, pending, "OUTCOME_UNKNOWN", "RESTART")
+                await self._record_publish(proposal_id, pending, "OUTCOME_UNKNOWN", "RESTART")
                 raise
             except Exception:
                 _logger.error("Could not confirm the publish for Nacos proposal %s", proposal_id)
                 state, reason = "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"
-            return self._record_publish(proposal_id, pending, state, reason)
+            return await self._record_publish(proposal_id, pending, state, reason)
         finally:
             self.wake_waiter(proposal_id)
             self._publishing.pop(proposal_id)
 
-    def _record_publish(
+    async def _record_publish(
         self, proposal_id: str, pending: PendingReview, state: str, reason: str | None,
     ) -> dict | None:
         try:
             return proposals.finish_publishing(proposal_id, state, reason)
         except Exception:
+            pass
+
+        try:
+            await asyncio.sleep(_OUTCOME_WRITE_RETRY_SECONDS)
+            return proposals.finish_publishing(proposal_id, state, reason)
+        except asyncio.CancelledError:
+            pending.outcome_write_failed = True
+            raise
+        except Exception:
+            pending.outcome_write_failed = True
             _logger.error("Could not save the outcome of Nacos proposal %s", proposal_id)
-            pending.unrecorded_outcome = {
-                "id": proposal_id, "state": "OUTCOME_UNKNOWN", "reason": "PUBLISH_UNCONFIRMED",
-            }
-            return pending.unrecorded_outcome
+            raise PublishOutcomeStorageError() from None
 
     async def drain(self) -> None:
         """Allow bounded publish attempts to finish during application shutdown."""

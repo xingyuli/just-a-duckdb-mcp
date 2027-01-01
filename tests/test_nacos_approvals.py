@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from duckdb_mcp import app, catalog
 from duckdb_mcp.catalog import module_rows
+from duckdb_mcp.catalog import proposals as shared_proposals
 from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.connections.nacos import proposals as nacos_proposals
 from duckdb_mcp.connections.nacos import review, settings
@@ -673,28 +674,58 @@ def test_restart_records_unresolved_claim_as_unknown(service, console, tmp_path)
     assert console.calls == []
 
 
-def test_failed_outcome_write_releases_waiter_and_preserves_claim(service, console, monkeypatch):
+def test_transient_outcome_write_failure_retries_only_the_catalog(service, console, monkeypatch):
     web, headers, connection, _ = service
+    finish_claimed = shared_proposals.finish_claimed
+    writes = 0
+
+    def fail_first_write(*args, **kwargs):
+        nonlocal writes
+        writes += 1
+        completed = finish_claimed(*args, **kwargs)
+        if writes == 1:
+            raise RuntimeError("catalog write failed")
+        return completed
+
+    with _pending(web, headers, connection) as (proposal, waiting):
+        monkeypatch.setattr(shared_proposals, "finish_claimed", fail_first_write)
+        _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
+            "proposal_id": proposal["id"], "state": "PUBLISHED",
+        })
+
+    assert writes == 2
+    assert console.publishes == [{**_CONSOLE_TARGET, **_METADATA, "content": _REPLACEMENT}]
+
+
+def test_persistent_outcome_write_failure_reports_error_and_preserves_claim(service, console, monkeypatch):
+    web, headers, connection, _ = service
+    writes = 0
 
     def fail_write(*_):
+        nonlocal writes
+        writes += 1
         raise RuntimeError("catalog write failed")
 
     with _pending(web, headers, connection) as (proposal, waiting):
         url = f"{_QUEUE}/nacos/{proposal['id']}"
         with monkeypatch.context() as failure:
             failure.setattr(nacos_proposals, "finish_publishing", fail_write)
-            unconfirmed = {
-                "proposal_id": proposal["id"], "state": "OUTCOME_UNKNOWN", "reason": "PUBLISH_UNCONFIRMED",
-            }
-            assert web.post(f"{url}/approve").raise_for_status().json() == unconfirmed
-            assert waiting.result(timeout=5)["structuredContent"] == unconfirmed
+            response = web.post(f"{url}/approve")
+            assert response.status_code == 503
+            message = "Could not save the Nacos publish outcome. The configuration may have changed."
+            assert response.json() == {"detail": message}
+            result = waiting.result(timeout=5)
+            assert result["isError"] is True
+            assert message in result["content"][0]["text"]
             assert web.post(f"{url}/approve").raise_for_status().json() == {
                 "proposal_id": proposal["id"], "state": "PUBLISHING",
             }
         detail = web.get(url).raise_for_status().json()
+        assert detail["state"] == "PUBLISHING"
         assert detail["completed_at"] is None
         assert "diff" not in detail
 
+    assert writes == 2
     module_rows.migrate_open_catalog()
     assert web.post(f"{url}/approve").raise_for_status().json() == {
         "proposal_id": proposal["id"], "state": "OUTCOME_UNKNOWN", "reason": "RESTART",
