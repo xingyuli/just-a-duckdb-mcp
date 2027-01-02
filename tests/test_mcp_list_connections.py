@@ -12,23 +12,18 @@ from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
 from duckdb_mcp.connections.database import scripts as database_scripts
-from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.app import main
 from duckdb_mcp.connections.database import mcp_tools as database_tools
 from duckdb_mcp.connections import database
 from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.database import sql as database_sql
 from duckdb_mcp.tools import list_connections
-from mcp_test_support import bearer_context, create_database_connection, save_nacos_connection
-
-
-def _setup_catalog(db_path: str) -> str:
-    """Initialise a fresh catalog and return a valid bearer token."""
-    catalog.init(db_path)
-    module_rows.initialize_open_catalog()
-
-    token = catalog.create_token("test-token")
-    return token["secret"]
+from mcp_test_support import (
+    bearer_context,
+    create_database_connection,
+    open_test_catalog_with_token,
+    save_nacos_connection,
+)
 
 
 def _create_connection(name: str = "my_conn", username: str = "root"):
@@ -91,7 +86,7 @@ class TestMCPListConnections:
         """A saved MySQL connection appears as a database with MySQL resource scope."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog(db_path)
+            secret = open_test_catalog_with_token(db_path)
             connection = _create_connection()
 
             result = _call_tool(secret)
@@ -110,7 +105,7 @@ class TestMCPListConnections:
         """The tool sorts allowed databases and omits default_schema."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog(db_path)
+            secret = open_test_catalog_with_token(db_path)
             connection = create_database_connection(
                 name="qimiolab",
                 host="db.example.com",
@@ -143,7 +138,7 @@ class TestMCPListConnections:
         """The tool result excludes login and endpoint settings."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog(db_path)
+            secret = open_test_catalog_with_token(db_path)
             _create_connection()
 
             result = _call_tool(secret)
@@ -160,7 +155,7 @@ class TestMCPListConnections:
         """Discovery omits the catalog timestamp and does not expose the engine default."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog(db_path)
+            secret = open_test_catalog_with_token(db_path)
             _create_connection()
 
             result = _call_tool(secret)
@@ -174,7 +169,7 @@ class TestMCPListConnections:
         """The internal duckdb_mcp connection is not in the result."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog(db_path)
+            secret = open_test_catalog_with_token(db_path)
             _create_connection(name="a_conn")
 
             result = _call_tool(secret)
@@ -188,7 +183,7 @@ class TestMCPListConnections:
         """A connection named duckdb_mcp created via the API is filtered out by the MCP tool."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog(db_path)
+            secret = open_test_catalog_with_token(db_path)
             # Create a connection explicitly named duckdb_mcp alongside a normal one.
             _create_connection(name="duckdb_mcp")
             _create_connection(name="normal_conn")
@@ -305,7 +300,7 @@ class TestMCPListConnectionsAuth:
         """A made-up bearer token raises ValueError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            _setup_catalog(db_path)
+            open_test_catalog_with_token(db_path)
             _create_connection()
 
             try:
@@ -319,7 +314,7 @@ class TestMCPListConnectionsAuth:
         """A revoked bearer token raises ValueError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog(db_path)
+            secret = open_test_catalog_with_token(db_path)
             _create_connection()
 
             # Find the token id and revoke it.
@@ -338,7 +333,7 @@ class TestMCPListConnectionsAuth:
         """The MCP tool does not accept a cookie-based auth path — only bearer tokens."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            _setup_catalog(db_path)
+            open_test_catalog_with_token(db_path)
             _create_connection()
 
             # A session cookie value is not a valid MCP token.
@@ -353,7 +348,7 @@ class TestMCPListConnectionsAuth:
         """A successful list_connections call updates last_used_at on the token."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog(db_path)
+            secret = open_test_catalog_with_token(db_path)
             _create_connection()
 
             # Before calling the tool, last_used_at should be None.

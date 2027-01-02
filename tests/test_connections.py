@@ -12,10 +12,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
-from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.api import create_api_router
 from duckdb_mcp.connections.database import settings as database_settings
-from mcp_test_support import mcp_app
+from mcp_test_support import mcp_app, open_test_catalog
 
 
 # ---------------------------------------------------------------------------
@@ -33,8 +32,7 @@ def _build_app(
         active_sessions = set()
 
     if catalog_path is not None:
-        catalog.init(catalog_path)
-        module_rows.initialize_open_catalog()
+        open_test_catalog(catalog_path)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

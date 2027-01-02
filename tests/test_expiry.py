@@ -6,54 +6,29 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import app, catalog
 from duckdb_mcp.catalog import module_rows, proposals
-from duckdb_mcp.connections.database import register as register_database
 from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.connections.database.mcp_tools import DatabaseChangeRequest, database_propose_change
 from duckdb_mcp.connections.database.review import DatabaseApprovals
-from duckdb_mcp.api import create_api_router
-from mcp_test_support import bearer_context, create_database_connection, mcp_app
+from mcp_test_support import (
+    bearer_context,
+    build_database_approval_app,
+    create_database_connection,
+    open_test_catalog,
+    open_test_catalog_with_token,
+)
 from test_mcp_list_connections import _mcp_session, _rpc
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _build_app(
-    ui_password: str,
-    active_sessions: set[str] | None = None,
-    catalog_path: str | None = None,
-    approvals: DatabaseApprovals | None = None,
-):
-    """Build a FastAPI test app with catalog initialised and all tables."""
-    if active_sessions is None:
-        active_sessions = set()
-    if catalog_path is not None:
-        catalog.init(catalog_path)
-        module_rows.initialize_open_catalog()
-
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        async with mcp_app.session_manager.run():
-            yield
-
-    app = FastAPI(lifespan=lifespan)
-    app.mount("/mcp", mcp_app.streamable_http_app())
-    api_router = create_api_router(
-        ui_password, active_sessions, modules=(register_database(approvals=approvals),),
-    )
-    app.include_router(api_router, prefix="/api")
-    return app
 
 
 def _login(client: TestClient, password: str) -> str:
@@ -64,15 +39,6 @@ def _login(client: TestClient, password: str) -> str:
         if header.startswith("duckdb_mcp_session="):
             return header.split(";")[0].split("=", 1)[1]
     raise AssertionError("No session cookie in login response")
-
-
-def _setup_catalog_and_token(db_path: str) -> str:
-    """Initialise a fresh catalog and return a valid bearer token."""
-    catalog.init(db_path)
-    module_rows.initialize_open_catalog()
-
-    token = catalog.create_token("test-token")
-    return token["secret"]
 
 
 def _create_test_connection(name: str = "test_conn", prod: bool = False) -> dict:
@@ -115,8 +81,7 @@ class TestStartupExpiry:
         """After restart, a waiting script expires and an approved script stays approved."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            catalog.init(db_path)
-            module_rows.initialize_open_catalog()
+            open_test_catalog(db_path)
 
             # Create a script that is WAIT_FOR_APPROVAL.
             script = database_scripts.create(
@@ -225,7 +190,7 @@ class TestRevokeExpiresScripts:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -233,7 +198,7 @@ class TestRevokeExpiresScripts:
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -286,7 +251,7 @@ class TestRevokeExpiresScripts:
         """After revoke, a later MCP call with the same token gets a ValueError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -320,8 +285,7 @@ class TestLateApproveRejected:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            catalog.init(db_path)
-            module_rows.initialize_open_catalog()
+            open_test_catalog(db_path)
 
             script = database_scripts.create(
                 ["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False,
@@ -333,7 +297,7 @@ class TestLateApproveRejected:
 
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -364,8 +328,7 @@ class TestExecutedSqlEmpty:
         """executed_sql is None after a script expires via timeout."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            catalog.init(db_path)
-            module_rows.initialize_open_catalog()
+            open_test_catalog(db_path)
 
             script = database_scripts.create(
                 ["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False,
@@ -383,8 +346,7 @@ class TestExecutedSqlEmpty:
         """executed_sql is None after a script expires via token revoke."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            catalog.init(db_path)
-            module_rows.initialize_open_catalog()
+            open_test_catalog(db_path)
 
             token = catalog.create_token("my-token")
             script = database_scripts.create(
@@ -408,7 +370,7 @@ class TestExecutedSqlEmpty:
 
 @pytest.mark.asyncio
 async def test_dropped_call_marks_script_expired(tmp_path):
-    secret = _setup_catalog_and_token(str(tmp_path / "test.duckdb"))
+    secret = open_test_catalog_with_token(str(tmp_path / "test.duckdb"))
     connection = _create_test_connection()
     approvals = DatabaseApprovals()
 
@@ -435,14 +397,14 @@ async def test_dropped_call_marks_script_expired(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["approve", "reject", "ignore", "revoke"])
 async def test_past_deadline_takes_precedence_while_mcp_waits(tmp_path, action):
-    secret = _setup_catalog_and_token(str(tmp_path / "test.duckdb"))
+    secret = open_test_catalog_with_token(str(tmp_path / "test.duckdb"))
     connection = _create_test_connection(prod=True)
 
     def run_sql(_script):
         pytest.fail("An approval past its deadline started executing SQL")
 
     approvals = DatabaseApprovals(run_sql)
-    client = TestClient(_build_app("fixture", approvals=approvals))
+    client = TestClient(build_database_approval_app("fixture", approvals=approvals))
     _login(client, "fixture")
 
     waiting = asyncio.create_task(database_propose_change(
@@ -476,7 +438,7 @@ async def test_past_deadline_takes_precedence_while_mcp_waits(tmp_path, action):
 
 
 def test_shared_transition_expires_at_exact_deadline(tmp_path):
-    _setup_catalog_and_token(str(tmp_path / "test.duckdb"))
+    open_test_catalog_with_token(str(tmp_path / "test.duckdb"))
     script = database_scripts.create([], "UPDATE t SET x = 1", False)
 
     def decide_at_deadline(db):
@@ -496,7 +458,7 @@ def test_shared_transition_expires_at_exact_deadline(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("write_fails", [False, True])
 async def test_claim_prevents_duplicate_execution_and_releases_waiter(tmp_path, monkeypatch, write_fails):
-    secret = _setup_catalog_and_token(str(tmp_path / "test.duckdb"))
+    secret = open_test_catalog_with_token(str(tmp_path / "test.duckdb"))
     connection = _create_test_connection()
     started = threading.Event()
     release = threading.Event()
@@ -516,7 +478,7 @@ async def test_claim_prevents_duplicate_execution_and_releases_waiter(tmp_path, 
         monkeypatch.setattr(proposals, "finish_claimed", fail_write)
 
     approvals = DatabaseApprovals(run_sql)
-    client = TestClient(_build_app("fixture", approvals=approvals))
+    client = TestClient(build_database_approval_app("fixture", approvals=approvals))
     _login(client, "fixture")
     waiting = asyncio.create_task(database_propose_change(
         [connection["id"]], DatabaseChangeRequest(sql=sql), bearer_context(secret), approvals,

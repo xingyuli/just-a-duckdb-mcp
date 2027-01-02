@@ -11,28 +11,18 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from duckdb_mcp import catalog
-from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.connections.database.sql import (
     _extract_connection_names,
     _run_and_cap,
     _wrap_sql,
     run_query,
 )
-from mcp_test_support import bearer_context
+from mcp_test_support import bearer_context, open_test_catalog_with_token
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _setup_catalog(db_path: str) -> str:
-    """Initialise a fresh catalog and return a valid bearer token."""
-    catalog.init(db_path)
-    module_rows.initialize_open_catalog()
-
-    token = catalog.create_token("test-token")
-    return token["secret"]
 
 
 def _call_query_tool(sql: str, connection_ids: list[str], token: str) -> dict:
@@ -198,7 +188,7 @@ class TestMCPQueryTokenValidation:
         """A made-up bearer token raises ValueError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            _setup_catalog(db_path)
+            open_test_catalog_with_token(db_path)
 
             with pytest.raises(ValueError, match="Invalid or revoked token"):
                 _call_query_tool("SELECT 1", [], "not-a-real-token")
@@ -207,7 +197,7 @@ class TestMCPQueryTokenValidation:
         """A revoked bearer token raises ValueError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             tokens = catalog.list_tokens()
             catalog.revoke_token(tokens[0]["id"])
@@ -219,7 +209,7 @@ class TestMCPQueryTokenValidation:
         """A random string (like a cookie) is rejected as a token."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            _setup_catalog(db_path)
+            open_test_catalog_with_token(db_path)
 
             with pytest.raises(ValueError, match="Invalid or revoked token"):
                 _call_query_tool("SELECT 1", [], secrets.token_urlsafe(32))
@@ -228,7 +218,7 @@ class TestMCPQueryTokenValidation:
         """A non-existent connection_id raises ToolError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             with pytest.raises(ToolError, match="not found"):
                 _call_query_tool("SELECT 1", ["nonexistent-id"], secret)
@@ -237,7 +227,7 @@ class TestMCPQueryTokenValidation:
         """A valid token allows a read to run successfully."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             # #7 — empty connection_ids is now rejected.
             with pytest.raises(ToolError, match="At least one connection_id"):
@@ -256,7 +246,7 @@ class TestCatalogNotWrittenTo:
         """The connections list is unchanged after a query."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            _setup_catalog(db_path)
+            open_test_catalog_with_token(db_path)
 
             before = catalog.list_connections()
 
@@ -269,7 +259,7 @@ class TestCatalogNotWrittenTo:
         """No new tables appear in the catalog after a query."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            _setup_catalog(db_path)
+            open_test_catalog_with_token(db_path)
 
             before_tables = catalog.execute(
                 "SELECT table_name FROM information_schema.tables "
@@ -291,7 +281,7 @@ class TestCatalogNotWrittenTo:
         """No token changes after a query."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            _setup_catalog(db_path)
+            open_test_catalog_with_token(db_path)
 
             before = catalog.list_tokens()
 

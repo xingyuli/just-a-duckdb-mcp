@@ -6,54 +6,28 @@ import secrets
 import tempfile
 import threading
 import time
-from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from fastapi import FastAPI
 from mcp.server.mcpserver.exceptions import ToolError
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import catalog
-from duckdb_mcp.catalog import module_rows
-from duckdb_mcp.connections.database import register as register_database
 from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.connections.database.review import DatabaseApprovals
-from duckdb_mcp.api import create_api_router
-from mcp_test_support import bearer_context, create_database_connection, mcp_app
+from mcp_test_support import (
+    bearer_context,
+    build_database_approval_app,
+    create_database_connection,
+    open_test_catalog,
+    open_test_catalog_with_token,
+)
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _build_app(
-    ui_password: str,
-    active_sessions: set[str] | None = None,
-    catalog_path: str | None = None,
-    approvals: DatabaseApprovals | None = None,
-):
-    """Build a FastAPI test app with catalog initialised and all tables."""
-    if active_sessions is None:
-        active_sessions = set()
-    if catalog_path is not None:
-        catalog.init(catalog_path)
-        module_rows.initialize_open_catalog()
-
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        async with mcp_app.session_manager.run():
-            yield
-
-    app = FastAPI(lifespan=lifespan)
-    app.mount("/mcp", mcp_app.streamable_http_app())
-    api_router = create_api_router(
-        ui_password, active_sessions, modules=(register_database(approvals=approvals),),
-    )
-    app.include_router(api_router, prefix="/api")
-    return app
 
 
 def _login(client: TestClient, password: str) -> str:
@@ -64,15 +38,6 @@ def _login(client: TestClient, password: str) -> str:
         if header.startswith("duckdb_mcp_session="):
             return header.split(";")[0].split("=", 1)[1]
     raise AssertionError("No session cookie in login response")
-
-
-def _setup_catalog_and_token(db_path: str) -> str:
-    """Initialise a fresh catalog and return a valid bearer token."""
-    catalog.init(db_path)
-    module_rows.initialize_open_catalog()
-
-    token = catalog.create_token("test-token")
-    return token["secret"]
 
 
 def _call_execute_tool(
@@ -205,7 +170,7 @@ class TestExecuteValidation:
         """A made-up bearer token raises ValueError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            _setup_catalog_and_token(db_path)
+            open_test_catalog_with_token(db_path)
 
             approvals = DatabaseApprovals()
 
@@ -218,7 +183,7 @@ class TestExecuteValidation:
         """A script with only read statements raises ValueError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -234,7 +199,7 @@ class TestExecuteValidation:
         """A script containing an admin statement raises ValueError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -253,7 +218,7 @@ class TestExecuteValidation:
         """Empty SQL raises ValueError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -267,7 +232,7 @@ class TestExecuteValidation:
         """A non-existent connection_id raises ValueError."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             approvals = DatabaseApprovals()
 
@@ -293,7 +258,7 @@ class TestExecuteApprove:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -301,7 +266,7 @@ class TestExecuteApprove:
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -362,7 +327,7 @@ class TestExecuteApprove:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -370,7 +335,7 @@ class TestExecuteApprove:
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -418,7 +383,7 @@ class TestExecuteApprove:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -426,7 +391,7 @@ class TestExecuteApprove:
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -473,7 +438,7 @@ class TestExecuteApprove:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             prod_conn = _create_test_connection("prod_conn", prod=True)
             conn_ids = [prod_conn["id"]]
@@ -481,7 +446,7 @@ class TestExecuteApprove:
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -534,7 +499,7 @@ class TestExecuteReject:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -542,7 +507,7 @@ class TestExecuteReject:
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -603,7 +568,7 @@ class TestExecuteIgnore:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -611,7 +576,7 @@ class TestExecuteIgnore:
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -660,7 +625,7 @@ class TestExecuteIgnore:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -668,7 +633,7 @@ class TestExecuteIgnore:
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -720,7 +685,7 @@ class TestExecuteFail:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -728,7 +693,7 @@ class TestExecuteFail:
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -780,7 +745,7 @@ class TestExecuteFail:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -788,7 +753,7 @@ class TestExecuteFail:
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
 
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -843,7 +808,7 @@ class TestConcurrentQueryAndExecute:
         """database_read succeeds while a proposal is waiting."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            secret = _setup_catalog_and_token(db_path)
+            secret = open_test_catalog_with_token(db_path)
 
             conn = _create_test_connection()
             conn_ids = [conn["id"]]
@@ -882,7 +847,7 @@ class TestConcurrentQueryAndExecute:
 
             pw = secrets.token_urlsafe(16)
             active_sessions: set[str] = set()
-            app = _build_app(pw, active_sessions, approvals=approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
@@ -912,7 +877,8 @@ class TestScriptsAuth:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            app = _build_app(pw, catalog_path=db_path)
+            open_test_catalog(db_path)
+            app = build_database_approval_app(pw)
             client = TestClient(app)
 
             resp = client.get("/api/approvals")
@@ -923,7 +889,8 @@ class TestScriptsAuth:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            app = _build_app(pw, catalog_path=db_path)
+            open_test_catalog(db_path)
+            app = build_database_approval_app(pw)
             client = TestClient(app)
 
             resp = client.post("/api/approvals/some-id/decision", json={"action": "approve"})
@@ -934,7 +901,8 @@ class TestScriptsAuth:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            app = _build_app(pw, catalog_path=db_path)
+            open_test_catalog(db_path)
+            app = build_database_approval_app(pw)
             client = TestClient(app)
 
             resp = client.post("/api/approvals/some-id/decision", json={"action": "reject"})
@@ -945,7 +913,8 @@ class TestScriptsAuth:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            app = _build_app(pw, catalog_path=db_path)
+            open_test_catalog(db_path)
+            app = build_database_approval_app(pw)
             client = TestClient(app)
 
             resp = client.post("/api/approvals/some-id/decision", json={"action": "ignore"})
@@ -1049,8 +1018,7 @@ class TestScriptsList:
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
-            catalog.init(db_path)
-            module_rows.initialize_open_catalog()
+            open_test_catalog(db_path)
 
             # Create scripts directly in the catalog.
             database_scripts.create(["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False)
@@ -1058,7 +1026,7 @@ class TestScriptsList:
 
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
-            app = _build_app(pw, active_sessions, db_path, approvals)
+            app = build_database_approval_app(pw, active_sessions, approvals=approvals)
             client = TestClient(app)
             cookie = _login(client, pw)
 
