@@ -215,12 +215,8 @@ def update_connection(connection_id: str, fields: dict) -> dict | None:
 
 def delete_connection(connection_id: str) -> bool:
     def delete(db):
-        connection = catalog.get_connection_by_id(connection_id, db=db)
-        if connection is None:
+        if not catalog.delete_connection(db, connection_id, "database"):
             return False
-        if connection["connection_type"] != "database":
-            raise catalog.CatalogError("Use the saved connection type when editing.", 400)
-        catalog.delete_connection(db, connection_id, "database")
         db.execute("DELETE FROM duckdb_mcp.database_connections WHERE connection_id = ?", [connection_id])
         return True
 
