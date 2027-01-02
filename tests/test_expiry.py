@@ -128,27 +128,27 @@ class TestStartupExpiry:
             script2 = database_scripts.create(
                 ["conn2"], "UPDATE t SET x=1", False,
             )
-            database_scripts.decide(script2["id"], "EXECUTING")
-            database_scripts.finish_execution(script2["id"], "APPROVED")
+            database_scripts.proposal_store.decide(script2["id"], "EXECUTING")
+            database_scripts.proposal_store.complete(script2["id"], "APPROVED")
             interrupted = database_scripts.create(["conn1"], "UPDATE t SET x=2", False)
-            database_scripts.decide(interrupted["id"], "EXECUTING")
+            database_scripts.proposal_store.decide(interrupted["id"], "EXECUTING")
 
             # Run startup expiry.
             module_rows.initialize_open_catalog()
 
             # The waiting script is now EXPIRED.
-            s1 = database_scripts.get(script["id"])
+            s1 = database_scripts.proposal_store.get(script["id"])
             assert s1["state"] == "EXPIRED"
             assert s1["reason"] == "RESTART"
 
-            failed = database_scripts.get(interrupted["id"])
+            failed = database_scripts.proposal_store.get(interrupted["id"])
             assert failed["state"] == "FAILED"
             assert failed["completed_at"] is not None
             assert failed["executed_sql"] is None
             assert "outcome is unknown" in failed["reason"]
 
             # The approved script is unchanged.
-            s2 = database_scripts.get(script2["id"])
+            s2 = database_scripts.proposal_store.get(script2["id"])
             assert s2["state"] == "APPROVED"
 
 
@@ -252,7 +252,7 @@ class TestRevokeExpiresScripts:
 
             time.sleep(0.3)
 
-            scripts = database_scripts.list_all()
+            scripts = database_scripts.proposal_store.list_details()
             assert len(scripts) == 1
             script_id = scripts[0]["id"]
 
@@ -278,7 +278,7 @@ class TestRevokeExpiresScripts:
             assert result["state"] == "EXPIRED"
 
             # Catalog shows EXPIRED.
-            script = database_scripts.get(script_id)
+            script = database_scripts.proposal_store.get(script_id)
             assert script["state"] == "EXPIRED"
             assert script["executed_sql"] is None
 
@@ -329,7 +329,7 @@ class TestLateApproveRejected:
             script_id = script["id"]
 
             # Set to EXPIRED.
-            database_scripts.decide(script_id, "EXPIRED")
+            database_scripts.proposal_store.decide(script_id, "EXPIRED")
 
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
@@ -347,7 +347,7 @@ class TestLateApproveRejected:
             assert "EXPIRED" in data["detail"]
 
             # executed_sql stays empty.
-            script = database_scripts.get(script_id)
+            script = database_scripts.proposal_store.get(script_id)
             assert script["state"] == "EXPIRED"
             assert script["executed_sql"] is None
 
@@ -373,9 +373,9 @@ class TestExecutedSqlEmpty:
             script_id = script["id"]
 
             # Simulate expiry.
-            database_scripts.decide(script_id, "EXPIRED")
+            database_scripts.proposal_store.decide(script_id, "EXPIRED")
 
-            s = database_scripts.get(script_id)
+            s = database_scripts.proposal_store.get(script_id)
             assert s["state"] == "EXPIRED"
             assert s["executed_sql"] is None
 
@@ -396,7 +396,7 @@ class TestExecutedSqlEmpty:
             # Expire via token revoke.
             catalog.revoke_token(token["id"])
 
-            s = database_scripts.get(script_id)
+            s = database_scripts.proposal_store.get(script_id)
             assert s["state"] == "EXPIRED"
             assert s["executed_sql"] is None
 
@@ -419,13 +419,13 @@ async def test_dropped_call_marks_script_expired(tmp_path):
         approvals,
     ))
     await asyncio.sleep(0)
-    [script] = database_scripts.list_all()
+    [script] = database_scripts.proposal_store.list_details()
     assert script["state"] == "WAIT_FOR_APPROVAL"
     waiting.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiting
 
-    script = database_scripts.get(script["id"])
+    script = database_scripts.proposal_store.get(script["id"])
     assert script["state"] == "EXPIRED"
     assert script["reason"] == "CALL_CANCELLED"
     assert script["completed_at"] is not None
@@ -510,10 +510,10 @@ async def test_claim_prevents_duplicate_execution_and_releases_waiter(tmp_path, 
         return {"rows": [[1]], "truncated": False}
 
     if write_fails:
-        def fail_write(*_args):
+        def fail_write(*_args, **_kwargs):
             raise OSError("catalog write failed")
 
-        monkeypatch.setattr(database_scripts, "finish_execution", fail_write)
+        monkeypatch.setattr(proposals, "finish_claimed", fail_write)
 
     approvals = DatabaseApprovals(run_sql)
     client = TestClient(_build_app("fixture", approvals=approvals))
@@ -538,9 +538,9 @@ async def test_claim_prevents_duplicate_execution_and_releases_waiter(tmp_path, 
     if write_fails:
         assert response.json() == {"state": "FAILED", "error": "Could not save the script outcome. The SQL may have run."}
         assert client.post(url, json={"action": "approve"}).status_code == 409
-        assert database_scripts.get(script["id"])["state"] == "EXECUTING"
+        assert database_scripts.proposal_store.get(script["id"])["state"] == "EXECUTING"
     else:
         assert response.json() == {"state": "APPROVED", "rows": [[1]], "truncated": False}
-        assert database_scripts.get(script["id"])["executed_sql"] == sql
+        assert database_scripts.proposal_store.get(script["id"])["executed_sql"] == sql
     assert await asyncio.wait_for(waiting, timeout=3) == response.json()
     assert calls == [sql]

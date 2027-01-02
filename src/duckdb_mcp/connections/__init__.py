@@ -10,6 +10,7 @@ from duckdb import DuckDBPyConnection
 from pydantic import BaseModel
 
 from duckdb_mcp.catalog.connections import ConnectionStore
+from duckdb_mcp.catalog.proposals import ProposalStore
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
@@ -41,13 +42,12 @@ class ConnectionModule:
     """
 
     connection_store: ConnectionStore
+    proposal_store: ProposalStore
     ensure_tables: Callable[[DuckDBPyConnection], None]
-    recover_approvals: Callable[[DuckDBPyConnection], None]
     create_request: type[BaseModel]
     update_request: type[BaseModel]
     prepare_settings: Callable[[BaseModel, dict | None], Awaitable[dict]]
-    summarize_approvals: Callable[[DuckDBPyConnection, list[dict]], list[dict]]
-    approval_detail: Callable[[str], dict | None]
+    approval_detail: Callable[[dict], dict]
     decide_approval: Callable[[str, ApprovalAction, str | None], Awaitable[dict]]
     describe_resources: Callable[[dict], dict]
     register_tools: Callable[[MCPServer], None]
@@ -57,6 +57,10 @@ class ConnectionModule:
     test_draft: DraftOperation | None = None
     discover_draft_resources: DraftOperation | None = None
     drain: Callable[[], Awaitable[None]] | None = None
+
+    def __post_init__(self) -> None:
+        if self.proposal_store.connection_type != self.connection_type:
+            raise ValueError("The connection and proposal stores must belong to the same connection type.")
 
     @property
     def connection_type(self) -> str:

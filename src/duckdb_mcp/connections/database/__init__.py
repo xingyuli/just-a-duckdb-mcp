@@ -26,12 +26,11 @@ def register(
 
     return ConnectionModule(
         connection_store=settings.connection_store,
+        proposal_store=scripts.proposal_store,
         ensure_tables=_ensure_tables,
-        recover_approvals=scripts.recover,
         create_request=settings.CreateConnectionRequest,
         update_request=settings.UpdateConnectionRequest,
         prepare_settings=settings.prepare_settings,
-        summarize_approvals=scripts.summaries,
         approval_detail=partial(api.approval_detail, approvals=approvals),
         decide_approval=partial(api.decide_approval, approvals=approvals),
         describe_resources=settings.describe_resources,

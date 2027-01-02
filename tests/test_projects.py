@@ -108,20 +108,20 @@ def test_rename_rewrites_script_token_id_or_changes_nothing(tmp_path):
     created = catalog.create_token("codex")
     script = database_scripts.create([], "SELECT 1", False, token_id=created["id"])
     completed = database_scripts.create([], "SELECT 2", False, token_id=created["id"])
-    database_scripts.decide(completed["id"], "REJECTED", "reviewed")
+    database_scripts.proposal_store.decide(completed["id"], "REJECTED", "reviewed")
 
     renamed = client.patch(f"/api/tokens/{created['id']}", json={"name": "kiro"})
     assert renamed.status_code == 200, renamed.text
     assert renamed.json()["id"] == "kiro-g"
-    assert database_scripts.get(script["id"])["token_id"] == "kiro-g"
-    assert database_scripts.get(completed["id"])["token_id"] == "kiro-g"
+    assert database_scripts.proposal_store.get(script["id"])["token_id"] == "kiro-g"
+    assert database_scripts.proposal_store.get(completed["id"])["token_id"] == "kiro-g"
     assert catalog.validate_bearer_token(created["secret"]) == "kiro-g"
 
     catalog.create_token("taken")
     conflict = client.patch("/api/tokens/kiro-g", json={"name": "taken"})
     assert conflict.status_code == 409
-    assert database_scripts.get(script["id"])["token_id"] == "kiro-g"
-    assert database_scripts.get(completed["id"])["token_id"] == "kiro-g"
+    assert database_scripts.proposal_store.get(script["id"])["token_id"] == "kiro-g"
+    assert database_scripts.proposal_store.get(completed["id"])["token_id"] == "kiro-g"
     ids = {row["id"] for row in client.get("/api/tokens").json()}
     assert ids == {"kiro-g", "taken-g"}
 
@@ -145,7 +145,7 @@ def test_uuid_token_becomes_general_on_rename(tmp_path):
     assert response.status_code == 200, response.text
     assert response.json()["id"] == "codex-g"
     assert response.json()["project_id"] is None
-    assert database_scripts.get(script["id"])["token_id"] == "codex-g"
+    assert database_scripts.proposal_store.get(script["id"])["token_id"] == "codex-g"
 
 
 def test_revoked_token_holds_its_id_until_delete(tmp_path):
@@ -153,8 +153,8 @@ def test_revoked_token_holds_its_id_until_delete(tmp_path):
     created = catalog.create_token("codex")
     script = database_scripts.create([], "SELECT 1", False, token_id=created["id"])
     client.post(f"/api/tokens/{created['id']}/revoke").raise_for_status()
-    assert database_scripts.get(script["id"])["token_id"] == "codex-g"
-    assert database_scripts.get(script["id"])["state"] == "EXPIRED"
+    assert database_scripts.proposal_store.get(script["id"])["token_id"] == "codex-g"
+    assert database_scripts.proposal_store.get(script["id"])["state"] == "EXPIRED"
 
     blocked = client.post("/api/tokens", json={"name": "codex"})
     assert blocked.status_code == 409
@@ -163,7 +163,7 @@ def test_revoked_token_holds_its_id_until_delete(tmp_path):
     assert moved.status_code == 200
     assert moved.json()["id"] == "codex-old-g"
     assert moved.json()["revoked_at"] is not None
-    assert database_scripts.get(script["id"])["token_id"] == "codex-old-g"
+    assert database_scripts.proposal_store.get(script["id"])["token_id"] == "codex-old-g"
 
     fresh = client.post("/api/tokens", json={"name": "codex"})
     assert fresh.status_code == 200
@@ -177,12 +177,12 @@ def test_delete_token_leaves_script_token_id(tmp_path):
     script = database_scripts.create([], "SELECT 1", False, token_id=created["id"])
     client.post("/api/tokens/codex-g/revoke").raise_for_status()
     assert client.delete("/api/tokens/codex-g").status_code == 204
-    assert database_scripts.get(script["id"])["token_id"] == "codex-g"
+    assert database_scripts.proposal_store.get(script["id"])["token_id"] == "codex-g"
 
     reused = client.post("/api/tokens", json={"name": "codex"})
     assert reused.status_code == 200
     assert reused.json()["id"] == "codex-g"
-    assert database_scripts.get(script["id"])["token_id"] == "codex-g"
+    assert database_scripts.proposal_store.get(script["id"])["token_id"] == "codex-g"
 
 
 def test_project_token_rename_keeps_the_project(tmp_path):

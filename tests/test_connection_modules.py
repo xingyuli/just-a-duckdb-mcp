@@ -25,13 +25,11 @@ class FixtureConnection(BaseModel):
 
 def _register_fixture(deadline_changed):
     connection_type = "fixture"
+    proposal_store = proposals.ProposalStore(connection_type, "EXECUTING", "FAILED", "RESTART")
     pending = {}
 
     def ensure_tables(db):
         db.execute("CREATE TABLE IF NOT EXISTS duckdb_mcp.fixture_settings (id TEXT PRIMARY KEY)")
-
-    def recover_approvals(db):
-        proposals.transition_waiting(db, connection_type, "EXPIRED", "RESTART")
 
     def read_settings(db, connection_id):
         row = db.execute("SELECT id FROM duckdb_mcp.fixture_settings WHERE id = ?", [connection_id]).fetchone()
@@ -50,14 +48,10 @@ def _register_fixture(deadline_changed):
     async def test_draft(body):
         return {"ok": True, "name": body.name}
 
-    def detail(proposal_id):
-        return catalog.transaction(lambda db: proposals.get(db, proposal_id, connection_type))
-
     async def decide(proposal_id, action, reason):
         assert action == "reject"
-        [updated] = catalog.transaction(lambda db: proposals.transition_waiting(
-            db, connection_type, "REJECTED", reason, proposal_ids=[proposal_id],
-        ))
+        updated, changed = proposal_store.decide(proposal_id, "REJECTED", reason)
+        assert changed
         wake_waiter(proposal_id)
         return {"state": updated["state"], "reason": updated["reason"]}
 
@@ -68,10 +62,10 @@ def _register_fixture(deadline_changed):
             proposal_id = "fixture-pending"
             event = pending[proposal_id] = asyncio.Event()
             try:
-                catalog.transaction(lambda db: proposals.create(db, proposal_id, connection_type, token_id, False, 900))
+                catalog.transaction(lambda db: proposal_store.create(db, proposal_id, token_id, False, 900, {}))
                 deadline_changed()
                 await asyncio.wait_for(event.wait(), timeout=5)
-                row = catalog.transaction(lambda db: proposals.get(db, proposal_id, connection_type))
+                row = proposal_store.get(proposal_id)
                 return {"state": row["state"], "reason": row["reason"]}
             finally:
                 del pending[proposal_id]
@@ -86,13 +80,12 @@ def _register_fixture(deadline_changed):
 
     return ConnectionModule(
         connection_store=ConnectionStore(connection_type, read_settings, write_settings, delete_settings),
+        proposal_store=proposal_store,
         ensure_tables=ensure_tables,
-        recover_approvals=recover_approvals,
         create_request=FixtureConnection,
         update_request=FixtureConnection,
         prepare_settings=prepare_settings,
-        summarize_approvals=lambda db, rows: [{**row, "kind": connection_type} for row in rows],
-        approval_detail=detail,
+        approval_detail=lambda saved: saved,
         decide_approval=decide,
         describe_resources=lambda saved: {"resource": saved["resource"]},
         register_tools=register_tools,

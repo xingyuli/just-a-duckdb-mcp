@@ -70,12 +70,12 @@ class DatabaseApprovals:
             await pending.event.wait()
             if pending.completion_error is not None:
                 return {"state": "FAILED", "error": pending.completion_error}
-            script = scripts.get(proposal_id)
+            script = scripts.proposal_store.get(proposal_id)
             if script is None:
                 return {"state": "FAILED", "error": "Script not found"}
             return _outcome(script, pending.result)
         except BaseException:
-            scripts.decide(proposal_id, "EXPIRED", "CALL_CANCELLED")
+            scripts.proposal_store.decide(proposal_id, "EXPIRED", "CALL_CANCELLED")
             raise
         finally:
             self._pending.pop(proposal_id, None)
@@ -84,7 +84,9 @@ class DatabaseApprovals:
         return proposal_id in self._pending
 
     def approve(self, proposal_id: str) -> tuple[dict | None, bool]:
-        script, changed = scripts.decide(proposal_id, "EXECUTING")
+        script, changed = scripts.proposal_store.decide(
+            proposal_id, scripts.proposal_store.claim_state, include_payload=True,
+        )
         if not changed:
             return script, False
         if script["state"] == "EXPIRED":
@@ -103,7 +105,7 @@ class DatabaseApprovals:
             pending.result = result
 
         try:
-            scripts.finish_execution(proposal_id, state, reason)
+            scripts.proposal_store.complete(proposal_id, state, reason)
         except Exception:
             _logger.exception("Could not save the outcome of database script %s", proposal_id)
             error = "Could not save the script outcome. The SQL may have run."
@@ -115,7 +117,7 @@ class DatabaseApprovals:
         return _browser_outcome({"state": state, "reason": reason}, result), True
 
     def decline(self, proposal_id: str, state: str, reason: str | None = None) -> tuple[dict | None, bool]:
-        script, changed = scripts.decide(proposal_id, state, reason)
+        script, changed = scripts.proposal_store.decide(proposal_id, state, reason)
         if changed:
             self.wake_waiter(proposal_id)
             return _browser_outcome(script, {}), True

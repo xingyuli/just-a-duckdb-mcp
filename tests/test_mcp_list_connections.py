@@ -446,7 +446,7 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
                 result = call(20, "database_propose_change", saved["id"], cte_read_sql)
             assert result["isError"]
             assert "only read statements. Use the database_read tool" in result["content"][0]["text"]
-            assert database_scripts.list_all() == []
+            assert database_scripts.proposal_store.list_details() == []
 
             client.post("/api/login", json={"password": "fixture"}).raise_for_status()
             with ThreadPoolExecutor(max_workers=1) as executor:
@@ -466,7 +466,7 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
                     assert script["sql"] == change_sql
                     assert script["connection_ids"] == [saved["id"]]
                     assert script["prod_involved"] is True
-                    assert database_scripts.get(script["id"])["token_id"] == token["id"]
+                    assert database_scripts.proposal_store.get(script["id"])["token_id"] == token["id"]
                     assert not pending.done()
 
                     detail_url = f"/api/approvals/{script['id']}"
@@ -485,7 +485,7 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
                     assert history[0]["sql"] == change_sql
                     assert history[0]["executed_sql"] == change_sql
                 finally:
-                    for script in database_scripts.list_all():
+                    for script in database_scripts.proposal_store.list_details():
                         if script["state"] == "WAIT_FOR_APPROVAL":
                             client.post(f"/api/approvals/{script['id']}/decision", json={"action": "reject"})
 

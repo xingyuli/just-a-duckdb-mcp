@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from duckdb_mcp import catalog
 from duckdb_mcp.catalog import proposals
 
+from .baseline import Baseline
+
 CONNECTION_TYPE = "nacos"
 
 _TARGET_FIELDS = (
@@ -32,16 +34,7 @@ def ensure_tables(db) -> None:
     """)
 
 
-def recover(db) -> None:
-    """Expire abandoned reviews and record unresolved publish attempts."""
-    proposals.transition_waiting(db, CONNECTION_TYPE, "EXPIRED", "RESTART")
-    proposals.finish_claimed(db, CONNECTION_TYPE, "PUBLISHING", "OUTCOME_UNKNOWN", "RESTART")
-
-
-def _writable_target(
-    db, *, connection_id: str, endpoint: str | None, endpoint_revision: str | None,
-    namespace_id: str, selection_id: str | None,
-):
+def _writable_target(db, target: Baseline):
     return db.execute("""
         SELECT c.name, c.prod, c.username, c.password_env, n.namespace_name
         FROM duckdb_mcp.connections c
@@ -50,77 +43,56 @@ def _writable_target(
         WHERE c.id = ? AND c.connection_type = 'nacos' AND NOT c.readonly
           AND e.endpoint = ? AND e.endpoint_revision = ?
           AND n.namespace_id = ? AND n.selection_id = ?
-    """, [connection_id, endpoint, endpoint_revision, namespace_id, selection_id]).fetchone()
+    """, [
+        target.connection_id, target.endpoint, target.endpoint_revision, target.namespace_id, target.selection_id,
+    ]).fetchone()
 
 
-def _valid_token(db, token_id: str) -> bool:
-    return db.execute("""
-        SELECT 1 FROM duckdb_mcp.tokens WHERE id = ? AND revoked_at IS NULL
-    """, [token_id]).fetchone() is not None
-
-
-def open_review(
-    proposal_id: str, *, connection_id: str, endpoint: str, endpoint_revision: str,
-    namespace_id: str, selection_id: str, group: str, data_id: str, token_id: str, wait_seconds: float,
-) -> str | None:
+def open_review(proposal_id: str, target: Baseline, *, token_id: str, wait_seconds: float) -> str | None:
     """Record the review if the token and writable target still match."""
     def write(db):
-        if not _valid_token(db, token_id):
+        if not catalog.token_is_active(db, token_id):
             return "TOKEN_REVOKED"
-        target = _writable_target(
-            db, connection_id=connection_id, endpoint=endpoint, endpoint_revision=endpoint_revision,
-            namespace_id=namespace_id, selection_id=selection_id,
-        )
-        if target is None:
+        writable = _writable_target(db, target)
+        if writable is None:
             return "TARGET_CHANGED"
-        connection_name, prod, _, _, namespace_name = target
-        proposals.create(db, proposal_id, CONNECTION_TYPE, token_id, prod, wait_seconds)
-        db.execute("""
-            INSERT INTO duckdb_mcp.nacos_proposal_targets (
-                proposal_id, connection_id, connection_name, namespace_id, namespace_name, "group", data_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, [proposal_id, connection_id, connection_name, namespace_id, namespace_name, group, data_id])
+        connection_name, prod, _, _, namespace_name = writable
+        proposal_store.create(db, proposal_id, token_id, prod, wait_seconds, {
+            "connection_id": target.connection_id, "connection_name": connection_name,
+            "namespace_id": target.namespace_id, "namespace_name": namespace_name,
+            "group": target.group, "data_id": target.data_id,
+        })
         return None
 
     return catalog.transaction(write)
 
 
-def _details(db, rows: list[dict]) -> list[dict]:
-    if not rows:
-        return []
-    targets = db.execute("""
+def _write_payload(db, proposal_id: str, payload: dict) -> None:
+    db.execute("""
+        INSERT INTO duckdb_mcp.nacos_proposal_targets (
+            proposal_id, connection_id, connection_name, namespace_id, namespace_name, "group", data_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, [proposal_id, *(payload[field] for field in _TARGET_FIELDS)])
+
+
+def _read_payloads(db, proposal_ids: list[str]) -> dict[str, dict]:
+    rows = db.execute("""
         SELECT proposal_id, connection_id, connection_name, namespace_id, namespace_name, "group", data_id
         FROM duckdb_mcp.nacos_proposal_targets
         WHERE proposal_id IN (SELECT unnest(?::TEXT[]))
-    """, [[row["id"] for row in rows]]).fetchall()
-    by_id = {target[0]: dict(zip(_TARGET_FIELDS, target[1:])) for target in targets}
-    return [
-        {**{key: value for key, value in row.items() if key != "connection_type"}, **by_id[row["id"]]}
-        for row in rows
-    ]
+    """, [proposal_ids]).fetchall()
+    return {row[0]: dict(zip(_TARGET_FIELDS, row[1:])) for row in rows}
 
 
-def summaries(db, rows: list[dict]) -> list[dict]:
-    return [{"kind": CONNECTION_TYPE, **proposal} for proposal in _details(db, rows)]
-
-
-def get(proposal_id: str) -> dict | None:
-    def read(db):
-        proposal = proposals.get(db, proposal_id, CONNECTION_TYPE)
-        return _details(db, [proposal])[0] if proposal is not None else None
-
-    return catalog.transaction(read)
-
-
-def finish_waiting(proposal_id: str, state: str, reason: str | None = None) -> dict | None:
-    """Commit one transition from WAIT_FOR_APPROVAL, giving the deadline priority."""
-    def write(db):
-        changed = proposals.transition_waiting(
-            db, CONNECTION_TYPE, state, reason, proposal_ids=[proposal_id],
-        )
-        return changed[0] if changed else None
-
-    return catalog.transaction(write)
+proposal_store = proposals.ProposalStore(
+    connection_type=CONNECTION_TYPE,
+    claim_state="PUBLISHING",
+    restart_state="OUTCOME_UNKNOWN",
+    restart_reason="RESTART",
+    read_payloads=_read_payloads,
+    write_payload=_write_payload,
+    include_token_in_summary=True,
+)
 
 
 def invalidate_waiting(db, connection_id: str, *, all_namespaces: bool) -> None:
@@ -139,10 +111,7 @@ def invalidate_waiting(db, connection_id: str, *, all_namespaces: bool) -> None:
         )
 
 
-def claim(
-    proposal_id: str, *, endpoint: str | None, endpoint_revision: str | None,
-    selection_id: str | None,
-) -> tuple[dict | None, ClaimedCredentials | None]:
+def claim(proposal_id: str, baseline: Baseline | None) -> tuple[dict | None, ClaimedCredentials | None]:
     """Check and claim approval in one catalog transaction, returning pinned credentials if won."""
     def write(db):
         proposal = proposals.get(db, proposal_id, CONNECTION_TYPE)
@@ -150,39 +119,26 @@ def claim(
             return proposal, None
 
         credentials = None
-        if not _valid_token(db, proposal["token_id"]):
+        if not catalog.token_is_active(db, proposal["token_id"]):
             state, reason = "EXPIRED", "TOKEN_REVOKED"
-        elif endpoint_revision is None:
+        elif baseline is None:
             state, reason = "FAILED", "REVIEW_UNAVAILABLE"
         else:
-            target = _details(db, [proposal])[0]
-            writable = _writable_target(
-                db, connection_id=target["connection_id"], endpoint=endpoint,
-                endpoint_revision=endpoint_revision, namespace_id=target["namespace_id"],
-                selection_id=selection_id,
+            target = proposal_store.details(db, [proposal])[0]
+            matches = all(
+                getattr(baseline, field) == target[field]
+                for field in ("connection_id", "namespace_id", "group", "data_id")
             )
+            writable = _writable_target(db, baseline) if matches else None
             if writable is None:
                 state, reason = "FAILED", "TARGET_CHANGED"
             else:
                 _, _, username, password_env, _ = writable
                 credentials = ClaimedCredentials(username, password_env)
-                state, reason = "PUBLISHING", None
+                state, reason = proposal_store.claim_state, None
 
-        changed, = proposals.transition_waiting(
-            db, CONNECTION_TYPE, state, reason, proposal_ids=[proposal_id],
-            completing=state != "PUBLISHING",
-        )
-        return changed, credentials if changed["state"] == "PUBLISHING" else None
-
-    return catalog.transaction(write)
-
-
-def finish_publishing(proposal_id: str, state: str, reason: str | None) -> dict | None:
-    """Persist the result of a claimed publish before its waiter is signaled."""
-    def write(db):
-        proposals.finish_claimed(
-            db, CONNECTION_TYPE, "PUBLISHING", state, reason, proposal_id=proposal_id,
-        )
-        return proposals.get(db, proposal_id, CONNECTION_TYPE)
+        changed = proposal_store.transition(db, proposal_id, state, reason)
+        assert changed is not None
+        return changed, credentials if changed["state"] == proposal_store.claim_state else None
 
     return catalog.transaction(write)

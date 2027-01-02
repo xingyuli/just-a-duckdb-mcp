@@ -13,7 +13,7 @@ from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.nacos import proposals as nacos_proposals
 from duckdb_mcp.connections.nacos import settings as nacos_settings
-from mcp_test_support import create_database_connection, save_nacos_connection
+from mcp_test_support import create_database_connection, nacos_review_baseline, save_nacos_connection
 
 
 def _query(sql: str, params: list | None = None):
@@ -78,6 +78,40 @@ def test_connection_store_rolls_back_failed_extensions_and_rejects_stale_updates
     assert store.get(connection_id) == updated
 
 
+def test_proposal_store_rolls_back_metadata_and_payload_together(tmp_path):
+    catalog.init(str(tmp_path / "proposal.duckdb"))
+    module_rows.initialize_open_catalog()
+    store = database_scripts.proposal_store
+    payload = {"sql": "UPDATE t SET x = 1", "connection_ids": []}
+
+    def fail_after_create(db, proposal_id, fields):
+        store.write_payload(db, proposal_id, fields)
+        raise RuntimeError("payload write failed")
+
+    failing_store = replace(store, write_payload=fail_after_create)
+    with pytest.raises(RuntimeError, match="payload write failed"):
+        catalog.transaction(lambda db: failing_store.create(db, "rollback", "", False, 900, payload))
+    assert store.get("rollback") is None
+    assert _query("SELECT proposal_id FROM duckdb_mcp.database_scripts") == []
+
+    catalog.transaction(lambda db: store.create(db, "rollback", "", False, 900, payload))
+    store.decide("rollback", store.claim_state)
+
+    def fail_after_finish(db, proposal_id, state):
+        store.finish_payload(db, proposal_id, state)
+        raise RuntimeError("payload outcome failed")
+
+    failing_store = replace(store, finish_payload=fail_after_finish)
+    with pytest.raises(RuntimeError, match="payload outcome failed"):
+        failing_store.complete("rollback", "APPROVED")
+    claimed = store.get("rollback")
+    assert claimed["state"] == store.claim_state
+    assert claimed["executed_sql"] is None
+
+    assert store.complete("rollback", "APPROVED")["state"] == "APPROVED"
+    assert store.get("rollback")["executed_sql"] == payload["sql"]
+
+
 def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
     catalog.init(str(tmp_path / "fresh.duckdb"))
     module_rows.initialize_open_catalog()
@@ -118,10 +152,7 @@ def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
     )
     token = catalog.create_token("writer")
     assert nacos_proposals.open_review(
-        "prop-after", connection_id=nacos["id"], endpoint=nacos["endpoint"],
-        endpoint_revision=nacos["endpoint_revision"], namespace_id="public",
-        selection_id=nacos["allowed_namespaces"][0]["selection_id"], group="DEFAULT_GROUP",
-        data_id="application.yaml", token_id=token["id"], wait_seconds=30,
+        "prop-after", nacos_review_baseline(nacos), token_id=token["id"], wait_seconds=30,
     ) is None
 
     assert _query("SELECT COUNT(*) FROM duckdb_mcp.connections") == [(2,)]
@@ -135,16 +166,16 @@ def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
     assert database["allowed_databases"] == ["a", "z"]
     assert database["default_schema"] == "a"
     assert nacos_settings.connection_store.get(nacos["id"]) == nacos
-    assert database_scripts.get(script["id"])["token_id"] is None
-    assert nacos_proposals.get("prop-after")["state"] == "WAIT_FOR_APPROVAL"
+    assert database_scripts.proposal_store.get(script["id"])["token_id"] is None
+    assert nacos_proposals.proposal_store.get("prop-after")["state"] == "WAIT_FOR_APPROVAL"
 
     waiting = database_scripts.create([database["id"]], "UPDATE t SET a = 2", True, token["id"])
     completed = database_scripts.create([database["id"]], "UPDATE t SET a = 3", True, token["id"])
-    database_scripts.decide(completed["id"], "REJECTED")
+    database_scripts.proposal_store.decide(completed["id"], "REJECTED")
     renamed = catalog.rename_token(token["id"], "renamed-writer")
-    assert database_scripts.get(waiting["id"])["token_id"] == renamed["id"]
-    assert database_scripts.get(completed["id"])["token_id"] == renamed["id"]
-    assert nacos_proposals.get("prop-after")["token_id"] == renamed["id"]
+    assert database_scripts.proposal_store.get(waiting["id"])["token_id"] == renamed["id"]
+    assert database_scripts.proposal_store.get(completed["id"])["token_id"] == renamed["id"]
+    assert nacos_proposals.proposal_store.get("prop-after")["token_id"] == renamed["id"]
 
     catalog.revoke_token(renamed["id"])
     assert _query(

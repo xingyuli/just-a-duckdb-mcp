@@ -446,7 +446,7 @@ class TestNotAllReadOnlySucceeds:
             time.sleep(0.3)
 
             # Verify a script was stored.
-            scripts = database_scripts.list_all()
+            scripts = database_scripts.proposal_store.list_details()
             assert len(scripts) == 1
             assert scripts[0]["state"] == "WAIT_FOR_APPROVAL"
             assert scripts[0]["sql"] == "INSERT INTO srv_rw.rw_db.t VALUES (1)"

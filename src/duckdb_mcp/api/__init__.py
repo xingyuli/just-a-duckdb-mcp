@@ -83,6 +83,7 @@ def create_api_router(
         modules = built_in_modules()
     modules_by_type = {module.connection_type: module for module in modules}
     connection_stores = {module.connection_type: module.connection_store for module in modules}
+    proposal_stores = {module.connection_type: module.proposal_store for module in modules}
     modules_by_create_request = {module.create_request: module for module in modules}
     CreateConnection = Union[tuple(modules_by_create_request)]
     UpdateConnection = Union[tuple(module.update_request for module in modules)]
@@ -350,43 +351,32 @@ def create_api_router(
     async def list_approvals(request: Request):
         """List pending and completed approvals across connection types."""
         _check_cookie(request)
+        return catalog.transaction(lambda db: proposals.list_summaries(db, proposal_stores))
 
-        def read(db):
-            rows = proposals.list_all(db, list(modules_by_type))
-            return [
-                entry
-                for module in modules
-                for entry in module.summarize_approvals(
-                    db, [row for row in rows if row["connection_type"] == module.connection_type],
-                )
-            ]
-
-        entries = catalog.transaction(read)
-        return sorted(entries, key=lambda entry: entry["created_at"], reverse=True)
-
-    def approval_module(proposal_id: str) -> ConnectionModule:
-        proposal = catalog.transaction(lambda db: proposals.get(db, proposal_id))
+    def approval_lookup(db, proposal_id: str) -> tuple[ConnectionModule, dict]:
+        proposal = proposals.get(db, proposal_id)
         module = modules_by_type.get(proposal["connection_type"]) if proposal is not None else None
         if module is None:
             raise HTTPException(status_code=404, detail="Proposal not found")
-        return module
+        return module, proposal
 
     @router.get("/approvals/{proposal_id}")
     async def approval_detail(proposal_id: str, request: Request, response: Response):
         """Get a proposal's type-specific review details from the shared queue."""
         _check_cookie(request)
-        module = approval_module(proposal_id)
-        detail = module.approval_detail(proposal_id)
-        if detail is None:
-            raise HTTPException(status_code=404, detail="Proposal not found")
+        def read(db):
+            module, parent = approval_lookup(db, proposal_id)
+            return module, module.proposal_store.details(db, [parent])[0]
+
+        module, saved = catalog.transaction(read)
         response.headers["Cache-Control"] = "no-store"
-        return {**detail, "kind": module.connection_type}
+        return {**module.approval_detail(saved), "kind": module.connection_type}
 
     @router.post("/approvals/{proposal_id}/decision")
     async def decide_approval(proposal_id: str, body: ApprovalDecisionRequest, request: Request):
         """Resolve the proposal's stored type, then apply the requested decision."""
         _check_cookie(request)
-        module = approval_module(proposal_id)
+        module, _ = catalog.transaction(lambda db: approval_lookup(db, proposal_id))
         try:
             return await module.decide_approval(proposal_id, body.action, body.reason)
         except ConnectionOperationError as exc:

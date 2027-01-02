@@ -323,7 +323,7 @@ class TestExecuteApprove:
             # Wait for the script to be created and the event to be registered.
             time.sleep(0.3)
 
-            scripts = database_scripts.list_all()
+            scripts = database_scripts.proposal_store.list_details()
             assert len(scripts) == 1
             script_id = scripts[0]["id"]
             assert scripts[0]["state"] == "WAIT_FOR_APPROVAL"
@@ -352,7 +352,7 @@ class TestExecuteApprove:
             assert result["truncated"] is False
 
             # Verify catalog state.
-            script = database_scripts.get(script_id)
+            script = database_scripts.proposal_store.get(script_id)
             assert script["state"] == "APPROVED"
             assert script["executed_sql"] == scripts[0]["sql"]
             assert script["reason"] is None
@@ -391,7 +391,7 @@ class TestExecuteApprove:
 
             time.sleep(0.3)
 
-            scripts = database_scripts.list_all()
+            scripts = database_scripts.proposal_store.list_details()
             script_id = scripts[0]["id"]
 
             with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
@@ -446,7 +446,7 @@ class TestExecuteApprove:
 
             time.sleep(0.3)
 
-            scripts = database_scripts.list_all()
+            scripts = database_scripts.proposal_store.list_details()
             script_id = scripts[0]["id"]
 
             # Verify stored sql is the original text.
@@ -464,7 +464,7 @@ class TestExecuteApprove:
             t.join(timeout=5)
 
             # Verify executed_sql is the original text.
-            script = database_scripts.get(script_id)
+            script = database_scripts.proposal_store.get(script_id)
             assert script["executed_sql"] == original_sql
             assert script["state"] == "APPROVED"
 
@@ -563,7 +563,7 @@ class TestExecuteReject:
 
             time.sleep(0.3)
 
-            scripts = database_scripts.list_all()
+            scripts = database_scripts.proposal_store.list_details()
             script_id = scripts[0]["id"]
 
             resp = client.post(
@@ -584,7 +584,7 @@ class TestExecuteReject:
             assert result["reason"] == "Too risky"
 
             # Verify catalog state.
-            script = database_scripts.get(script_id)
+            script = database_scripts.proposal_store.get(script_id)
             assert script["state"] == "REJECTED"
             assert script["reason"] == "Too risky"
             assert script["executed_sql"] is None
@@ -632,7 +632,7 @@ class TestExecuteIgnore:
 
             time.sleep(0.3)
 
-            scripts = database_scripts.list_all()
+            scripts = database_scripts.proposal_store.list_details()
             script_id = scripts[0]["id"]
 
             resp = client.post(
@@ -651,7 +651,7 @@ class TestExecuteIgnore:
             assert result["state"] == "IGNORED"
 
             # Verify catalog state.
-            script = database_scripts.get(script_id)
+            script = database_scripts.proposal_store.get(script_id)
             assert script["state"] == "IGNORED"
             assert script["executed_sql"] is None
 
@@ -687,7 +687,7 @@ class TestExecuteIgnore:
 
             time.sleep(0.3)
 
-            scripts = database_scripts.list_all()
+            scripts = database_scripts.proposal_store.list_details()
             script_id = scripts[0]["id"]
 
             # Approve first.
@@ -749,7 +749,7 @@ class TestExecuteFail:
 
             time.sleep(0.3)
 
-            scripts = database_scripts.list_all()
+            scripts = database_scripts.proposal_store.list_details()
             script_id = scripts[0]["id"]
 
             # Delete the connection from the catalog directly.
@@ -810,7 +810,7 @@ class TestExecuteFail:
 
             time.sleep(0.3)
 
-            scripts = database_scripts.list_all()
+            scripts = database_scripts.proposal_store.list_details()
             script_id = scripts[0]["id"]
 
             resp = client.post(
@@ -877,7 +877,7 @@ class TestConcurrentQueryAndExecute:
             assert query_result_holder["result"]["rows"] == [[42]]
 
             # Now approve to unblock execute.
-            scripts = database_scripts.list_all()
+            scripts = database_scripts.proposal_store.list_details()
             script_id = scripts[0]["id"]
 
             pw = secrets.token_urlsafe(16)

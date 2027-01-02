@@ -7,6 +7,7 @@ from starlette.datastructures import Headers
 
 from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.nacos import settings as nacos_settings
+from duckdb_mcp.connections.nacos.baseline import Baseline
 
 mcp_app = MCPServer("duckdb-mcp-test")
 
@@ -54,3 +55,13 @@ def save_nacos_connection(
     if previous is None:
         return store.create(fields)
     return store.update(previous["id"], fields, expected=previous)
+
+
+def nacos_review_baseline(connection: dict) -> Baseline:
+    namespace = connection["allowed_namespaces"][0]
+    return Baseline(
+        connection_id=connection["id"], endpoint=connection["endpoint"],
+        endpoint_revision=connection["endpoint_revision"], selection_id=namespace["selection_id"],
+        namespace_id=namespace["namespace_id"], group="DEFAULT_GROUP", data_id="application.yaml",
+        record_id="fixture-record", content_digest="fixture-digest",
+    )

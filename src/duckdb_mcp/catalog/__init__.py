@@ -446,6 +446,13 @@ def delete_revoked_token(token_id: str) -> Literal["deleted", "active", "missing
         return "active" if remaining is not None else "missing"
 
 
+def token_is_active(db, token_id: str) -> bool:
+    """Check a saved token ID in the caller's catalog transaction."""
+    return db.execute(
+        "SELECT 1 FROM duckdb_mcp.tokens WHERE id = ? AND revoked_at IS NULL", [token_id],
+    ).fetchone() is not None
+
+
 def validate_bearer_token(token: str) -> str | None:
     """Return the token id when *token* matches a non-revoked token, or None.
 

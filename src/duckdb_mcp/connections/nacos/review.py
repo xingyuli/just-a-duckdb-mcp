@@ -13,7 +13,7 @@ from duckdb_mcp.catalog import proposals as shared_proposals
 from . import client, proposals
 from .baseline import Baseline
 
-WAIT_SECONDS = 900
+WAIT_SECONDS = shared_proposals.DEFAULT_WAIT_SECONDS
 _OUTCOME_WRITE_RETRY_SECONDS = 0.1
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$")
 _logger = logging.getLogger(__name__)
@@ -60,12 +60,7 @@ class NacosApprovals:
         self._pending[proposal_id] = PendingReview(baseline, before, after)
         opened = False
         try:
-            reason = proposals.open_review(
-                proposal_id, connection_id=baseline.connection_id, endpoint=baseline.endpoint,
-                endpoint_revision=baseline.endpoint_revision, namespace_id=baseline.namespace_id,
-                selection_id=baseline.selection_id, group=baseline.group, data_id=baseline.data_id,
-                token_id=token_id, wait_seconds=WAIT_SECONDS,
-            )
+            reason = proposals.open_review(proposal_id, baseline, token_id=token_id, wait_seconds=WAIT_SECONDS)
             opened = reason is None
             if opened and self._deadline_changed is not None:
                 self._deadline_changed()
@@ -84,12 +79,11 @@ class NacosApprovals:
 
         if pending.outcome_write_failed:
             raise PublishOutcomeStorageError()
-        return outcome(proposals.get(proposal_id))
+        return outcome(proposals.proposal_store.get(proposal_id))
 
-    def detail(self, proposal_id: str) -> dict | None:
-        proposal = proposals.get(proposal_id)
-        pending = self._pending.get(proposal_id)
-        if proposal is not None and proposal["state"] == "WAIT_FOR_APPROVAL":
+    def detail(self, proposal: dict) -> dict:
+        pending = self._pending.get(proposal["id"])
+        if proposal["state"] == "WAIT_FOR_APPROVAL":
             proposal["publish_available"] = pending is not None
             if pending is not None:
                 proposal["diff"] = pending.diff()
@@ -98,12 +92,7 @@ class NacosApprovals:
     async def approve(self, proposal_id: str) -> dict | None:
         pending = self._pending.get(proposal_id)
         baseline = pending.baseline if pending is not None else None
-        proposal, credentials = proposals.claim(
-            proposal_id,
-            endpoint=baseline.endpoint if baseline is not None else None,
-            endpoint_revision=baseline.endpoint_revision if baseline is not None else None,
-            selection_id=baseline.selection_id if baseline is not None else None,
-        )
+        proposal, credentials = proposals.claim(proposal_id, baseline)
         if proposal is None or proposal["state"] != "PUBLISHING":
             self.wake_waiter(proposal_id)
         if credentials is None:
@@ -138,13 +127,13 @@ class NacosApprovals:
         self, proposal_id: str, pending: PendingReview, state: str, reason: str | None,
     ) -> dict | None:
         try:
-            return proposals.finish_publishing(proposal_id, state, reason)
+            return proposals.proposal_store.complete(proposal_id, state, reason)
         except Exception:
             pass
 
         try:
             await asyncio.sleep(_OUTCOME_WRITE_RETRY_SECONDS)
-            return proposals.finish_publishing(proposal_id, state, reason)
+            return proposals.proposal_store.complete(proposal_id, state, reason)
         except asyncio.CancelledError:
             pending.outcome_write_failed = True
             raise
@@ -159,11 +148,11 @@ class NacosApprovals:
 
     def finish(
         self, proposal_id: str, state: str, reason: str | None = None
-    ) -> dict | None:
-        proposal = proposals.finish_waiting(proposal_id, state, reason)
-        if proposal is not None:
+    ) -> tuple[dict | None, bool]:
+        proposal, changed = proposals.proposal_store.decide(proposal_id, state, reason)
+        if changed:
             self.wake_waiter(proposal_id)
-        return proposal
+        return proposal, changed
 
     def wake_completed(self) -> None:
         """Release reviews completed by a connection edit or token revocation."""

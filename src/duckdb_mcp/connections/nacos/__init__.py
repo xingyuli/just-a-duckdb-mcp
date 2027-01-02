@@ -24,13 +24,12 @@ def register(deadline_changed: Callable[[], None] | None = None) -> ConnectionMo
 
     return ConnectionModule(
         connection_store=settings.connection_store,
+        proposal_store=proposals.proposal_store,
         ensure_tables=_ensure_tables,
-        recover_approvals=proposals.recover,
         create_request=settings.CreateNacosConnectionRequest,
         update_request=settings.UpdateNacosConnectionRequest,
         prepare_settings=settings.prepare_settings,
         browser_view=settings.browser_view,
-        summarize_approvals=proposals.summaries,
         approval_detail=partial(api.approval_detail, approvals=approvals),
         decide_approval=partial(api.decide_approval, approvals=approvals),
         describe_resources=settings.describe_resources,

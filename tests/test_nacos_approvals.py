@@ -23,7 +23,7 @@ from test_nacos_connections import (
     _TARGET, _UPSTREAM_TOKEN,
     console,
 )
-from mcp_test_support import create_database_connection, save_nacos_connection
+from mcp_test_support import create_database_connection, nacos_review_baseline, save_nacos_connection
 
 _REPLACEMENT = "timeout_seconds: 30\r\nmessage: café  \r\n# proposed\t \n"
 _QUEUE = "/api/approvals"
@@ -349,9 +349,8 @@ def test_shared_worker_expires_database_and_nacos_at_their_stored_deadlines(serv
     monkeypatch.setattr(database_scripts, "WAIT_SECONDS", 0.5)
     open_review = nacos_proposals.open_review
 
-    def open_with_shorter_deadline(proposal_id, **target):
-        target["wait_seconds"] = 1
-        return open_review(proposal_id, **target)
+    def open_with_shorter_deadline(proposal_id, target, *, token_id, wait_seconds):
+        return open_review(proposal_id, target, token_id=token_id, wait_seconds=1)
 
     monkeypatch.setattr(nacos_proposals, "open_review", open_with_shorter_deadline)
     with _pending(web, headers, connection) as (proposal, waiting):
@@ -394,10 +393,7 @@ def test_mcp_cancellation_expires_review(service):
 def test_restart_expires_leftover_review(service, tmp_path):
     web, _, connection, token = service
     assert nacos_proposals.open_review(
-        "leftover", connection_id=connection["id"], endpoint=connection["endpoint"],
-        endpoint_revision=connection["endpoint_revision"],
-        namespace_id="public", selection_id=connection["allowed_namespaces"][0]["selection_id"],
-        group="DEFAULT_GROUP", data_id="application.yaml", token_id=token["id"], wait_seconds=900,
+        "leftover", nacos_review_baseline(connection), token_id=token["id"], wait_seconds=900,
     ) is None
     catalog.init(str(tmp_path / "catalog.duckdb"))
     module_rows.initialize_open_catalog()
@@ -652,17 +648,11 @@ def test_approval_claim_rechecks_bindings_under_the_catalog_lock(service, consol
 
 def test_restart_records_unresolved_claim_as_unknown(service, console, tmp_path):
     web, _, connection, token = service
-    selection_id = connection["allowed_namespaces"][0]["selection_id"]
+    baseline = nacos_review_baseline(connection)
     assert nacos_proposals.open_review(
-        "unresolved", connection_id=connection["id"], endpoint=connection["endpoint"],
-        endpoint_revision=connection["endpoint_revision"],
-        namespace_id="public", selection_id=selection_id, group="DEFAULT_GROUP", data_id="application.yaml",
-        token_id=token["id"], wait_seconds=900,
+        "unresolved", baseline, token_id=token["id"], wait_seconds=900,
     ) is None
-    proposal, credentials = nacos_proposals.claim(
-        "unresolved", endpoint=connection["endpoint"], endpoint_revision=connection["endpoint_revision"],
-        selection_id=selection_id,
-    )
+    proposal, credentials = nacos_proposals.claim("unresolved", baseline)
     assert proposal["state"] == "PUBLISHING"
     assert credentials is not None
     catalog.init(str(tmp_path / "catalog.duckdb"))
@@ -704,7 +694,7 @@ def test_persistent_outcome_write_failure_reports_error_and_preserves_claim(serv
     web, headers, connection, _ = service
     writes = 0
 
-    def fail_write(*_):
+    def fail_write(*_args, **_kwargs):
         nonlocal writes
         writes += 1
         raise RuntimeError("catalog write failed")
@@ -712,7 +702,7 @@ def test_persistent_outcome_write_failure_reports_error_and_preserves_claim(serv
     with _pending(web, headers, connection) as (proposal, waiting):
         url = f"{_QUEUE}/{proposal['id']}"
         with monkeypatch.context() as failure:
-            failure.setattr(nacos_proposals, "finish_publishing", fail_write)
+            failure.setattr(shared_proposals, "finish_claimed", fail_write)
             response = web.post(f"{url}/decision", json={"action": "approve"})
             assert response.status_code == 503
             message = "Could not save the Nacos publish outcome. The configuration may have changed."

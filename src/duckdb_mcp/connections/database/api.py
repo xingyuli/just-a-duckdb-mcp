@@ -1,7 +1,7 @@
 """Database operations registered with the shared browser workflows."""
 
 from .. import ApprovalAction, ConnectionOperationError
-from . import scripts, settings, sql
+from . import settings, sql
 from .review import DatabaseApprovals
 
 
@@ -13,15 +13,11 @@ async def test_connection(body: settings.CreateConnectionRequest) -> dict:
     return {"ok": True}
 
 
-def approval_detail(proposal_id: str, *, approvals: DatabaseApprovals) -> dict | None:
-    script = scripts.get(proposal_id)
-    if script is None:
-        return None
-
+def approval_detail(script: dict, *, approvals: DatabaseApprovals) -> dict:
     actions = []
     if script["state"] == "WAIT_FOR_APPROVAL":
         actions.extend(("approve", "reject"))
-        if approvals.has_waiter(proposal_id):
+        if approvals.has_waiter(script["id"]):
             actions.append("ignore")
     return {**script, "available_actions": actions}
 

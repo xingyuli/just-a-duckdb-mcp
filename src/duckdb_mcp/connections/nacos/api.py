@@ -1,15 +1,11 @@
 """Nacos operations registered with the shared browser workflows."""
 
 from .. import ApprovalAction, ConnectionOperationError
-from . import proposals
 from .review import NacosApprovals, PublishOutcomeStorageError, outcome
 
 
-def approval_detail(proposal_id: str, *, approvals: NacosApprovals) -> dict | None:
-    proposal = approvals.detail(proposal_id)
-    if proposal is None:
-        return None
-
+def approval_detail(saved: dict, *, approvals: NacosApprovals) -> dict:
+    proposal = approvals.detail(saved)
     actions = []
     if proposal["state"] == "WAIT_FOR_APPROVAL":
         actions.extend(("reject", "ignore"))
@@ -28,8 +24,8 @@ async def decide_approval(
             raise ConnectionOperationError(str(exc), 503) from None
     else:
         state = "REJECTED" if action == "reject" else "IGNORED"
-        proposal = approvals.finish(proposal_id, state)
-        if proposal is None and proposals.get(proposal_id) is not None:
+        proposal, changed = approvals.finish(proposal_id, state)
+        if proposal is not None and not changed:
             raise ConnectionOperationError("The Nacos proposal is no longer waiting.", 409)
 
     if proposal is None:
