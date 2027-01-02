@@ -95,7 +95,7 @@ proposal_store = proposals.ProposalStore(
 )
 
 
-def invalidate_waiting(db, connection_id: str, *, all_namespaces: bool) -> None:
+def invalidate_waiting(db, connection_id: str, *, all_namespaces: bool) -> list[dict]:
     """End waiting proposals whose binding changed in the settings transaction."""
     rows = db.execute("""
         SELECT p.id FROM duckdb_mcp.proposals p
@@ -105,10 +105,11 @@ def invalidate_waiting(db, connection_id: str, *, all_namespaces: bool) -> None:
             WHERE n.connection_id = t.connection_id AND n.namespace_id = t.namespace_id
         ))
     """, [connection_id, all_namespaces]).fetchall()
-    if rows:
-        proposals.transition_waiting(
-            db, CONNECTION_TYPE, "FAILED", "TARGET_CHANGED", proposal_ids=[row[0] for row in rows],
-        )
+    if not rows:
+        return []
+    return proposals.transition_waiting(
+        db, CONNECTION_TYPE, "FAILED", "TARGET_CHANGED", proposal_ids=[row[0] for row in rows],
+    )
 
 
 def claim(proposal_id: str, baseline: Baseline | None) -> tuple[dict | None, ClaimedCredentials | None]:

@@ -6,6 +6,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -16,7 +17,7 @@ from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.catalog import proposals as shared_proposals
 from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.connections.nacos import proposals as nacos_proposals
-from duckdb_mcp.connections.nacos import review
+from duckdb_mcp.connections.nacos import review, settings
 from test_mcp_list_connections import _mcp_session, _rpc
 from test_nacos_connections import (
     _CONSOLE_TARGET, _CONTENT, _DIGEST, _ENDPOINT, _METADATA, _PASSWORD, _RECORD_ID, _SETTINGS,
@@ -243,6 +244,84 @@ def test_target_invalidation_wakes_the_call(service, change):
         result = waiting.result(timeout=5)["structuredContent"]
         assert result == {"proposal_id": proposal["id"], "state": "FAILED", "reason": "TARGET_CHANGED"}
         assert "diff" not in web.get(f"{_QUEUE}/{proposal['id']}").raise_for_status().json()
+
+
+@pytest.mark.parametrize(("change", "state", "reason"), [
+    ("revoke", "EXPIRED", "TOKEN_REVOKED"),
+    ("edit", "FAILED", "TARGET_CHANGED"),
+    ("delete", "FAILED", "TARGET_CHANGED"),
+])
+def test_direct_catalog_invalidation_releases_the_review(service, console, monkeypatch, change, state, reason):
+    web, headers, connection, token = service
+    registries = []
+    open_review = review.NacosApprovals.open
+
+    def capture_registry(self, *args, **kwargs):
+        registries.append(self)
+        return open_review(self, *args, **kwargs)
+
+    monkeypatch.setattr(review.NacosApprovals, "open", capture_registry)
+    with _pending(web, headers, connection, raw_response=True) as (proposal, waiting):
+        proposal_id = proposal["id"]
+        registry, = registries
+        assert proposal_id in registry._pending
+        url = f"{_QUEUE}/{proposal_id}"
+        assert web.get(url).raise_for_status().json()["diff"]
+
+        if change == "revoke":
+            assert catalog.revoke_token(token["id"])["revoked_at"] is not None
+        elif change == "edit":
+            save_nacos_connection(
+                connection["name"], **_SETTINGS, readonly=True, prod=True,
+                namespaces={"public": "Public"}, previous=connection,
+            )
+        else:
+            assert settings.connection_store.delete(connection["id"])
+
+        try:
+            response = waiting.result(timeout=3).raise_for_status()
+        finally:
+            if not waiting.done():
+                web.post("/mcp", headers=headers, json={
+                    "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3},
+                }).raise_for_status()
+        frame = next(line[6:] for line in response.text.splitlines() if line.startswith("data: "))
+        assert json.loads(frame)["result"]["structuredContent"] == {
+            "proposal_id": proposal_id, "state": state, "reason": reason,
+        }
+        assert proposal_id not in registry._pending
+        assert "diff" not in web.get(url).raise_for_status().json()
+    assert console.publishes == []
+
+
+def test_rolled_back_catalog_invalidation_keeps_the_review(service, console):
+    web, headers, connection, _ = service
+    store = settings.connection_store
+
+    def fail_after_invalidation(db, connection_id, fields, previous):
+        invalidated = store.write_settings(db, connection_id, fields, previous)
+        assert invalidated[0]["state"] == "FAILED"
+        raise RuntimeError("settings write rolled back")
+
+    failing_store = replace(store, write_settings=fail_after_invalidation)
+    with _pending(web, headers, connection) as (proposal, waiting):
+        url = f"{_QUEUE}/{proposal['id']}"
+        fields = {
+            **_SETTINGS, "name": connection["name"], "readonly": True, "prod": True,
+            "namespaces": {"public": "Public"},
+        }
+        with pytest.raises(RuntimeError, match="settings write rolled back"):
+            failing_store.update(connection["id"], fields, expected=connection)
+        assert store.get(connection["id"]) == connection
+        detail = web.get(url).raise_for_status().json()
+        assert detail["state"] == "WAIT_FOR_APPROVAL"
+        assert detail["diff"]
+        assert not waiting.done()
+
+        result = web.post(f"{url}/decision", json={"action": "reject"}).raise_for_status().json()
+        assert result == {"proposal_id": proposal["id"], "state": "REJECTED"}
+        assert waiting.result(timeout=3)["structuredContent"] == result
+    assert console.publishes == []
 
 
 @pytest.mark.parametrize("change", ["endpoint", "selection", "token"])

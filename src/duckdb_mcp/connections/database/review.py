@@ -7,7 +7,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from duckdb_mcp import catalog
-from duckdb_mcp.catalog import proposals
 
 from . import scripts
 from .sql import execute_approved_script
@@ -122,11 +121,6 @@ class DatabaseApprovals:
             self.wake_waiter(proposal_id)
             return _browser_outcome(script, {}), True
         return script, False
-
-    def wake_completed(self) -> None:
-        if self._pending:
-            for proposal_id in proposals.completed_ids(self.connection_type, list(self._pending)):
-                self.wake_waiter(proposal_id)
 
     def wake_waiter(self, proposal_id: str) -> None:
         pending = self._pending.get(proposal_id)

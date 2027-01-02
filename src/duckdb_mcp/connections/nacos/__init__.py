@@ -34,7 +34,6 @@ def register(deadline_changed: Callable[[], None] | None = None) -> ConnectionMo
         decide_approval=partial(api.decide_approval, approvals=approvals),
         describe_resources=settings.describe_resources,
         register_tools=register_tools,
-        wake_completed=approvals.wake_completed,
         wake_waiter=approvals.wake_waiter,
         test_draft=DraftOperation(settings.DraftNacosConnectionRequest, settings.test_connection),
         discover_draft_resources=DraftOperation(settings.DraftNacosConnectionRequest, settings.discover_namespaces),

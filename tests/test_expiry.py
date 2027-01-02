@@ -199,8 +199,6 @@ class TestRevokeExpiresScripts:
             approvals = DatabaseApprovals()
 
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
-            cookie = _login(client, pw)
 
             result_holder: dict = {}
 
@@ -229,10 +227,9 @@ class TestRevokeExpiresScripts:
             token_id = tokens[0]["id"]
 
             # Revoke the token via API.
-            resp = client.post(
-                f"/api/tokens/{token_id}/revoke",
-                cookies={"duckdb_mcp_session": cookie},
-            )
+            with TestClient(app) as client:
+                _login(client, pw)
+                resp = client.post(f"/api/tokens/{token_id}/revoke")
             assert resp.status_code == 200
 
             t.join(timeout=5)
@@ -404,32 +401,32 @@ async def test_past_deadline_takes_precedence_while_mcp_waits(tmp_path, action):
         pytest.fail("An approval past its deadline started executing SQL")
 
     approvals = DatabaseApprovals(run_sql)
-    client = TestClient(build_database_approval_app("fixture", approvals=approvals))
-    _login(client, "fixture")
+    with TestClient(build_database_approval_app("fixture", approvals=approvals)) as client:
+        _login(client, "fixture")
 
-    waiting = asyncio.create_task(database_propose_change(
-        [connection["id"]], DatabaseChangeRequest(sql="INSERT INTO test_conn.testdb.t VALUES (1)"),
-        bearer_context(secret), approvals,
-    ))
-    await asyncio.sleep(0)
-    [script] = client.get("/api/approvals").raise_for_status().json()
-    assert script["kind"] == "database"
-    assert script["prod_involved"]
-    assert not waiting.done()
-    catalog.execute(
-        "UPDATE duckdb_mcp.proposals SET deadline_at = now() - INTERVAL 1 MICROSECOND WHERE id = ?",
-        [script["id"]],
-    )
-    url = f"/api/approvals/{script['id']}/decision"
-    if action == "revoke":
-        url = "/api/tokens/test-token-g/revoke"
-    response = client.post(url, json={"action": action, "reason": "review decision"})
-    response.raise_for_status()
-    if action != "revoke":
-        assert response.json() == {"state": "EXPIRED", "reason": "DEADLINE"}
-    assert await asyncio.wait_for(waiting, timeout=3) == {"state": "EXPIRED"}
+        waiting = asyncio.create_task(database_propose_change(
+            [connection["id"]], DatabaseChangeRequest(sql="INSERT INTO test_conn.testdb.t VALUES (1)"),
+            bearer_context(secret), approvals,
+        ))
+        await asyncio.sleep(0)
+        [script] = client.get("/api/approvals").raise_for_status().json()
+        assert script["kind"] == "database"
+        assert script["prod_involved"]
+        assert not waiting.done()
+        catalog.execute(
+            "UPDATE duckdb_mcp.proposals SET deadline_at = now() - INTERVAL 1 MICROSECOND WHERE id = ?",
+            [script["id"]],
+        )
+        url = f"/api/approvals/{script['id']}/decision"
+        if action == "revoke":
+            url = "/api/tokens/test-token-g/revoke"
+        response = client.post(url, json={"action": action, "reason": "review decision"})
+        response.raise_for_status()
+        if action != "revoke":
+            assert response.json() == {"state": "EXPIRED", "reason": "DEADLINE"}
+        assert await asyncio.wait_for(waiting, timeout=3) == {"state": "EXPIRED"}
 
-    [history] = client.get("/api/approvals").raise_for_status().json()
+        [history] = client.get("/api/approvals").raise_for_status().json()
     assert history["id"] == script["id"]
     assert history["state"] == "EXPIRED"
     assert history["reason"] == "DEADLINE"

@@ -154,12 +154,6 @@ class NacosApprovals:
             self.wake_waiter(proposal_id)
         return proposal, changed
 
-    def wake_completed(self) -> None:
-        """Release reviews completed by a connection edit or token revocation."""
-        if self._pending:
-            for proposal_id in shared_proposals.completed_ids(self.connection_type, list(self._pending)):
-                self.wake_waiter(proposal_id)
-
     def wake_waiter(self, proposal_id: str) -> None:
         pending = self._pending.pop(proposal_id, None)
         if pending is not None:

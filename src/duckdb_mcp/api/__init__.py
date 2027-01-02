@@ -1,6 +1,8 @@
 """JSON API adapter — checks the browser cookie."""
 
+import asyncio
 import secrets
+from contextlib import asynccontextmanager
 from typing import Union
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -96,7 +98,19 @@ def create_api_router(
         for module in modules if module.discover_draft_resources is not None
     })
 
-    router = APIRouter()
+    @asynccontextmanager
+    async def lifespan(_app):
+        loop = asyncio.get_running_loop()
+
+        def schedule_wakeup(connection_type: str, proposal_id: str) -> None:
+            module = modules_by_type.get(connection_type)
+            if module is not None:
+                loop.call_soon_threadsafe(module.wake_waiter, proposal_id)
+
+        with proposals.watch_invalidations(schedule_wakeup):
+            yield
+
+    router = APIRouter(lifespan=lifespan)
 
     def _check_cookie(request: Request) -> None:
         """Reject requests that lack a valid session cookie."""
@@ -193,9 +207,6 @@ def create_api_router(
         row = catalog.revoke_token(token_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Token not found")
-
-        for module in modules:
-            module.wake_completed()
 
         return row
 
@@ -326,7 +337,6 @@ def create_api_router(
         except (catalog.CatalogError, ConnectionOperationError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
-        module.wake_completed()
         return module.browser_connection(updated)
 
     @router.delete("/connections/{conn_id}", status_code=204)
@@ -345,7 +355,6 @@ def create_api_router(
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         if not deleted:
             raise HTTPException(status_code=404, detail="Connection not found")
-        module.wake_completed()
 
     @router.get("/approvals")
     async def list_approvals(request: Request):

@@ -1,7 +1,9 @@
 """Shared proposal metadata and deadline-aware state changes."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from threading import Lock
 
 from duckdb import DuckDBPyConnection
 
@@ -13,6 +15,29 @@ _COLUMNS = (
 )
 _SELECT = ", ".join(_COLUMNS)
 DEFAULT_WAIT_SECONDS = 900
+_invalidation_listeners: set[Callable[[str, str], None]] = set()
+_invalidation_lock = Lock()
+
+
+@contextmanager
+def watch_invalidations(schedule_wakeup: Callable[[str, str], None]) -> Iterator[None]:
+    """Register a thread-safe scheduler for committed review invalidations."""
+    with _invalidation_lock:
+        _invalidation_listeners.add(schedule_wakeup)
+    try:
+        yield
+    finally:
+        with _invalidation_lock:
+            _invalidation_listeners.remove(schedule_wakeup)
+
+
+def notify_invalidated(rows: list[dict] | None) -> None:
+    """Schedule waiter wakeups after a token or connection change commits."""
+    if rows:
+        with _invalidation_lock:
+            for row in rows:
+                for schedule_wakeup in _invalidation_listeners:
+                    schedule_wakeup(row["connection_type"], row["id"])
 
 
 def ensure_table(db) -> None:
@@ -106,18 +131,6 @@ def finish_claimed(
         RETURNING id
     """, [state, reason, connection_type, claimed_state, proposal_id, proposal_id]).fetchall()
     return bool(rows)
-
-
-def completed_ids(connection_type: str, ids: list[str]) -> list[str]:
-    def read(db):
-        rows = db.execute("""
-            SELECT id FROM duckdb_mcp.proposals
-            WHERE connection_type = ? AND completed_at IS NOT NULL
-              AND id IN (SELECT unnest(?::TEXT[]))
-        """, [connection_type, ids]).fetchall()
-        return [row[0] for row in rows]
-
-    return catalog.transaction(read)
 
 
 @dataclass(frozen=True)

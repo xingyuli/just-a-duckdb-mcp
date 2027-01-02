@@ -7,16 +7,20 @@ from dataclasses import dataclass
 import duckdb
 
 from duckdb_mcp import catalog
+from duckdb_mcp.catalog import proposals
 
 
 @dataclass(frozen=True)
 class ConnectionStore:
-    """Run parent and extension operations together under the catalog lock."""
+    """Run parent and extension operations together under the catalog lock.
+
+    Extension writes and deletes can return the proposal rows they invalidated.
+    """
 
     connection_type: str
     read_settings: Callable[[duckdb.DuckDBPyConnection, str], dict | None]
-    write_settings: Callable[[duckdb.DuckDBPyConnection, str, dict, dict | None], None]
-    delete_settings: Callable[[duckdb.DuckDBPyConnection, str], None]
+    write_settings: Callable[[duckdb.DuckDBPyConnection, str, dict, dict | None], list[dict] | None]
+    delete_settings: Callable[[duckdb.DuckDBPyConnection, str], list[dict] | None]
 
     def load(self, db, parent: dict) -> dict | None:
         """Load the extension for an existing parent in the same snapshot."""
@@ -39,7 +43,8 @@ class ConnectionStore:
                 catalog.insert_connection(db, connection_id, self.connection_type, fields)
             except duckdb.ConstraintException:
                 raise self._name_taken(fields["name"]) from None
-            return self._save_settings(db, connection_id, fields, None)
+            self.write_settings(db, connection_id, fields, None)
+            return self._require_saved(db, connection_id)
 
         return catalog.transaction(write)
 
@@ -50,26 +55,29 @@ class ConnectionStore:
             if current != expected:
                 raise catalog.CatalogError("The connection changed. Reload it and try again.", 409)
             if not fields:
-                return current
+                return current, None
             try:
                 catalog.update_connection(db, connection_id, fields)
             except duckdb.ConstraintException:
                 raise self._name_taken(fields["name"]) from None
-            return self._save_settings(db, connection_id, fields, current)
+            invalidated = self.write_settings(db, connection_id, fields, current)
+            return self._require_saved(db, connection_id), invalidated
 
-        return catalog.transaction(write)
+        saved, invalidated = catalog.transaction(write)
+        proposals.notify_invalidated(invalidated)
+        return saved
 
     def delete(self, connection_id: str) -> bool:
         def write(db):
             if not catalog.delete_connection(db, connection_id, self.connection_type):
-                return False
-            self.delete_settings(db, connection_id)
-            return True
+                return False, None
+            return True, self.delete_settings(db, connection_id)
 
-        return catalog.transaction(write)
+        deleted, invalidated = catalog.transaction(write)
+        proposals.notify_invalidated(invalidated)
+        return deleted
 
-    def _save_settings(self, db, connection_id: str, fields: dict, previous: dict | None) -> dict:
-        self.write_settings(db, connection_id, fields, previous)
+    def _require_saved(self, db, connection_id: str) -> dict:
         saved = self.get(connection_id, db=db)
         if saved is None:
             raise RuntimeError("The connection extension did not save its settings.")

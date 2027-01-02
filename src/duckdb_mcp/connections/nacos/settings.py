@@ -157,7 +157,7 @@ async def prepare_settings(
     }
 
 
-def _write_settings(db, connection_id: str, fields: dict, previous: dict | None) -> None:
+def _write_settings(db, connection_id: str, fields: dict, previous: dict | None) -> list[dict] | None:
     endpoint = fields["endpoint"]
     same_endpoint = previous is not None and previous["endpoint"] == endpoint
     same_binding = same_endpoint and all(previous[key] == fields[key] for key in ("username", "password_env"))
@@ -190,13 +190,14 @@ def _write_settings(db, connection_id: str, fields: dict, previous: dict | None)
             ],
         )
     if previous is not None:
-        proposals.invalidate_waiting(db, connection_id, all_namespaces=fields["readonly"] or not same_binding)
+        return proposals.invalidate_waiting(db, connection_id, all_namespaces=fields["readonly"] or not same_binding)
+    return None
 
 
-def _delete_settings(db, connection_id: str) -> None:
+def _delete_settings(db, connection_id: str) -> list[dict]:
     db.execute("DELETE FROM duckdb_mcp.nacos_connections WHERE connection_id = ?", [connection_id])
     db.execute("DELETE FROM duckdb_mcp.nacos_namespace_selections WHERE connection_id = ?", [connection_id])
-    proposals.invalidate_waiting(db, connection_id, all_namespaces=True)
+    return proposals.invalidate_waiting(db, connection_id, all_namespaces=True)
 
 
 connection_store = ConnectionStore("nacos", _read_settings, _write_settings, _delete_settings)

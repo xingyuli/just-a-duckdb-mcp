@@ -163,11 +163,13 @@ def _token_dict(row) -> dict:
     }
 
 
-def _fetch_token(token_id: str) -> dict | None:
+def _fetch_token(token_id: str, *, db: duckdb.DuckDBPyConnection | None = None) -> dict | None:
     """Return one token with its project path, or None."""
-    ensure_tokens_table()
-    ensure_projects_table()
-    row = execute(
+    if db is None:
+        ensure_tokens_table()
+        ensure_projects_table()
+        return transaction(lambda db: _fetch_token(token_id, db=db))
+    row = db.execute(
         "SELECT t.id, t.name, t.project_id, p.path, t.created_at, "
         "t.last_used_at, t.revoked_at "
         "FROM duckdb_mcp.tokens t "
@@ -290,25 +292,24 @@ def revoke_token(token_id: str) -> dict | None:
     """Set revoked_at = now() and return the token row, or None if not found."""
     ensure_tokens_table()
     ensure_projects_table()
-    with _lock:
-        db = get_connection()
-        db.execute("BEGIN TRANSACTION")
-        try:
-            row = db.execute(
-                "UPDATE duckdb_mcp.tokens SET revoked_at = now() WHERE id = ? RETURNING id",
-                [token_id],
-            ).fetchone()
-            if row is not None and _table_exists(db, "proposals"):
-                proposals.transition_waiting(
-                    db, None, "EXPIRED", "TOKEN_REVOKED", token_id=token_id,
-                )
-            db.execute("COMMIT")
-        except Exception:
-            db.execute("ROLLBACK")
-            raise
-    if row is None:
-        return None
-    return _fetch_token(token_id)
+
+    def write(db):
+        row = db.execute(
+            "UPDATE duckdb_mcp.tokens SET revoked_at = now() WHERE id = ? RETURNING id",
+            [token_id],
+        ).fetchone()
+        if row is None:
+            return None, []
+        expired = []
+        if _table_exists(db, "proposals"):
+            expired = proposals.transition_waiting(
+                db, None, "EXPIRED", "TOKEN_REVOKED", token_id=token_id,
+            )
+        return _fetch_token(token_id, db=db), expired
+
+    token, expired = transaction(write)
+    proposals.notify_invalidated(expired)
+    return token
 
 
 def _project_dict(row) -> dict:

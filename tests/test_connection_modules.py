@@ -74,10 +74,6 @@ def _register_fixture(deadline_changed):
         if proposal_id in pending:
             pending[proposal_id].set()
 
-    def wake_completed():
-        for proposal_id in proposals.completed_ids(connection_type, list(pending)):
-            wake_waiter(proposal_id)
-
     return ConnectionModule(
         connection_store=ConnectionStore(connection_type, read_settings, write_settings, delete_settings),
         proposal_store=proposal_store,
@@ -89,7 +85,6 @@ def _register_fixture(deadline_changed):
         decide_approval=decide,
         describe_resources=lambda saved: {"resource": saved["resource"]},
         register_tools=register_tools,
-        wake_completed=wake_completed,
         wake_waiter=wake_waiter,
         test_draft=DraftOperation(FixtureConnection, test_draft),
     )

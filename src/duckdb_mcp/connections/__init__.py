@@ -51,7 +51,6 @@ class ConnectionModule:
     decide_approval: Callable[[str, ApprovalAction, str | None], Awaitable[dict]]
     describe_resources: Callable[[dict], dict]
     register_tools: Callable[[MCPServer], None]
-    wake_completed: Callable[[], None]
     wake_waiter: Callable[[str], None]
     browser_view: Callable[[dict], dict] | None = None
     test_draft: DraftOperation | None = None
