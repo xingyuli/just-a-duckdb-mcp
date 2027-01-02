@@ -95,7 +95,7 @@ To join allowed databases on the same connection, qualify each table with the sa
 ## Submit, approve, and verify a write
 
 1. Use `list_connections` to choose a disposable dev target with `readonly: false` and `prod: false`. Use an unused table name and a synthetic row. The example assumes the MySQL user has permission to create the table and insert into it.
-2. Call `database_propose_change` with the following arguments, substituting the saved connection name, database, and ID. Keep the call open while the script is awaiting approval.
+2. Call `database_propose_change` with the following arguments, substituting the saved connection name, database, and ID. Keep the call open through review and execution.
 
    ```json
    {
@@ -107,7 +107,7 @@ To join allowed databases on the same connection, qualify each table with the sa
    ```
 
 3. Open [Approvals](http://127.0.0.1:8000/approvals). Click **Review** on the pending script to see the full SQL and any production warning. Click **Approve and run** when the SQL matches your intent. The dialog also offers **Reject** with a reason and **Ignore** while the call is waiting. For completed scripts, open **View details** to inspect the recorded SQL and outcome.
-4. Wait for `APPROVED`, then call `database_read` independently against the same connection. Expect the row `[1, "approval-smoke"]`.
+4. When the MCP call returns `status: FINISHED` and `outcome: SUCCEEDED`, call `database_read` independently against the same connection. Expect the row `[1, "approval-smoke"]`.
 
    ```json
    {
@@ -116,7 +116,7 @@ To join allowed databases on the same connection, qualify each table with the sa
    }
    ```
 
-The service waits up to 15 minutes for a decision. If the client times out or the script fails, check **Approvals** and read the affected rows before considering a retry. A later statement can fail after an earlier one has already run. See [approved script execution](docs/adr/0008-approved-script-runs-as-written.md).
+Approve within 15 minutes. The queue shows **Running** while the service carries out the approved change and displays the outcome when it finishes. If the client times out, the outcome is `UNKNOWN`, or the script fails, check **Approvals** and read the affected rows before submitting another proposal. A later statement can fail after an earlier one has already run. See [approved script execution](docs/adr/0008-approved-script-runs-as-written.md).
 
 <a name="enable-nacos-publishing"></a>
 <a name="read-and-replace-an-existing-nacos-config"></a>

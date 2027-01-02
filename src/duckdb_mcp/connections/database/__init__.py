@@ -36,5 +36,6 @@ def register(
         describe_resources=settings.describe_resources,
         register_tools=register_tools,
         wake_waiter=approvals.wake_waiter,
+        drain=approvals.drain,
         test_draft=DraftOperation(settings.CreateConnectionRequest, api.test_connection),
     )

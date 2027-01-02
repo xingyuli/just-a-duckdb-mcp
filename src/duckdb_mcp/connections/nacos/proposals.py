@@ -86,9 +86,6 @@ def _read_payloads(db, proposal_ids: list[str]) -> dict[str, dict]:
 
 proposal_store = proposals.ProposalStore(
     connection_type=CONNECTION_TYPE,
-    claim_state="PUBLISHING",
-    restart_state="OUTCOME_UNKNOWN",
-    restart_reason="RESTART",
     read_payloads=_read_payloads,
     write_payload=_write_payload,
     include_token_in_summary=True,
@@ -100,7 +97,7 @@ def invalidate_waiting(db, connection_id: str, *, all_namespaces: bool) -> list[
     rows = db.execute("""
         SELECT p.id FROM duckdb_mcp.proposals p
         JOIN duckdb_mcp.nacos_proposal_targets t ON t.proposal_id = p.id
-        WHERE t.connection_id = ? AND p.state = 'WAIT_FOR_APPROVAL' AND (? OR NOT EXISTS (
+        WHERE t.connection_id = ? AND p.status = 'WAIT_FOR_APPROVAL' AND (? OR NOT EXISTS (
             SELECT 1 FROM duckdb_mcp.nacos_namespace_selections n
             WHERE n.connection_id = t.connection_id AND n.namespace_id = t.namespace_id
         ))
@@ -108,7 +105,7 @@ def invalidate_waiting(db, connection_id: str, *, all_namespaces: bool) -> list[
     if not rows:
         return []
     return proposals.transition_waiting(
-        db, CONNECTION_TYPE, "FAILED", "TARGET_CHANGED", proposal_ids=[row[0] for row in rows],
+        db, CONNECTION_TYPE, "FINISHED", "TARGET_CHANGED", proposal_ids=[row[0] for row in rows],
     )
 
 
@@ -116,14 +113,14 @@ def claim(proposal_id: str, baseline: Baseline | None) -> tuple[dict | None, Cla
     """Check and claim approval in one catalog transaction, returning pinned credentials if won."""
     def write(db):
         proposal = proposals.get(db, proposal_id, CONNECTION_TYPE)
-        if proposal is None or proposal["state"] != "WAIT_FOR_APPROVAL":
+        if proposal is None or proposal["status"] != "WAIT_FOR_APPROVAL":
             return proposal, None
 
         credentials = None
         if not catalog.token_is_active(db, proposal["token_id"]):
-            state, reason = "EXPIRED", "TOKEN_REVOKED"
+            status, reason = "FINISHED", "TOKEN_REVOKED"
         elif baseline is None:
-            state, reason = "FAILED", "REVIEW_UNAVAILABLE"
+            status, reason = "FINISHED", "REVIEW_UNAVAILABLE"
         else:
             target = proposal_store.details(db, [proposal])[0]
             matches = all(
@@ -132,14 +129,14 @@ def claim(proposal_id: str, baseline: Baseline | None) -> tuple[dict | None, Cla
             )
             writable = _writable_target(db, baseline) if matches else None
             if writable is None:
-                state, reason = "FAILED", "TARGET_CHANGED"
+                status, reason = "FINISHED", "TARGET_CHANGED"
             else:
                 _, _, username, password_env, _ = writable
                 credentials = ClaimedCredentials(username, password_env)
-                state, reason = proposal_store.claim_state, None
+                status, reason = "RUNNING", None
 
-        changed = proposal_store.transition(db, proposal_id, state, reason)
+        changed = proposal_store.transition(db, proposal_id, status, reason)
         assert changed is not None
-        return changed, credentials if changed["state"] == proposal_store.claim_state else None
+        return changed, credentials if changed["status"] == "RUNNING" else None
 
     return catalog.transaction(write)

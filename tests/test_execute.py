@@ -6,6 +6,7 @@ import secrets
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -256,7 +257,7 @@ class TestExecuteApprove:
     def test_approve_runs_sql_and_returns_rows(self):
         """Execute + approve runs the SQL and the agent receives APPROVED with rows."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = open_test_catalog_with_token(db_path)
 
@@ -267,7 +268,7 @@ class TestExecuteApprove:
             approvals = DatabaseApprovals()
 
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
             cookie = _login(client, pw)
 
             os.environ["TEST_DB_PASSWORD"] = "test"
@@ -291,7 +292,7 @@ class TestExecuteApprove:
             scripts = database_scripts.proposal_store.list_details()
             assert len(scripts) == 1
             script_id = scripts[0]["id"]
-            assert scripts[0]["state"] == "WAIT_FOR_APPROVAL"
+            assert scripts[0]["status"] == "WAIT_FOR_APPROVAL"
             assert scripts[0]["sql"] == "CREATE TABLE test_conn.testdb.t (a INTEGER); INSERT INTO test_conn.testdb.t VALUES (42); SELECT * FROM test_conn.testdb.t"
 
             # Approve the script — mock run_execute to avoid needing real MySQL.
@@ -302,30 +303,26 @@ class TestExecuteApprove:
                     json={"action": "approve"},
                     cookies={"duckdb_mcp_session": cookie},
                 )
-            assert resp.status_code == 200, resp.text
-            approve_data = resp.json()
-            assert approve_data["state"] == "APPROVED"
-            assert approve_data["rows"] == [[42]]
-            assert approve_data["truncated"] is False
-
-            t.join(timeout=5)
+                t.join(timeout=5)
+            assert resp.status_code == 202, resp.text
+            assert resp.json() == {"proposal_id": script_id, "status": "RUNNING"}
             assert not t.is_alive(), "Execute thread did not complete"
 
             result = result_holder.get("result", {})
-            assert result["state"] == "APPROVED"
+            assert result["outcome"] == "SUCCEEDED"
             assert result["rows"] == [[42]]
             assert result["truncated"] is False
 
             # Verify catalog state.
             script = database_scripts.proposal_store.get(script_id)
-            assert script["state"] == "APPROVED"
+            assert script["outcome"] == "SUCCEEDED"
             assert script["executed_sql"] == scripts[0]["sql"]
             assert script["reason"] is None
 
     def test_approve_no_rows_from_last_statement(self):
         """When the last statement produces no rows, agent gets APPROVED without rows."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = open_test_catalog_with_token(db_path)
 
@@ -336,7 +333,7 @@ class TestExecuteApprove:
             approvals = DatabaseApprovals()
 
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
             cookie = _login(client, pw)
 
             os.environ["TEST_DB_PASSWORD"] = "test"
@@ -366,22 +363,19 @@ class TestExecuteApprove:
                     json={"action": "approve"},
                     cookies={"duckdb_mcp_session": cookie},
                 )
-            assert resp.status_code == 200
-            approve_data = resp.json()
-            assert approve_data["state"] == "APPROVED"
-            assert "rows" not in approve_data
-
-            t.join(timeout=5)
+                t.join(timeout=5)
+            assert resp.status_code == 202
+            assert resp.json() == {"proposal_id": script_id, "status": "RUNNING"}
             assert not t.is_alive()
 
             result = result_holder.get("result", {})
-            assert result["state"] == "APPROVED"
+            assert result["outcome"] == "SUCCEEDED"
             assert "rows" not in result
 
     def test_stored_text_runs_unchanged(self):
         """The sql stored in the catalog is what gets executed — no wrapping, no BEGIN/COMMIT."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = open_test_catalog_with_token(db_path)
 
@@ -392,7 +386,7 @@ class TestExecuteApprove:
             approvals = DatabaseApprovals()
 
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
             cookie = _login(client, pw)
 
             os.environ["TEST_DB_PASSWORD"] = "test"
@@ -424,19 +418,18 @@ class TestExecuteApprove:
                     json={"action": "approve"},
                     cookies={"duckdb_mcp_session": cookie},
                 )
-            assert resp.status_code == 200
-
-            t.join(timeout=5)
+                t.join(timeout=5)
+            assert resp.status_code == 202
 
             # Verify executed_sql is the original text.
             script = database_scripts.proposal_store.get(script_id)
             assert script["executed_sql"] == original_sql
-            assert script["state"] == "APPROVED"
+            assert script["outcome"] == "SUCCEEDED"
 
     def test_prod_involved_flag(self):
         """A script records prod_involved when any selected connection is prod."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = open_test_catalog_with_token(db_path)
 
@@ -447,7 +440,7 @@ class TestExecuteApprove:
             approvals = DatabaseApprovals()
 
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
             cookie = _login(client, pw)
 
             os.environ["TEST_DB_PASSWORD"] = "test"
@@ -497,7 +490,7 @@ class TestExecuteReject:
     def test_reject_stores_reason(self):
         """Reject stores the reason and the agent receives it."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = open_test_catalog_with_token(db_path)
 
@@ -508,7 +501,7 @@ class TestExecuteReject:
             approvals = DatabaseApprovals()
 
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
             cookie = _login(client, pw)
 
             os.environ["TEST_DB_PASSWORD"] = "test"
@@ -538,20 +531,23 @@ class TestExecuteReject:
             )
             assert resp.status_code == 200
             reject_data = resp.json()
-            assert reject_data["state"] == "REJECTED"
-            assert reject_data["reason"] == "Too risky"
+            assert reject_data["outcome"] == "NOT_APPLIED"
+            assert reject_data["reason"] == "REJECTED"
+            assert reject_data["detail"] == "Too risky"
 
             t.join(timeout=5)
             assert not t.is_alive()
 
             result = result_holder.get("result", {})
-            assert result["state"] == "REJECTED"
-            assert result["reason"] == "Too risky"
+            assert result["outcome"] == "NOT_APPLIED"
+            assert result["reason"] == "REJECTED"
+            assert result["detail"] == "Too risky"
 
             # Verify catalog state.
             script = database_scripts.proposal_store.get(script_id)
-            assert script["state"] == "REJECTED"
-            assert script["reason"] == "Too risky"
+            assert script["outcome"] == "NOT_APPLIED"
+            assert script["reason"] == "REJECTED"
+            assert script["detail"] == "Too risky"
             assert script["executed_sql"] is None
 
 
@@ -566,7 +562,7 @@ class TestExecuteIgnore:
     def test_ignore_while_open(self):
         """Agent receives IGNORED when the script is ignored while the call is open."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = open_test_catalog_with_token(db_path)
 
@@ -577,7 +573,7 @@ class TestExecuteIgnore:
             approvals = DatabaseApprovals()
 
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
             cookie = _login(client, pw)
 
             os.environ["TEST_DB_PASSWORD"] = "test"
@@ -607,23 +603,26 @@ class TestExecuteIgnore:
             )
             assert resp.status_code == 200
             ignore_data = resp.json()
-            assert ignore_data["state"] == "IGNORED"
+            assert ignore_data["outcome"] == "NOT_APPLIED"
+            assert ignore_data["reason"] == "IGNORED"
 
             t.join(timeout=5)
             assert not t.is_alive()
 
             result = result_holder.get("result", {})
-            assert result["state"] == "IGNORED"
+            assert result["outcome"] == "NOT_APPLIED"
+            assert result["reason"] == "IGNORED"
 
             # Verify catalog state.
             script = database_scripts.proposal_store.get(script_id)
-            assert script["state"] == "IGNORED"
+            assert script["outcome"] == "NOT_APPLIED"
+            assert script["reason"] == "IGNORED"
             assert script["executed_sql"] is None
 
     def test_ignore_unavailable_after_approve(self):
         """Ignore returns 409 after the script is already approved."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = open_test_catalog_with_token(db_path)
 
@@ -634,7 +633,7 @@ class TestExecuteIgnore:
             approvals = DatabaseApprovals()
 
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
             cookie = _login(client, pw)
 
             os.environ["TEST_DB_PASSWORD"] = "test"
@@ -683,7 +682,7 @@ class TestExecuteFail:
     def test_missing_connection_at_approve_time(self):
         """When a connection is deleted before approval, FAILED is returned."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = open_test_catalog_with_token(db_path)
 
@@ -694,7 +693,7 @@ class TestExecuteFail:
             approvals = DatabaseApprovals()
 
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
             cookie = _login(client, pw)
 
             os.environ["TEST_DB_PASSWORD"] = "test"
@@ -728,22 +727,21 @@ class TestExecuteFail:
                 json={"action": "approve"},
                 cookies={"duckdb_mcp_session": cookie},
             )
-            assert resp.status_code == 200
-            fail_data = resp.json()
-            assert fail_data["state"] == "FAILED"
-            assert "not found" in fail_data["error"]
+            assert resp.status_code == 202
+            assert resp.json() == {"proposal_id": script_id, "status": "RUNNING"}
 
             t.join(timeout=5)
             assert not t.is_alive()
 
             result = result_holder.get("result", {})
-            assert result["state"] == "FAILED"
-            assert "not found" in result["error"]
+            assert result["outcome"] == "NOT_APPLIED"
+            assert result["reason"] == "SQL_NOT_STARTED"
+            assert "not found" in result["detail"]
 
     def test_missing_password_env_at_approve_time(self):
         """When password_env is not in os.environ, FAILED is returned."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = open_test_catalog_with_token(db_path)
 
@@ -754,7 +752,7 @@ class TestExecuteFail:
             approvals = DatabaseApprovals()
 
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
             cookie = _login(client, pw)
 
             # Deliberately remove TEST_DB_PASSWORD from environ.
@@ -783,17 +781,16 @@ class TestExecuteFail:
                 json={"action": "approve"},
                 cookies={"duckdb_mcp_session": cookie},
             )
-            assert resp.status_code == 200
-            fail_data = resp.json()
-            assert fail_data["state"] == "FAILED"
-            assert "TEST_DB_PASSWORD" in fail_data["error"]
+            assert resp.status_code == 202
+            assert resp.json() == {"proposal_id": script_id, "status": "RUNNING"}
 
             t.join(timeout=5)
             assert not t.is_alive()
 
             result = result_holder.get("result", {})
-            assert result["state"] == "FAILED"
-            assert "TEST_DB_PASSWORD" in result["error"]
+            assert result["outcome"] == "NOT_APPLIED"
+            assert result["reason"] == "SQL_NOT_STARTED"
+            assert "TEST_DB_PASSWORD" in result["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -806,7 +803,7 @@ class TestConcurrentQueryAndExecute:
 
     def test_query_runs_while_execute_is_open(self):
         """database_read succeeds while a proposal is waiting."""
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             secret = open_test_catalog_with_token(db_path)
 
@@ -848,7 +845,7 @@ class TestConcurrentQueryAndExecute:
             pw = secrets.token_urlsafe(16)
             active_sessions: set[str] = set()
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
             cookie = _login(client, pw)
 
             with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
@@ -859,9 +856,9 @@ class TestConcurrentQueryAndExecute:
                     cookies={"duckdb_mcp_session": cookie},
                 )
 
-            t_exec.join(timeout=5)
+                t_exec.join(timeout=5)
             assert not t_exec.is_alive()
-            assert result_holder["result"]["state"] == "APPROVED"
+            assert result_holder["result"]["outcome"] == "SUCCEEDED"
 
 
 # ---------------------------------------------------------------------------
@@ -875,11 +872,11 @@ class TestScriptsAuth:
     def test_list_scripts_rejects_unauth(self):
         """GET /api/approvals without a cookie returns 401."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             open_test_catalog(db_path)
             app = build_database_approval_app(pw)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
 
             resp = client.get("/api/approvals")
             assert resp.status_code == 401
@@ -887,11 +884,11 @@ class TestScriptsAuth:
     def test_approve_rejects_unauth(self):
         """POST /api/approvals/{id}/decision without a cookie returns 401."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             open_test_catalog(db_path)
             app = build_database_approval_app(pw)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
 
             resp = client.post("/api/approvals/some-id/decision", json={"action": "approve"})
             assert resp.status_code == 401
@@ -899,11 +896,11 @@ class TestScriptsAuth:
     def test_reject_rejects_unauth(self):
         """POST /api/approvals/{id}/decision without a cookie returns 401."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             open_test_catalog(db_path)
             app = build_database_approval_app(pw)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
 
             resp = client.post("/api/approvals/some-id/decision", json={"action": "reject"})
             assert resp.status_code == 401
@@ -911,11 +908,11 @@ class TestScriptsAuth:
     def test_ignore_rejects_unauth(self):
         """POST /api/approvals/{id}/decision without a cookie returns 401."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             open_test_catalog(db_path)
             app = build_database_approval_app(pw)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
 
             resp = client.post("/api/approvals/some-id/decision", json={"action": "ignore"})
             assert resp.status_code == 401
@@ -1016,7 +1013,7 @@ class TestScriptsList:
     def test_list_scripts_returns_scripts(self):
         """GET /api/approvals returns scripts ordered by created_at DESC."""
         pw = secrets.token_urlsafe(16)
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
             db_path = str(Path(tmpdir) / "test.duckdb")
             open_test_catalog(db_path)
 
@@ -1027,7 +1024,7 @@ class TestScriptsList:
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
             app = build_database_approval_app(pw, active_sessions, approvals=approvals)
-            client = TestClient(app)
+            client = stack.enter_context(TestClient(app))
             cookie = _login(client, pw)
 
             resp = client.get(

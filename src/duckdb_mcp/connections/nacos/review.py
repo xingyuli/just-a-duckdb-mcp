@@ -1,46 +1,31 @@
 """In-process review content and waiters for Nacos proposals."""
 
 import asyncio
-import logging
 import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from difflib import unified_diff
+from functools import partial
 
+from duckdb_mcp.approval_execution import ApprovalExecution, ApprovalWaiter, ExecutionResult
 from duckdb_mcp.catalog import proposals as shared_proposals
 
 from . import client, proposals
 from .baseline import Baseline
 
 WAIT_SECONDS = shared_proposals.DEFAULT_WAIT_SECONDS
-_OUTCOME_WRITE_RETRY_SECONDS = 0.1
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$")
-_logger = logging.getLogger(__name__)
-
-
-class PublishOutcomeStorageError(RuntimeError):
-    def __init__(self) -> None:
-        super().__init__("Could not save the Nacos publish outcome. The configuration may have changed.")
 
 
 @dataclass
-class PendingReview:
+class PendingReview(ApprovalWaiter):
     baseline: Baseline = field(repr=False)
     before: str = field(repr=False)
     after: str = field(repr=False)
-    event: asyncio.Event = field(default_factory=asyncio.Event)
-    outcome_write_failed: bool = field(default=False, init=False)
 
     def diff(self) -> list[str]:
         return list(unified_diff(_LINE.findall(self.before), _LINE.findall(self.after)))[2:]
-
-
-def outcome(proposal: dict) -> dict:
-    result = {"proposal_id": proposal["id"], "state": proposal["state"]}
-    if proposal["reason"] is not None:
-        result["reason"] = proposal["reason"]
-    return result
 
 
 class NacosApprovals:
@@ -51,7 +36,7 @@ class NacosApprovals:
     def __init__(self, *, deadline_changed: Callable[[], None] | None = None) -> None:
         self._deadline_changed = deadline_changed
         self._pending: dict[str, PendingReview] = {}
-        self._publishing: dict[str, asyncio.Task] = {}
+        self._execution = ApprovalExecution(proposals.proposal_store, self.wake_waiter)
 
     def open(
         self, baseline: Baseline, before: str, after: str, token_id: str
@@ -73,83 +58,46 @@ class NacosApprovals:
         pending = self._pending[proposal_id]
         try:
             await pending.event.wait()
-        finally:
-            if proposal_id in self._pending:
-                self.finish(proposal_id, "EXPIRED", "CALL_CANCELLED")
+        except asyncio.CancelledError:
+            self.finish(proposal_id, "CALL_CANCELLED")
+            raise
 
-        if pending.outcome_write_failed:
-            raise PublishOutcomeStorageError()
-        return outcome(proposals.proposal_store.get(proposal_id))
+        if pending.error is not None:
+            raise pending.error
+        return shared_proposals.result(proposals.proposal_store.get(proposal_id))
 
     def detail(self, proposal: dict) -> dict:
         pending = self._pending.get(proposal["id"])
-        if proposal["state"] == "WAIT_FOR_APPROVAL":
+        if proposal["status"] == "WAIT_FOR_APPROVAL":
             proposal["publish_available"] = pending is not None
             if pending is not None:
                 proposal["diff"] = pending.diff()
         return proposal
 
-    async def approve(self, proposal_id: str) -> dict | None:
+    def approve(self, proposal_id: str) -> dict | None:
         pending = self._pending.get(proposal_id)
         baseline = pending.baseline if pending is not None else None
         proposal, credentials = proposals.claim(proposal_id, baseline)
-        if proposal is None or proposal["state"] != "PUBLISHING":
+        if credentials is not None:
+            assert pending is not None
+            self._execution.start(proposal_id, partial(self._publish, credentials, pending), pending)
+        elif proposal is not None and proposal["status"] == "FINISHED":
             self.wake_waiter(proposal_id)
-        if credentials is None:
-            return proposal
-
-        assert pending is not None
-        task = asyncio.create_task(self._publish(proposal_id, credentials, pending))
-        self._publishing[proposal_id] = task
-        return await asyncio.shield(task)
+        return proposal
 
     async def _publish(
-        self, proposal_id: str, credentials: proposals.ClaimedCredentials, pending: PendingReview,
-    ) -> dict | None:
-        try:
-            try:
-                state, reason = await client.publish_config(
-                    credentials.username, credentials.password_env,
-                    pending.baseline, pending.after,
-                )
-            except asyncio.CancelledError:
-                await self._record_publish(proposal_id, pending, "OUTCOME_UNKNOWN", "RESTART")
-                raise
-            except Exception:
-                _logger.error("Could not confirm the publish for Nacos proposal %s", proposal_id)
-                state, reason = "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"
-            return await self._record_publish(proposal_id, pending, state, reason)
-        finally:
-            self.wake_waiter(proposal_id)
-            self._publishing.pop(proposal_id)
-
-    async def _record_publish(
-        self, proposal_id: str, pending: PendingReview, state: str, reason: str | None,
-    ) -> dict | None:
-        try:
-            return proposals.proposal_store.complete(proposal_id, state, reason)
-        except Exception:
-            pass
-
-        try:
-            await asyncio.sleep(_OUTCOME_WRITE_RETRY_SECONDS)
-            return proposals.proposal_store.complete(proposal_id, state, reason)
-        except asyncio.CancelledError:
-            pending.outcome_write_failed = True
-            raise
-        except Exception:
-            pending.outcome_write_failed = True
-            _logger.error("Could not save the outcome of Nacos proposal %s", proposal_id)
-            raise PublishOutcomeStorageError() from None
+        self, credentials: proposals.ClaimedCredentials, pending: PendingReview,
+    ) -> ExecutionResult:
+        outcome, reason = await client.publish_config(
+            credentials.username, credentials.password_env, pending.baseline, pending.after,
+        )
+        return ExecutionResult(outcome, reason)
 
     async def drain(self) -> None:
-        """Allow bounded publish attempts to finish during application shutdown."""
-        await asyncio.gather(*self._publishing.values(), return_exceptions=True)
+        await self._execution.drain()
 
-    def finish(
-        self, proposal_id: str, state: str, reason: str | None = None
-    ) -> tuple[dict | None, bool]:
-        proposal, changed = proposals.proposal_store.decide(proposal_id, state, reason)
+    def finish(self, proposal_id: str, reason: str) -> tuple[dict | None, bool]:
+        proposal, changed = proposals.proposal_store.decide(proposal_id, "FINISHED", reason)
         if changed:
             self.wake_waiter(proposal_id)
         return proposal, changed

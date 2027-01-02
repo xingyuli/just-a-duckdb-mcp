@@ -457,7 +457,7 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
                             time.sleep(0.02)
                     assert len(scripts) == 1
                     script = scripts[0]
-                    assert script["state"] == "WAIT_FOR_APPROVAL"
+                    assert script["status"] == "WAIT_FOR_APPROVAL"
                     assert script["sql"] == change_sql
                     assert script["connection_ids"] == [saved["id"]]
                     assert script["prod_involved"] is True
@@ -469,19 +469,21 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
                     assert detail.headers["cache-control"] == "no-store"
                     assert detail.json()["available_actions"] == ["approve", "reject", "ignore"]
                     approval = client.post(f"{detail_url}/decision", json={"action": "approve"})
-                    assert approval.raise_for_status().json() == {
-                        "state": "APPROVED", "rows": [[3]], "truncated": False,
-                    }
+                    assert approval.status_code == 202
+                    assert approval.json() == {"proposal_id": script["id"], "status": "RUNNING"}
                     result = pending.result(timeout=5)
                     assert not result.get("isError"), result
-                    assert result["structuredContent"] == approval.json()
+                    assert result["structuredContent"] == {
+                        "proposal_id": script["id"], "status": "FINISHED", "outcome": "SUCCEEDED",
+                        "rows": [[3]], "truncated": False,
+                    }
                     history = client.get("/api/approvals").raise_for_status().json()
-                    assert history[0]["state"] == "APPROVED"
+                    assert history[0]["outcome"] == "SUCCEEDED"
                     assert history[0]["sql"] == change_sql
                     assert history[0]["executed_sql"] == change_sql
                 finally:
                     for script in database_scripts.proposal_store.list_details():
-                        if script["state"] == "WAIT_FOR_APPROVAL":
+                        if script["status"] == "WAIT_FOR_APPROVAL":
                             client.post(f"/api/approvals/{script['id']}/decision", json={"action": "reject"})
 
         assert [connection["id"] for connection in attached_connections] == [saved["id"]] * 2

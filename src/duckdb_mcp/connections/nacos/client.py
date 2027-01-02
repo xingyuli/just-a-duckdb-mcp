@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from duckdb_mcp.catalog.proposals import Outcome
+
 from .. import ConnectionOperationError
 
 if TYPE_CHECKING:
@@ -262,23 +264,23 @@ def _config_record(data, namespace_id: str, group: str, data_id: str) -> ConfigR
     return ConfigRecord(content, str(record_id), digest, _config_publish_problem(data, data_id))
 
 
-def _publish_response(response: httpx.Response) -> tuple[str, str | None]:
+def _publish_response(response: httpx.Response) -> tuple[Outcome, str | None]:
     body = _response_object(response)
     code = body.get("code") if body is not None else None
     if type(code) is not int:
         code = None
     if response.status_code == 200 and code == 0 and body.get("data") is True:
-        return "PUBLISHED", None
+        return "SUCCEEDED", None
     if response.status_code == 500 and code == 20005:
-        return "STALE", "BASELINE_MISMATCH"
+        return "NOT_APPLIED", "BASELINE_MISMATCH"
     if response.status_code in (401, 403) or (response.status_code == 400 and code in (10000, 20002, 20003)):
-        return "FAILED", "PUBLISH_REJECTED"
-    return "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"
+        return "NOT_APPLIED", "PUBLISH_REJECTED"
+    return "UNKNOWN", "PUBLISH_UNCONFIRMED"
 
 
 async def publish_config(
     username: str, password_env: str, baseline: Baseline, replacement: str,
-) -> tuple[str, str | None]:
+) -> tuple[Outcome, str | None]:
     """Verify the running deployment, reread the exact target, and attempt one CAS publish."""
     target = {"namespaceId": baseline.namespace_id, "groupName": baseline.group, "dataId": baseline.data_id}
     attempted = False
@@ -288,16 +290,16 @@ async def publish_config(
             data = await _config_data(client, target)
             record = _config_record(data, baseline.namespace_id, baseline.group, baseline.data_id)
             if (record.record_id, record.content_digest) != (baseline.record_id, baseline.content_digest):
-                return "STALE", "BASELINE_MISMATCH"
+                return "NOT_APPLIED", "BASELINE_MISMATCH"
             if record.publish_problem is not None:
-                return "FAILED", "PUBLISH_UNAVAILABLE"
+                return "NOT_APPLIED", "PUBLISH_UNAVAILABLE"
 
             form = {**target, "content": replacement}
             for field in ("type", "appName", "desc", "configTags"):
                 value = data.get(field)
                 if value is not None:
                     if not isinstance(value, str):
-                        return "FAILED", "READ_FAILED"
+                        return "NOT_APPLIED", "READ_FAILED"
                     value.encode("utf-8")
                     form[field] = value
             request = client.build_request("POST", _CONFIG_ROUTE, data=form, headers={"casMd5": baseline.content_digest})
@@ -305,13 +307,13 @@ async def publish_config(
             try:
                 response = await client.send(request)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-                return "FAILED", "PUBLISH_NOT_SENT"
+                return "NOT_APPLIED", "PUBLISH_NOT_SENT"
             return _publish_response(response)
     except ConfigMissing:
-        return "STALE", "CONFIG_MISSING"
+        return "NOT_APPLIED", "CONFIG_MISSING"
     except PublishUnavailable:
-        return "FAILED", "PUBLISH_UNAVAILABLE"
-    except (NacosError, UnicodeError):
+        return "NOT_APPLIED", "PUBLISH_UNAVAILABLE"
+    except (NacosError, UnicodeError, httpx.TransportError):
         if attempted:
-            return "OUTCOME_UNKNOWN", "PUBLISH_UNCONFIRMED"
-        return "FAILED", "READ_FAILED"
+            return "UNKNOWN", "PUBLISH_UNCONFIRMED"
+        return "NOT_APPLIED", "READ_FAILED"

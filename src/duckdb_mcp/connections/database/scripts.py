@@ -5,6 +5,8 @@ import uuid
 from duckdb_mcp import catalog
 from duckdb_mcp.catalog import proposals
 
+from .settings import connection_store
+
 CONNECTION_TYPE = "database"
 WAIT_SECONDS = proposals.DEFAULT_WAIT_SECONDS
 
@@ -44,6 +46,15 @@ def create(
     return catalog.transaction(insert)
 
 
+def execution_payload(db, script: dict) -> dict:
+    """Pin the current connection settings in the same transaction as the claim."""
+    connections = {
+        connection_id: connection_store.get(connection_id, db=db)
+        for connection_id in script["connection_ids"]
+    }
+    return {**script, "connections": connections}
+
+
 def _write_payload(db, proposal_id: str, payload: dict) -> None:
     db.execute("INSERT INTO duckdb_mcp.database_scripts (proposal_id, sql) VALUES (?, ?)", [
         proposal_id, payload["sql"],
@@ -79,16 +90,13 @@ def _read_payloads(db, proposal_ids: list[str]) -> dict[str, dict]:
     }
 
 
-def _finish_payload(db, proposal_id: str, state: str) -> None:
-    if state == "APPROVED":
+def _finish_payload(db, proposal_id: str, outcome: proposals.Outcome) -> None:
+    if outcome == "SUCCEEDED":
         db.execute("UPDATE duckdb_mcp.database_scripts SET executed_sql = sql WHERE proposal_id = ?", [proposal_id])
 
 
 proposal_store = proposals.ProposalStore(
     connection_type=CONNECTION_TYPE,
-    claim_state="EXECUTING",
-    restart_state="FAILED",
-    restart_reason="The service restarted while running the script. The SQL outcome is unknown.",
     read_payloads=_read_payloads,
     write_payload=_write_payload,
     finish_payload=_finish_payload,

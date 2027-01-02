@@ -28,7 +28,7 @@ The catalog stores each connection's ID, name, connection type, username, creden
 
 The catalog connection store checks the saved type, reads and combines the parent and extension, and owns the create, update, and delete transactions. Each type registers its settings reader, writer, and cleanup. The browser prepares and validates the type-specific draft before saving, and the catalog compares the saved snapshot before applying an edit. The browser and MCP each render their own view of the loaded connection.
 
-Startup creates the shared tables for a new catalog and uses each registered module to set up its extension tables and recover approvals. Catalogs with the older layout require the [one-time upgrade](adr/0030-connection-type-modules.md#catalog-cutover) before startup.
+Startup creates the shared tables, runs each registered module’s extension setup, and recovers approvals. Catalogs using the shared proposals table with type-specific states migrate automatically. Catalogs that precede the shared tables require the [one-time upgrade](adr/0030-connection-type-modules.md#catalog-cutover) before startup.
 
 ## Nacos connection reads
 
@@ -38,33 +38,16 @@ A saved endpoint or credential setting change makes a new endpoint revision. A s
 
 The exact read returns the complete Nacos content and an authenticated, encrypted baseline with the target, endpoint, endpoint revision, selection identity, and Nacos record ID and digest. The service generates the key at startup, so a client reads again after a restart. The service keeps neither per-read baseline state nor config content in the catalog.
 
-## Write script lifecycle
-
-```mermaid
-stateDiagram-v2
-    [*] --> WAIT_FOR_APPROVAL: database_propose_change accepts script
-    WAIT_FOR_APPROVAL --> EXECUTING: approve before the deadline
-    EXECUTING --> APPROVED: SQL succeeds
-    EXECUTING --> FAILED: SQL fails or startup finds an unfinished execution
-    WAIT_FOR_APPROVAL --> REJECTED: reject with reason
-    WAIT_FOR_APPROVAL --> IGNORED: ignore with call open
-    WAIT_FOR_APPROVAL --> EXPIRED: timeout, call ends, token revoked, or restart
-```
-
-`database_propose_change` stores the SQL and connection IDs in the database extension and stores the token, production flag, deadline, and outcome in the shared proposal. The call awaits an asynchronous event. A timely approval claims the script and returns the execution result to the waiting call when it finishes. See [catalog locking](adr/0015-catalog-lock-and-approval-event.md) and [connection modules](adr/0030-connection-type-modules.md).
-
-Ignore requires an open MCP call. Startup expires abandoned reviews and records a failure when the process stopped during execution. An interrupted script's SQL outcome may be unknown.
-
 ## Approvals
 
-**Approvals** at `/approvals` lists pending and completed database scripts and Nacos proposals. **Review** opens a waiting script's submitted SQL, or a waiting Nacos proposal's target and content diff. The dialog shows the state and the production flag recorded at submission. Both types use the same detail endpoint and post actions to `/api/approvals/{id}/decision`. The API selects the handler using the proposal's stored connection type. Completed rows open in **View details**. See [ApprovalsView.vue](../frontend/src/views/ApprovalsView.vue).
+**Approvals** at `/approvals` lists MySQL write scripts and Nacos change proposals. **Review** shows the submitted SQL or the exact Nacos content diff, with the production flag recorded at submission. Both types use the same detail endpoint and post actions to `/api/approvals/{id}/decision`. The API selects the handler using the stored connection type.
 
-The catalog proposal store combines shared metadata with the registered payload, commits decisions and outcomes, and recovers waiting and claimed proposals at startup. Each connection type supplies its payload operations and the outcome to record for an interrupted claim. The type still checks its execution requirements and performs the approved operation after the catalog commits its claim.
+The [shared proposal lifecycle](adr/0031-shared-proposal-lifecycle.md) defines `WAIT_FOR_APPROVAL`, `RUNNING`, and `FINISHED`. The catalog commits the claim before the browser receives HTTP 202. The browser refreshes the queue during execution and shows the recorded outcome when it becomes available. The service owns the attempt, and the original MCP call waits for its recorded result.
 
-One [background task](../src/duckdb_mcp/approval_deadlines.py) waits for the next stored deadline or a new submission. The catalog expires all due waiting proposals in one transaction. The worker then asks each proposal's connection module to signal its waiter. A browser decision on a still-waiting proposal at or after its deadline records `EXPIRED` with reason `DEADLINE`. Revoking a token expires its waiting proposals and wakes their calls. See [the wait registries](adr/0020-wait-registry-is-created-in-app.md).
+One [background task](../src/duckdb_mcp/approval_deadlines.py) expires due waiting proposals in one transaction and signals their MCP waiters. Browser decisions and token revocation respect the same deadline. On startup, the catalog finishes abandoned reviews as `NOT_APPLIED` and unfinished claims as `UNKNOWN`. Both stay in Approvals under their original IDs.
 
-Database approval runs the submitted statements in order using the current saved connection settings. The service adds no transaction wrapper, so a failure can leave earlier statements applied. Confirm successful writes by reading the affected rows through a separate `database_read`. See [approved script execution](adr/0008-approved-script-runs-as-written.md).
+## Approved effects
 
-Nacos change proposals store the target and display labels in `nacos_proposal_targets`, with the token, production flag, timestamps, and outcome in `proposals`. The original and replacement config content are held in process memory for review and publishing. On restart, waiting reviews expire and unresolved publish claims become `OUTCOME_UNKNOWN`. Both stay in Approvals under their original IDs.
+The database module stores the SQL and connection IDs in its extension, and pins the current connection settings when it claims an approval. The service runs that SQL off the application event loop. Statements run in order under [the approved script rules](adr/0008-approved-script-runs-as-written.md). Confirm successful writes with a separate `database_read`. A later SQL failure can leave earlier statements applied.
 
-Nacos approval claims the proposal under the catalog lock. After the lock is released, the publish rechecks that the saved Console can publish, rereads the exact target, and sends at most one compare-and-swap request when the record ID and digest still match. The service records the outcome before waking the MCP caller. If the catalog write fails after a claim, the caller receives an unconfirmed outcome and startup recovers the durable claim. See [Nacos config approvals](specs/0001-nacos-config-approvals.md#approval-lifecycle).
+The Nacos module stores target metadata in its extension and holds both config bodies in memory for review and publishing. After claim, it checks publish compatibility, rereads the exact target, and sends one compare-and-swap request when the record ID and digest match. See the [Nacos publishing contract](specs/0001-nacos-config-approvals.md#nacos-publishing-contract).

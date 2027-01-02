@@ -14,10 +14,15 @@ import {
   type DataTableColumns,
 } from "naive-ui";
 
+type ApprovalStatus = "WAIT_FOR_APPROVAL" | "RUNNING" | "FINISHED";
+type ApprovalOutcome = "SUCCEEDED" | "NOT_APPLIED" | "FAILED" | "UNKNOWN";
+
 interface ApprovalBase {
   id: string;
-  state: string;
+  status: ApprovalStatus;
+  outcome: ApprovalOutcome | null;
   reason: string | null;
+  detail: string | null;
   prod_involved: boolean;
   created_at: string;
 }
@@ -48,13 +53,6 @@ type ApprovalDetail = (Script | (NacosProposal & { diff?: string[]; publish_avai
   available_actions: ApprovalAction[];
 };
 
-interface ActionResult {
-  state: string;
-  reason?: string;
-  error?: string;
-  rows?: unknown[];
-}
-
 const router = useRouter();
 const message = useMessage();
 
@@ -67,7 +65,7 @@ const selectedNacos = computed(() => selected.value?.kind === "nacos" ? selected
 const detail = ref<ApprovalDetail | null>(null);
 const selectedScript = computed(() => detail.value?.kind === "database" ? detail.value : null);
 const availableActions = computed(() => detail.value?.available_actions ?? []);
-const waitingForApproval = computed(() => selected.value?.state === "WAIT_FOR_APPROVAL");
+const waitingForApproval = computed(() => selected.value?.status === "WAIT_FOR_APPROVAL");
 const pendingAction = ref<ApprovalAction | null>(null);
 const actionError = ref("");
 const showRejectForm = ref(false);
@@ -84,8 +82,7 @@ let listVersion = 0;
 let polling = false;
 
 async function loadApprovals(background = false) {
-  const publishing = selectedNacos.value && pendingAction.value === "approve";
-  if (background && (loading.value || polling || (pendingAction.value && !publishing))) return;
+  if (background && (loading.value || polling)) return;
   const version = ++listVersion;
   if (background) polling = true;
   else loading.value = true;
@@ -113,13 +110,13 @@ onMounted(() => {
 });
 onUnmounted(() => window.clearInterval(refreshTimer));
 
-watch([reviewOpen, selectedId, () => selected.value?.state], async ([open, id, state], _, onCleanup) => {
+watch([reviewOpen, selectedId, () => selected.value?.status], async ([open, id, status], _, onCleanup) => {
   detail.value = null;
   detailError.value = "";
   diff.value = null;
   diffError.value = "";
   publishAvailable.value = null;
-  if (!open || !id || !state) return;
+  if (!open || !id || !status) return;
   const request = new AbortController();
   onCleanup(() => request.abort());
   try {
@@ -132,12 +129,12 @@ watch([reviewOpen, selectedId, () => selected.value?.state], async ([open, id, s
     const proposal: ApprovalDetail = await resp.json();
     if (request.signal.aborted) return;
     detail.value = proposal;
-    if (proposal.kind === "nacos" && proposal.state === "WAIT_FOR_APPROVAL") {
+    if (proposal.kind === "nacos" && proposal.status === "WAIT_FOR_APPROVAL") {
       diff.value = proposal.diff ?? null;
       publishAvailable.value = proposal.publish_available === true;
       if (diff.value === null) diffError.value = "The content diff is unavailable.";
     }
-    if (proposal.state !== state) await loadApprovals();
+    if (proposal.status !== status) await loadApprovals();
   } catch {
     if (!request.signal.aborted) detailError.value = "Couldn't load the approval details. Reopen the review to try again.";
   }
@@ -193,27 +190,9 @@ async function handleAction(action: ApprovalAction) {
       return;
     }
 
-    const result: ActionResult = await resp.json();
-    const current = selected.value;
-    if (current?.id === approval.id && (result.state !== "PUBLISHING" || waitingForApproval.value)) {
-      current.state = result.state;
-      current.reason = result.reason ?? result.error ?? null;
-    }
-    if (current?.kind === "database" && result.state === "FAILED") {
-      current.reason ??= "The script failed to run.";
-    } else if (current?.kind === "database" && result.state === "APPROVED") {
-      current.executed_sql = current.sql;
-      message.success(result.rows ? `Script approved. ${result.rows.length} row(s) returned.` : "Script approved");
-    } else if (approval.kind === "nacos" && result.state === "PUBLISHING") {
-      message.info("Nacos publish in progress.");
-    } else if (approval.kind === "nacos" && ["FAILED", "STALE", "OUTCOME_UNKNOWN"].includes(result.state)) {
-      message.warning(`Nacos proposal ${stateLabel(result.state).toLowerCase()}.`);
-    } else {
-      message.success(`${approval.kind === "nacos" ? "Proposal" : "Script"} ${result.state.toLowerCase()}`);
-    }
     await loadApprovals();
   } catch {
-    actionError.value = "Couldn't confirm the result. Check the server connection and review the current state.";
+    actionError.value = "Couldn't confirm the decision. Check the server connection and review the current status.";
     await loadApprovals();
   } finally {
     pendingAction.value = null;
@@ -224,15 +203,26 @@ async function handleAction(action: ApprovalAction) {
   }
 }
 
-function stateLabel(state: string) {
-  if (state === "WAIT_FOR_APPROVAL") return "Awaiting approval";
-  return state.charAt(0) + state.slice(1).toLowerCase().replace(/_/g, " ");
+function statusLabel(status: ApprovalStatus) {
+  if (status === "WAIT_FOR_APPROVAL") return "Awaiting approval";
+  return status === "RUNNING" ? "Running" : "Finished";
 }
 
-const nacosReasons: Record<string, string> = {
+function outcomeLabel(outcome: ApprovalOutcome) {
+  return outcome.charAt(0) + outcome.slice(1).toLowerCase().replace(/_/g, " ");
+}
+
+const approvalReasons: Record<string, string> = {
+  REJECTED: "The reviewer rejected the proposal.",
+  IGNORED: "The reviewer ignored the proposal.",
+  SQL_FAILED: "The SQL script failed. Earlier statements may have taken effect.",
+  SQL_NOT_STARTED: "The SQL script could not start.",
+  SQL_UNCONFIRMED: "The service could not confirm the SQL result. Check the affected data.",
+  EXECUTION_UNCONFIRMED: "The service could not confirm the result. Check the target.",
   TARGET_CHANGED: "The saved connection or namespace selection changed.",
   TOKEN_REVOKED: "The submitting token was revoked.",
   DEADLINE: "The review deadline passed.",
+  EXPIRED: "The review expired.",
   CALL_CANCELLED: "The submitting MCP call was cancelled.",
   RESTART: "The service restarted before the proposal was resolved.",
   REVIEW_UNAVAILABLE: "The review content was unavailable.",
@@ -258,22 +248,15 @@ const diffLines = computed(() => diff.value?.map((line) => {
   return { kind, text: visible, ending };
 }));
 
-function stateTagType(state: string): "warning" | "success" | "error" | "default" {
-  switch (state) {
-    case "WAIT_FOR_APPROVAL":
-    case "PUBLISHING":
-    case "STALE":
-    case "OUTCOME_UNKNOWN":
-      return "warning";
-    case "APPROVED":
-    case "PUBLISHED":
-      return "success";
-    case "REJECTED":
-    case "FAILED":
-      return "error";
-    default:
-      return "default";
-  }
+function outcomeType(outcome: ApprovalOutcome | null): "warning" | "success" | "error" | "default" {
+  if (outcome === "SUCCEEDED") return "success";
+  if (outcome === "FAILED") return "error";
+  if (outcome === "UNKNOWN") return "warning";
+  return "default";
+}
+
+function reasonText(approval: Approval) {
+  return approval.detail || (approval.reason && (approvalReasons[approval.reason] ?? approval.reason));
 }
 
 const columns: DataTableColumns<Approval> = [
@@ -299,15 +282,17 @@ const columns: DataTableColumns<Approval> = [
         ]),
   },
   {
-    title: "State",
-    key: "state",
+    title: "Status",
+    key: "status",
     width: 155,
-    render: (row) =>
+    render: (row) => h("div", [
       h(
         NTag,
-        { type: stateTagType(row.state), size: "small", bordered: false },
-        { default: () => stateLabel(row.state) }
+        { type: row.status === "FINISHED" ? "default" : "warning", size: "small", bordered: false },
+        { default: () => statusLabel(row.status) }
       ),
+      row.outcome ? h("div", { class: "target-secondary" }, outcomeLabel(row.outcome)) : null,
+    ]),
   },
   {
     title: "Prod",
@@ -334,7 +319,7 @@ const columns: DataTableColumns<Approval> = [
     width: 125,
     fixed: "right",
     render: (row) => {
-      const waiting = row.state === "WAIT_FOR_APPROVAL";
+      const waiting = row.status === "WAIT_FOR_APPROVAL";
       return h(
         NButton,
         {
@@ -385,8 +370,11 @@ const columns: DataTableColumns<Approval> = [
                     : (waitingForApproval ? "Review script" : "Script details") }}
                 </h2>
                 <div class="review-meta">
-                  <NTag :type="stateTagType(selected.state)" size="small" :bordered="false">
-                    {{ stateLabel(selected.state) }}
+                  <NTag :type="selected.status === 'FINISHED' ? 'default' : 'warning'" size="small" :bordered="false">
+                    {{ statusLabel(selected.status) }}
+                  </NTag>
+                  <NTag v-if="selected.outcome" :type="outcomeType(selected.outcome)" size="small" :bordered="false">
+                    {{ outcomeLabel(selected.outcome) }}
                   </NTag>
                   <NTag v-if="selected.prod_involved" type="warning" size="small" :bordered="false">
                     Production
@@ -437,8 +425,8 @@ const columns: DataTableColumns<Approval> = [
                     <dd><time :datetime="selectedNacos.completed_at">{{ formatTime(selectedNacos.completed_at) }}</time></dd>
                   </div>
                 </dl>
-                <NAlert v-if="selectedNacos.reason" :type="selectedNacos.state === 'FAILED' ? 'error' : 'default'">
-                  {{ nacosReasons[selectedNacos.reason] ?? selectedNacos.reason }}
+                <NAlert v-if="reasonText(selectedNacos)" :type="outcomeType(selectedNacos.outcome)">
+                  {{ reasonText(selectedNacos) }}
                 </NAlert>
                 <template v-if="waitingForApproval">
                   <NAlert v-if="publishAvailable === false" type="warning" :show-icon="false">
@@ -471,8 +459,8 @@ const columns: DataTableColumns<Approval> = [
                 <NAlert v-if="selectedScript.prod_involved && waitingForApproval" type="warning" :show-icon="false">
                   Approval runs this SQL on a production connection.
                 </NAlert>
-                <NAlert v-if="selectedScript.reason" :type="selectedScript.state === 'FAILED' ? 'error' : 'default'">
-                  {{ selectedScript.reason }}
+                <NAlert v-if="reasonText(selectedScript)" :type="outcomeType(selectedScript.outcome)">
+                  {{ reasonText(selectedScript) }}
                 </NAlert>
                 <div>
                   <h3>{{ selectedScript.executed_sql === selectedScript.sql ? "Executed SQL" : "Submitted SQL" }}</h3>

@@ -5,16 +5,17 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from fastapi.testclient import TestClient
 from mcp.server.mcpserver.exceptions import ToolError
 
 from duckdb_mcp import catalog
 from duckdb_mcp.catalog import module_rows
-from duckdb_mcp.connections.database import register as register_database
 from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.connections.database.review import DatabaseApprovals
-from mcp_test_support import bearer_context, create_database_connection
+from mcp_test_support import bearer_context, build_database_approval_app, create_database_connection
 
 
 # ---------------------------------------------------------------------------
@@ -388,14 +389,6 @@ class TestNotAllReadOnlySucceeds:
         """One read-only, one writable — INSERT stores a script in WAIT_FOR_APPROVAL."""
         monkeypatch.setenv("TEST_DB_PASSWORD", "fixture")
         import secrets as secrets_module
-        from contextlib import asynccontextmanager
-
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-        from unittest.mock import patch
-
-        from duckdb_mcp.api import create_api_router
-        from mcp_test_support import mcp_app
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
@@ -448,47 +441,22 @@ class TestNotAllReadOnlySucceeds:
             # Verify a script was stored.
             scripts = database_scripts.proposal_store.list_details()
             assert len(scripts) == 1
-            assert scripts[0]["state"] == "WAIT_FOR_APPROVAL"
+            assert scripts[0]["status"] == "WAIT_FOR_APPROVAL"
             assert scripts[0]["sql"] == "INSERT INTO srv_rw.rw_db.t VALUES (1)"
 
             # Approve to unblock.
             pw = secrets_module.token_urlsafe(16)
             active_sessions: set[str] = set()
 
-            @asynccontextmanager
-            async def lifespan(app: FastAPI):
-                async with mcp_app.session_manager.run():
-                    yield
-
-            app = FastAPI(lifespan=lifespan)
-            app.mount("/mcp", mcp_app.streamable_http_app())
-            api_router = create_api_router(
-                pw, active_sessions, modules=(register_database(approvals=approvals),),
-            )
-            app.include_router(api_router, prefix="/api")
-
-            client = TestClient(app)
-
-            # Login.
-            resp = client.post("/api/login", json={"password": pw})
-            cookie = None
-            for header in resp.headers.get_list("set-cookie"):
-                if header.startswith("duckdb_mcp_session="):
-                    cookie = header.split(";")[0].split("=", 1)[1]
-            assert cookie is not None
-
-            script_id = scripts[0]["id"]
-            with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
-                mock_run.return_value = {}
-                resp = client.post(
-                    f"/api/approvals/{script_id}/decision",
-                    json={"action": "approve"},
-                    cookies={"duckdb_mcp_session": cookie},
-                )
-            assert resp.status_code == 200
-
-            t.join(timeout=5)
-            assert not t.is_alive()
+            with TestClient(build_database_approval_app(pw, active_sessions, approvals=approvals)) as client:
+                client.post("/api/login", json={"password": pw}).raise_for_status()
+                script_id = scripts[0]["id"]
+                with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
+                    mock_run.return_value = {}
+                    resp = client.post(f"/api/approvals/{script_id}/decision", json={"action": "approve"})
+                    assert resp.status_code == 202
+                    t.join(timeout=5)
+                    assert not t.is_alive()
 
             result = result_holder.get("result", {})
-            assert result["state"] == "APPROVED"
+            assert result["outcome"] == "SUCCEEDED"

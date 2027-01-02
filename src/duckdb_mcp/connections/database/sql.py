@@ -272,14 +272,23 @@ def run_query(sql: str, connections: list[dict]) -> dict:
         db.close()
 
 
+class ScriptNotApplied(RuntimeError):
+    """Execution stopped before submitting any SQL statements."""
+
+
+class ScriptOutcomeUnknown(RuntimeError):
+    """A statement may have reached MySQL before communication failed."""
+
+
 def execute_approved_script(script: dict) -> dict:
-    """Resolve current connection settings and execute the approved SQL."""
+    """Execute the approved SQL using the connections pinned at claim time."""
     connections = []
-    for connection_id in script["connection_ids"]:
-        connection = _get_connection(connection_id)
+    for connection_id, connection in script["connections"].items():
+        if connection is None:
+            raise ScriptNotApplied(f"Connection {connection_id} not found")
         password_env = connection["password_env"]
         if password_env not in os.environ:
-            raise ValueError(f"Password environment variable {password_env} is not set")
+            raise ScriptNotApplied(f"Password environment variable {password_env} is not set")
         connections.append(connection)
     return run_execute(script["sql"], connections)
 
@@ -304,7 +313,10 @@ def run_execute(sql: str, connections: list[dict]) -> dict:
 
         last_result = None
         for i, stmt in enumerate(statements):
-            result = db.execute(stmt.query)
+            try:
+                result = db.execute(stmt.query)
+            except (duckdb.IOException, duckdb.ConnectionException, ConnectionError, TimeoutError) as exc:
+                raise ScriptOutcomeUnknown(str(exc)) from exc
             if i == len(statements) - 1:
                 last_result = result
 

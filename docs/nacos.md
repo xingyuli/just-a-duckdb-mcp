@@ -35,7 +35,7 @@ To identify the deployment, check the startup setting `nacos.deployment.type` or
    }
    ```
 
-2. Draft an edit from the returned `content`. Call `nacos_propose_config_change` with the opaque `baseline` from the read and the complete replacement, including its formatting. The example assumes the test config has the two settings shown and changes the timeout from 30 to 45. Keep the call open for review.
+2. Draft an edit from the returned `content`. Call `nacos_propose_config_change` with the opaque `baseline` from the read and the complete replacement, including its formatting. The example assumes the test config has the two settings shown and changes the timeout from 30 to 45. Keep the call open through review and execution.
 
    ```json
    {
@@ -47,14 +47,14 @@ To identify the deployment, check the startup setting `nacos.deployment.type` or
    }
    ```
 
-3. In **Approvals**, select **Review**. Check the exact target and content diff, then choose **Approve and publish**, **Reject**, or **Ignore**. Approval must begin within 15 minutes of submission. After a decision, **View details** shows the target, submitting token, and outcome.
-4. After `PUBLISHED`, call `nacos_read_config` again for the same target and check the exact replacement content.
+3. In **Approvals**, select **Review**. Check the exact target and content diff, then choose **Approve and publish**, **Reject**, or **Ignore**. Approval must begin within 15 minutes of submission. After approval, **Approvals** shows the proposal while it runs. **View details** shows the target, submitting token, and recorded outcome.
+4. When the MCP call returns `status: FINISHED` and `outcome: SUCCEEDED`, call `nacos_read_config` again for the same target and check the exact replacement content.
 
 | Result | What to do |
 | --- | --- |
-| `PUBLISH_UNAVAILABLE` | Check that the saved URL reaches a supported merged deployment with Console authentication enabled. The verified Console publish path covers ordinary unencrypted configs on standalone Nacos 3.0.3 with MySQL or embedded Derby. If you use a proxy, check that the legacy state path reaches the merged Console and that the proxy preserves the `casMd5` request header. |
-| `STALE` with `BASELINE_MISMATCH` | Read the config again. If the change is still wanted, reapply it to the current content and submit a new proposal with the fresh baseline. |
-| `STALE` with `CONFIG_MISSING` | Stop the replacement workflow. The exact config was missing at the final read. |
-| `OUTCOME_UNKNOWN` or a client timeout | Check **Approvals**, reread the config, and check Nacos history before deciding whether to submit again. |
+| `NOT_APPLIED` with `PUBLISH_UNAVAILABLE` | Check that the saved URL reaches a supported merged deployment with Console authentication enabled. The verified Console publish path covers ordinary unencrypted configs on standalone Nacos 3.0.3 with MySQL or embedded Derby. If you use a proxy, check that the legacy state path reaches the merged Console and that the proxy preserves the `casMd5` request header. |
+| `NOT_APPLIED` with `BASELINE_MISMATCH` | Read the config again. If the change is still wanted, reapply it to the current content and submit a new proposal with the fresh baseline. |
+| `NOT_APPLIED` with `CONFIG_MISSING` | Stop the replacement workflow. The exact config was missing at the final read. |
+| `UNKNOWN` or a client timeout | Check **Approvals**, reread the config, and check Nacos history before deciding whether to submit again. |
 
-Approval compares the record ID and digest in a final read, then sends one compare-and-swap publish with the reviewed digest. Between the final read and the write, stock Nacos can recreate a config that was deleted or update a replacement record with the same digest. The [publishing contract](specs/0001-nacos-config-approvals.md#nacos-publishing-contract) defines the guarantees and outcomes.
+Approval compares the record ID and digest in a final read, then sends one compare-and-swap publish with the reviewed digest. Between the final read and the write, stock Nacos can recreate a config that was deleted or update a replacement record with the same digest. See the [Nacos publishing contract](specs/0001-nacos-config-approvals.md#nacos-publishing-contract) for compare-and-swap behavior and the [shared proposal lifecycle](adr/0031-shared-proposal-lifecycle.md) for statuses and outcomes.

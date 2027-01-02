@@ -41,16 +41,17 @@ def build_database_approval_app(
     if active_sessions is None:
         active_sessions = set()
 
+    module = register_database(approvals=approvals)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async with mcp_app.session_manager.run():
+        try:
             yield
+        finally:
+            await module.drain()
 
     app = FastAPI(lifespan=lifespan)
-    app.mount("/mcp", mcp_app.streamable_http_app())
-    router = create_api_router(
-        ui_password, active_sessions, modules=(register_database(approvals=approvals),),
-    )
+    router = create_api_router(ui_password, active_sessions, modules=(module,))
     app.include_router(router, prefix="/api")
     return app
 

@@ -303,7 +303,7 @@ def revoke_token(token_id: str) -> dict | None:
         expired = []
         if _table_exists(db, "proposals"):
             expired = proposals.transition_waiting(
-                db, None, "EXPIRED", "TOKEN_REVOKED", token_id=token_id,
+                db, None, "FINISHED", "TOKEN_REVOKED", token_id=token_id,
             )
         return _fetch_token(token_id, db=db), expired
 

@@ -108,7 +108,7 @@ def test_rename_rewrites_script_token_id_or_changes_nothing(tmp_path):
     created = catalog.create_token("codex")
     script = database_scripts.create([], "SELECT 1", False, token_id=created["id"])
     completed = database_scripts.create([], "SELECT 2", False, token_id=created["id"])
-    database_scripts.proposal_store.decide(completed["id"], "REJECTED", "reviewed")
+    database_scripts.proposal_store.decide(completed["id"], "FINISHED", "REJECTED", detail="reviewed")
 
     renamed = client.patch(f"/api/tokens/{created['id']}", json={"name": "kiro"})
     assert renamed.status_code == 200, renamed.text
@@ -154,7 +154,7 @@ def test_revoked_token_holds_its_id_until_delete(tmp_path):
     script = database_scripts.create([], "SELECT 1", False, token_id=created["id"])
     client.post(f"/api/tokens/{created['id']}/revoke").raise_for_status()
     assert database_scripts.proposal_store.get(script["id"])["token_id"] == "codex-g"
-    assert database_scripts.proposal_store.get(script["id"])["state"] == "EXPIRED"
+    assert database_scripts.proposal_store.get(script["id"])["outcome"] == "NOT_APPLIED"
 
     blocked = client.post("/api/tokens", json={"name": "codex"})
     assert blocked.status_code == 409

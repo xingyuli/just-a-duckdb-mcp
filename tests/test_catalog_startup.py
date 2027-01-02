@@ -95,7 +95,7 @@ def test_proposal_store_rolls_back_metadata_and_payload_together(tmp_path):
     assert _query("SELECT proposal_id FROM duckdb_mcp.database_scripts") == []
 
     catalog.transaction(lambda db: store.create(db, "rollback", "", False, 900, payload))
-    store.decide("rollback", store.claim_state)
+    store.decide("rollback", "RUNNING")
 
     def fail_after_finish(db, proposal_id, state):
         store.finish_payload(db, proposal_id, state)
@@ -103,12 +103,12 @@ def test_proposal_store_rolls_back_metadata_and_payload_together(tmp_path):
 
     failing_store = replace(store, finish_payload=fail_after_finish)
     with pytest.raises(RuntimeError, match="payload outcome failed"):
-        failing_store.complete("rollback", "APPROVED")
+        failing_store.complete("rollback", "SUCCEEDED")
     claimed = store.get("rollback")
-    assert claimed["state"] == store.claim_state
+    assert claimed["status"] == "RUNNING"
     assert claimed["executed_sql"] is None
 
-    assert store.complete("rollback", "APPROVED")["state"] == "APPROVED"
+    assert store.complete("rollback", "SUCCEEDED")["outcome"] == "SUCCEEDED"
     assert store.get("rollback")["executed_sql"] == payload["sql"]
 
 
@@ -167,11 +167,11 @@ def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
     assert database["default_schema"] == "a"
     assert nacos_settings.connection_store.get(nacos["id"]) == nacos
     assert database_scripts.proposal_store.get(script["id"])["token_id"] is None
-    assert nacos_proposals.proposal_store.get("prop-after")["state"] == "WAIT_FOR_APPROVAL"
+    assert nacos_proposals.proposal_store.get("prop-after")["status"] == "WAIT_FOR_APPROVAL"
 
     waiting = database_scripts.create([database["id"]], "UPDATE t SET a = 2", True, token["id"])
     completed = database_scripts.create([database["id"]], "UPDATE t SET a = 3", True, token["id"])
-    database_scripts.proposal_store.decide(completed["id"], "REJECTED")
+    database_scripts.proposal_store.decide(completed["id"], "FINISHED", "REJECTED")
     renamed = catalog.rename_token(token["id"], "renamed-writer")
     assert database_scripts.proposal_store.get(waiting["id"])["token_id"] == renamed["id"]
     assert database_scripts.proposal_store.get(completed["id"])["token_id"] == renamed["id"]
@@ -179,12 +179,12 @@ def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
 
     catalog.revoke_token(renamed["id"])
     assert _query(
-        "SELECT connection_type, state, reason FROM duckdb_mcp.proposals WHERE token_id = ? "
-        "ORDER BY connection_type, state", [renamed["id"]],
+        "SELECT connection_type, outcome, reason FROM duckdb_mcp.proposals WHERE token_id = ? "
+        "ORDER BY connection_type, reason", [renamed["id"]],
     ) == [
-        ("database", "EXPIRED", "TOKEN_REVOKED"),
-        ("database", "REJECTED", None),
-        ("nacos", "EXPIRED", "TOKEN_REVOKED"),
+        ("database", "NOT_APPLIED", "REJECTED"),
+        ("database", "NOT_APPLIED", "TOKEN_REVOKED"),
+        ("nacos", "NOT_APPLIED", "TOKEN_REVOKED"),
     ]
 
 
@@ -232,7 +232,7 @@ def test_startup_recovers_only_the_open_profile_catalog(tmp_path, monkeypatch):
         proposals.create(db, "debug-script", "database", "", False, -1)
         proposals.create(db, "debug-future", "nacos", "", False, 900)
         proposals.create(db, "debug-publishing", "nacos", "", False, 900)
-        proposals.transition_waiting(db, "nacos", "PUBLISHING", proposal_ids=["debug-publishing"], completing=False)
+        proposals.transition_waiting(db, "nacos", "RUNNING", proposal_ids=["debug-publishing"])
 
     catalog.transaction(seed)
     start(live_path, "ruby", "live")
@@ -242,9 +242,50 @@ def test_startup_recovers_only_the_open_profile_catalog(tmp_path, monkeypatch):
     start(debug_path, "pebble", "debug")
     assert _query("SELECT id FROM duckdb_mcp.connections") == [(debug["id"],)]
     assert _query(
-        "SELECT id, state, reason, completed_at IS NOT NULL FROM duckdb_mcp.proposals ORDER BY id"
+        "SELECT id, outcome, reason, completed_at IS NOT NULL FROM duckdb_mcp.proposals ORDER BY id"
     ) == [
-        ("debug-future", "EXPIRED", "RESTART", True),
-        ("debug-publishing", "OUTCOME_UNKNOWN", "RESTART", True),
-        ("debug-script", "EXPIRED", "DEADLINE", True),
+        ("debug-future", "NOT_APPLIED", "RESTART", True),
+        ("debug-publishing", "UNKNOWN", "RESTART", True),
+        ("debug-script", "NOT_APPLIED", "DEADLINE", True),
     ]
+
+
+def test_startup_migrates_proposal_statuses_and_preserves_history(tmp_path):
+    path = tmp_path / "previous-proposals.duckdb"
+    with duckdb.connect(str(path)) as old:
+        old.execute("""
+            CREATE TABLE proposals (
+                id TEXT PRIMARY KEY, connection_type TEXT NOT NULL, token_id TEXT NOT NULL,
+                prod_involved BOOLEAN NOT NULL, state TEXT NOT NULL DEFAULT 'WAIT_FOR_APPROVAL',
+                reason TEXT, created_at TIMESTAMP NOT NULL DEFAULT now(), deadline_at TIMESTAMP NOT NULL,
+                completed_at TIMESTAMP
+            )
+        """)
+        old.execute("""
+            INSERT INTO proposals VALUES
+            ('ran', 'database', 'writer', true, 'APPROVED', NULL, '2026-12-31', '2027-01-01', '2026-12-31'),
+            ('declined', 'database', 'writer', false, 'REJECTED', 'review note', '2026-12-31', '2027-01-01', '2026-12-31'),
+            ('stale', 'nacos', 'writer', false, 'STALE', 'BASELINE_MISMATCH', '2026-12-31', '2027-01-01', '2026-12-31'),
+            ('in-flight', 'nacos', 'writer', false, 'PUBLISHING', NULL, now(), now() + INTERVAL 1 HOUR, NULL)
+        """)
+        old.execute("CREATE TABLE database_scripts (proposal_id TEXT PRIMARY KEY, sql TEXT NOT NULL, executed_sql TEXT)")
+        old.execute("INSERT INTO database_scripts VALUES ('ran', 'UPDATE t SET x = 1', 'UPDATE t SET x = 1')")
+
+    catalog.init(str(path))
+    module_rows.initialize_open_catalog()
+    module_rows.initialize_open_catalog()
+    assert _query("""
+        SELECT id, status, outcome, reason, detail FROM duckdb_mcp.proposals ORDER BY id
+    """) == [
+        ("declined", "FINISHED", "NOT_APPLIED", "REJECTED", "review note"),
+        ("in-flight", "FINISHED", "UNKNOWN", "RESTART", None),
+        ("ran", "FINISHED", "SUCCEEDED", None, None),
+        ("stale", "FINISHED", "NOT_APPLIED", "BASELINE_MISMATCH", None),
+    ]
+    ran = database_scripts.proposal_store.get("ran")
+    assert ran["executed_sql"] == "UPDATE t SET x = 1"
+    assert ran["token_id"] == "writer"
+    assert ran["prod_involved"] is True
+    assert ran["created_at"].isoformat() == "2026-12-31T00:00:00"
+    assert ran["completed_at"] == ran["created_at"]
+    assert database_scripts.create([], "UPDATE t SET x = 2", False)["status"] == "WAIT_FOR_APPROVAL"

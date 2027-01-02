@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 from fastapi.testclient import TestClient
 
 from duckdb_mcp import app, catalog
@@ -87,34 +88,34 @@ class TestStartupExpiry:
             script = database_scripts.create(
                 ["conn1"], "INSERT INTO test_conn.testdb.t VALUES (1)", False,
             )
-            assert script["state"] == "WAIT_FOR_APPROVAL"
+            assert script["status"] == "WAIT_FOR_APPROVAL"
 
             # Also create a script that is not WAIT_FOR_APPROVAL.
             script2 = database_scripts.create(
                 ["conn2"], "UPDATE t SET x=1", False,
             )
-            database_scripts.proposal_store.decide(script2["id"], "EXECUTING")
-            database_scripts.proposal_store.complete(script2["id"], "APPROVED")
+            database_scripts.proposal_store.decide(script2["id"], "RUNNING")
+            database_scripts.proposal_store.complete(script2["id"], "SUCCEEDED")
             interrupted = database_scripts.create(["conn1"], "UPDATE t SET x=2", False)
-            database_scripts.proposal_store.decide(interrupted["id"], "EXECUTING")
+            database_scripts.proposal_store.decide(interrupted["id"], "RUNNING")
 
             # Run startup expiry.
             module_rows.initialize_open_catalog()
 
             # The waiting script is now EXPIRED.
             s1 = database_scripts.proposal_store.get(script["id"])
-            assert s1["state"] == "EXPIRED"
+            assert s1["outcome"] == "NOT_APPLIED"
             assert s1["reason"] == "RESTART"
 
             failed = database_scripts.proposal_store.get(interrupted["id"])
-            assert failed["state"] == "FAILED"
+            assert failed["outcome"] == "UNKNOWN"
             assert failed["completed_at"] is not None
             assert failed["executed_sql"] is None
-            assert "outcome is unknown" in failed["reason"]
+            assert failed["reason"] == "RESTART"
 
             # The approved script is unchanged.
             s2 = database_scripts.proposal_store.get(script2["id"])
-            assert s2["state"] == "APPROVED"
+            assert s2["outcome"] == "SUCCEEDED"
 
 
 # ---------------------------------------------------------------------------
@@ -163,12 +164,16 @@ def test_shared_deadline_worker_expires_scripts_with_full_executor(tmp_path, mon
                 for request_id in (2, 3)
             ]
             for request in requests:
-                assert request.result(timeout=5)["structuredContent"] == {"state": "EXPIRED"}
+                result = request.result(timeout=5)["structuredContent"]
+                assert result == {
+                    "proposal_id": result["proposal_id"], "status": "FINISHED",
+                    "outcome": "NOT_APPLIED", "reason": "DEADLINE",
+                }
 
             reviews = web.get("/api/approvals").raise_for_status().json()
             assert len(reviews) == 2
             for review in reviews:
-                assert review["state"] == "EXPIRED"
+                assert review["outcome"] == "NOT_APPLIED"
                 assert review["reason"] == "DEADLINE"
                 assert review["completed_at"] >= review["deadline_at"]
                 assert review["executed_sql"] is None
@@ -237,11 +242,11 @@ class TestRevokeExpiresScripts:
 
             # Agent receives EXPIRED.
             result = result_holder.get("result", {})
-            assert result["state"] == "EXPIRED"
+            assert result["outcome"] == "NOT_APPLIED"
 
             # Catalog shows EXPIRED.
             script = database_scripts.proposal_store.get(script_id)
-            assert script["state"] == "EXPIRED"
+            assert script["outcome"] == "NOT_APPLIED"
             assert script["executed_sql"] is None
 
     def test_revoked_token_returns_401_on_mcp_call(self):
@@ -274,10 +279,10 @@ class TestRevokeExpiresScripts:
 # ---------------------------------------------------------------------------
 
 
-class TestLateApproveRejected:
+class TestLateApprove:
     """A later approve does not run an EXPIRED script. executed_sql stays empty."""
 
-    def test_approve_expired_script_returns_409(self):
+    def test_approve_expired_script_returns_recorded_outcome(self):
         """Approve on an EXPIRED script returns 409."""
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -290,7 +295,7 @@ class TestLateApproveRejected:
             script_id = script["id"]
 
             # Set to EXPIRED.
-            database_scripts.proposal_store.decide(script_id, "EXPIRED")
+            database_scripts.proposal_store.decide(script_id, "FINISHED", "DEADLINE")
 
             active_sessions: set[str] = set()
             approvals = DatabaseApprovals()
@@ -303,13 +308,14 @@ class TestLateApproveRejected:
                 json={"action": "approve"},
                 cookies={"duckdb_mcp_session": cookie},
             )
-            assert resp.status_code == 409
+            assert resp.status_code == 200
+            assert resp.json()["outcome"] == "NOT_APPLIED"
             data = resp.json()
-            assert "EXPIRED" in data["detail"]
+            assert data["reason"] == "DEADLINE"
 
             # executed_sql stays empty.
             script = database_scripts.proposal_store.get(script_id)
-            assert script["state"] == "EXPIRED"
+            assert script["outcome"] == "NOT_APPLIED"
             assert script["executed_sql"] is None
 
 
@@ -333,10 +339,10 @@ class TestExecutedSqlEmpty:
             script_id = script["id"]
 
             # Simulate expiry.
-            database_scripts.proposal_store.decide(script_id, "EXPIRED")
+            database_scripts.proposal_store.decide(script_id, "FINISHED", "DEADLINE")
 
             s = database_scripts.proposal_store.get(script_id)
-            assert s["state"] == "EXPIRED"
+            assert s["outcome"] == "NOT_APPLIED"
             assert s["executed_sql"] is None
 
     def test_executed_sql_empty_after_revoke(self):
@@ -356,7 +362,7 @@ class TestExecutedSqlEmpty:
             catalog.revoke_token(token["id"])
 
             s = database_scripts.proposal_store.get(script_id)
-            assert s["state"] == "EXPIRED"
+            assert s["outcome"] == "NOT_APPLIED"
             assert s["executed_sql"] is None
 
 
@@ -379,13 +385,13 @@ async def test_dropped_call_marks_script_expired(tmp_path):
     ))
     await asyncio.sleep(0)
     [script] = database_scripts.proposal_store.list_details()
-    assert script["state"] == "WAIT_FOR_APPROVAL"
+    assert script["status"] == "WAIT_FOR_APPROVAL"
     waiting.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiting
 
     script = database_scripts.proposal_store.get(script["id"])
-    assert script["state"] == "EXPIRED"
+    assert script["outcome"] == "NOT_APPLIED"
     assert script["reason"] == "CALL_CANCELLED"
     assert script["completed_at"] is not None
     assert script["executed_sql"] is None
@@ -422,13 +428,16 @@ async def test_past_deadline_takes_precedence_while_mcp_waits(tmp_path, action):
             url = "/api/tokens/test-token-g/revoke"
         response = client.post(url, json={"action": action, "reason": "review decision"})
         response.raise_for_status()
+        expected = {
+            "proposal_id": script["id"], "status": "FINISHED", "outcome": "NOT_APPLIED", "reason": "DEADLINE",
+        }
         if action != "revoke":
-            assert response.json() == {"state": "EXPIRED", "reason": "DEADLINE"}
-        assert await asyncio.wait_for(waiting, timeout=3) == {"state": "EXPIRED"}
+            assert response.json() == expected
+        assert await asyncio.wait_for(waiting, timeout=3) == expected
 
         [history] = client.get("/api/approvals").raise_for_status().json()
     assert history["id"] == script["id"]
-    assert history["state"] == "EXPIRED"
+    assert history["outcome"] == "NOT_APPLIED"
     assert history["reason"] == "DEADLINE"
     assert history["completed_at"] is not None
     assert history["executed_sql"] is None
@@ -443,11 +452,11 @@ def test_shared_transition_expires_at_exact_deadline(tmp_path):
             "UPDATE duckdb_mcp.proposals SET deadline_at = now() WHERE id = ?", [script["id"]],
         )
         return proposals.transition_waiting(
-            db, "database", "EXECUTING", proposal_ids=[script["id"]], completing=False,
+            db, "database", "RUNNING", proposal_ids=[script["id"]],
         )
 
     [expired] = catalog.transaction(decide_at_deadline)
-    assert expired["state"] == "EXPIRED"
+    assert expired["outcome"] == "NOT_APPLIED"
     assert expired["reason"] == "DEADLINE"
     assert expired["completed_at"] == expired["deadline_at"]
 
@@ -475,31 +484,40 @@ async def test_claim_prevents_duplicate_execution_and_releases_waiter(tmp_path, 
         monkeypatch.setattr(proposals, "finish_claimed", fail_write)
 
     approvals = DatabaseApprovals(run_sql)
-    client = TestClient(build_database_approval_app("fixture", approvals=approvals))
-    _login(client, "fixture")
-    waiting = asyncio.create_task(database_propose_change(
-        [connection["id"]], DatabaseChangeRequest(sql=sql), bearer_context(secret), approvals,
-    ))
-    await asyncio.sleep(0)
-    [script] = client.get("/api/approvals").raise_for_status().json()
-    url = f"/api/approvals/{script['id']}/decision"
-    approval = asyncio.create_task(asyncio.to_thread(client.post, url, json={"action": "approve"}))
-    try:
-        assert await asyncio.to_thread(started.wait, 3)
-        assert client.post(url, json={"action": "approve"}).status_code == 409
-        assert client.post(url, json={"action": "reject", "reason": "concurrent"}).status_code == 409
-        client.post("/api/tokens/test-token-g/revoke").raise_for_status()
-        assert not waiting.done()
-    finally:
-        release.set()
+    with TestClient(build_database_approval_app("fixture", approvals=approvals)) as client:
+        _login(client, "fixture")
+        waiting = asyncio.create_task(database_propose_change(
+            [connection["id"]], DatabaseChangeRequest(sql=sql), bearer_context(secret), approvals,
+        ))
+        await asyncio.sleep(0)
+        [script] = client.get("/api/approvals").raise_for_status().json()
+        url = f"/api/approvals/{script['id']}/decision"
+        accepted = {"proposal_id": script["id"], "status": "RUNNING"}
+        try:
+            response = await asyncio.wait_for(
+                asyncio.to_thread(client.post, url, json={"action": "approve"}), timeout=3,
+            )
+            assert response.status_code == 202
+            assert response.json() == accepted
+            assert await asyncio.to_thread(started.wait, 3)
+            [running] = client.get("/api/approvals").raise_for_status().json()
+            assert running["status"] == "RUNNING"
+            assert client.post(url, json={"action": "approve"}).raise_for_status().json() == accepted
+            assert client.post(url, json={"action": "reject", "reason": "concurrent"}).status_code == 409
+            client.post("/api/tokens/test-token-g/revoke").raise_for_status()
+            assert not waiting.done()
+        finally:
+            release.set()
 
-    response = await asyncio.wait_for(approval, timeout=3)
-    if write_fails:
-        assert response.json() == {"state": "FAILED", "error": "Could not save the script outcome. The SQL may have run."}
-        assert client.post(url, json={"action": "approve"}).status_code == 409
-        assert database_scripts.proposal_store.get(script["id"])["state"] == "EXECUTING"
-    else:
-        assert response.json() == {"state": "APPROVED", "rows": [[1]], "truncated": False}
-        assert database_scripts.proposal_store.get(script["id"])["executed_sql"] == sql
-    assert await asyncio.wait_for(waiting, timeout=3) == response.json()
+        if write_fails:
+            with pytest.raises(ToolError, match="Could not save the proposal outcome"):
+                await asyncio.wait_for(waiting, timeout=3)
+            assert client.post(url, json={"action": "approve"}).raise_for_status().json() == accepted
+            assert database_scripts.proposal_store.get(script["id"])["status"] == "RUNNING"
+        else:
+            result = await asyncio.wait_for(waiting, timeout=3)
+            finished = {"proposal_id": script["id"], "status": "FINISHED", "outcome": "SUCCEEDED"}
+            assert result == {**finished, "rows": [[1]], "truncated": False}
+            assert client.post(url, json={"action": "approve"}).raise_for_status().json() == finished
+            assert database_scripts.proposal_store.get(script["id"])["executed_sql"] == sql
     assert calls == [sql]

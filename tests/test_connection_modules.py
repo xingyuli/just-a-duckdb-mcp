@@ -25,7 +25,7 @@ class FixtureConnection(BaseModel):
 
 def _register_fixture(deadline_changed):
     connection_type = "fixture"
-    proposal_store = proposals.ProposalStore(connection_type, "EXECUTING", "FAILED", "RESTART")
+    proposal_store = proposals.ProposalStore(connection_type)
     pending = {}
 
     def ensure_tables(db):
@@ -50,10 +50,10 @@ def _register_fixture(deadline_changed):
 
     async def decide(proposal_id, action, reason):
         assert action == "reject"
-        updated, changed = proposal_store.decide(proposal_id, "REJECTED", reason)
+        updated, changed = proposal_store.decide(proposal_id, "FINISHED", "REJECTED", detail=reason)
         assert changed
         wake_waiter(proposal_id)
-        return {"state": updated["state"], "reason": updated["reason"]}
+        return proposals.result(updated)
 
     def register_tools(server):
         @server.tool(structured_output=True)
@@ -66,7 +66,7 @@ def _register_fixture(deadline_changed):
                 deadline_changed()
                 await asyncio.wait_for(event.wait(), timeout=5)
                 row = proposal_store.get(proposal_id)
-                return {"state": row["state"], "reason": row["reason"]}
+                return proposals.result(row)
             finally:
                 del pending[proposal_id]
 
@@ -114,7 +114,7 @@ def test_third_registration_works_on_an_already_upgraded_catalog(tmp_path, monke
     with TestClient(applications[0], base_url="http://127.0.0.1:8000") as web:
         web.post("/api/login", json={"password": "fixture"}).raise_for_status()
         old = web.get("/api/approvals/fixture-restart").raise_for_status().json()
-        assert (old["state"], old["reason"]) == ("EXPIRED", "RESTART")
+        assert (old["outcome"], old["reason"]) == ("NOT_APPLIED", "RESTART")
 
         payload = {"connection_type": "fixture", "name": "before"}
         assert web.post("/api/connections/test", json=payload).raise_for_status().json() == {
@@ -144,21 +144,27 @@ def test_third_registration_works_on_an_already_upgraded_catalog(tmp_path, monke
         assert web.get("/api/approvals/nacos/fixture-restart").status_code == 404
         catalog.transaction(lambda db: proposals.create(db, "fixture-decision", "fixture", token["id"], False, 900))
         decision = web.post("/api/approvals/fixture-decision/decision", json={"action": "reject", "reason": "test"})
-        assert decision.raise_for_status().json() == {"state": "REJECTED", "reason": "test"}
-        assert web.get("/api/approvals/fixture-decision").raise_for_status().json()["state"] == "REJECTED"
+        assert decision.raise_for_status().json() == {
+            "proposal_id": "fixture-decision", "status": "FINISHED", "outcome": "NOT_APPLIED",
+            "reason": "REJECTED", "detail": "test",
+        }
+        assert web.get("/api/approvals/fixture-decision").raise_for_status().json()["outcome"] == "NOT_APPLIED"
 
         with ThreadPoolExecutor(max_workers=1) as calls:
             waiting = calls.submit(_rpc, web, headers, 3, "tools/call", {"name": "fixture_propose", "arguments": {}})
             for _ in range(100):
                 rows = web.get("/api/approvals").raise_for_status().json()
-                if any(row["kind"] == "fixture" and row["state"] == "WAIT_FOR_APPROVAL" for row in rows):
+                if any(row["kind"] == "fixture" and row["status"] == "WAIT_FOR_APPROVAL" for row in rows):
                     break
                 time.sleep(0.01)
             else:
                 raise AssertionError("The registered module's waiting proposal is missing from Approvals")
 
             web.post(f"/api/tokens/{token['id']}/revoke").raise_for_status()
-            assert waiting.result(timeout=2)["structuredContent"] == {"state": "EXPIRED", "reason": "TOKEN_REVOKED"}
+            assert waiting.result(timeout=2)["structuredContent"] == {
+                "proposal_id": "fixture-pending", "status": "FINISHED", "outcome": "NOT_APPLIED",
+                "reason": "TOKEN_REVOKED",
+            }
 
         web.delete(url).raise_for_status()
         assert web.get("/api/connections").raise_for_status().json() == []

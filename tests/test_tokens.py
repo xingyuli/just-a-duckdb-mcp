@@ -434,7 +434,7 @@ def test_delete_only_removes_revoked_token(tmp_path):
     assert response.content == b""
     assert client.get("/api/tokens").json() == []
     assert catalog.validate_bearer_token(token["secret"]) is None
-    assert database_scripts.proposal_store.get(script["id"])["state"] == "EXPIRED"
+    assert database_scripts.proposal_store.get(script["id"])["outcome"] == "NOT_APPLIED"
     assert client.delete(url).status_code == 404
 
 

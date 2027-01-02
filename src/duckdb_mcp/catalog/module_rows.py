@@ -21,8 +21,7 @@ def _initialize(db, modules: tuple[ConnectionModule, ...]) -> None:
     proposals.ensure_table(db)
     for module in modules:
         module.ensure_tables(db)
-    for module in modules:
-        module.proposal_store.recover(db)
+    proposals.recover(db)
 
 
 def _require_current_layout(db) -> None:

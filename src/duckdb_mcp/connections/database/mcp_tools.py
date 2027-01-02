@@ -6,6 +6,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from duckdb_mcp.approval_execution import OutcomeStorageError
 from duckdb_mcp.tools import require_token
 
 from .review import DatabaseApprovals
@@ -58,7 +59,10 @@ async def database_propose_change(
         )
     except InvalidDatabaseRequest as exc:
         raise ToolError(str(exc)) from exc
-    return await approvals.submit(connection_ids, request.sql, prod_involved, token_id)
+    try:
+        return await approvals.submit(connection_ids, request.sql, prod_involved, token_id)
+    except OutcomeStorageError as exc:
+        raise ToolError(str(exc)) from None
 
 
 def register_tools(server: MCPServer, approvals: DatabaseApprovals) -> None:

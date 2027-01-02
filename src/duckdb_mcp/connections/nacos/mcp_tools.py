@@ -7,11 +7,12 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from duckdb_mcp import catalog
+from duckdb_mcp.approval_execution import OutcomeStorageError
 from duckdb_mcp.tools import require_token
 
 from . import client, settings
 from .baseline import Baseline, BaselineCodec
-from .review import NacosApprovals, PublishOutcomeStorageError
+from .review import NacosApprovals
 
 NacosConnectionID = Annotated[
     str,
@@ -124,7 +125,7 @@ async def _open_proposal(
     except ValueError:
         raise ToolError("Invalid or revoked token") from None
 
-    stale = {"state": "STALE", "reason": "BASELINE_MISMATCH"}
+    stale = {"status": "FINISHED", "outcome": "NOT_APPLIED", "reason": "BASELINE_MISMATCH"}
     if not request.baseline.isascii():
         return stale
     try:
@@ -137,10 +138,10 @@ async def _open_proposal(
     if baseline.connection_id != connection_id or not _matches_binding(connection, baseline):
         return stale
     if connection["readonly"]:
-        return {"state": "FAILED", "reason": "READ_ONLY"}
+        return {"status": "FINISHED", "outcome": "NOT_APPLIED", "reason": "READ_ONLY"}
 
     record = None
-    read_failure = {"state": "FAILED", "reason": "READ_FAILED"}
+    read_failure = {"status": "FINISHED", "outcome": "NOT_APPLIED", "reason": "READ_FAILED"}
     try:
         record = await client.read_config(
             connection["endpoint"], connection["username"], connection["password_env"],
@@ -148,31 +149,31 @@ async def _open_proposal(
             for_publish=True,
         )
     except client.ConfigMissing:
-        read_failure = {"state": "STALE", "reason": "CONFIG_MISSING"}
+        read_failure = {"status": "FINISHED", "outcome": "NOT_APPLIED", "reason": "CONFIG_MISSING"}
     except client.PublishUnavailable as exc:
-        read_failure = {"state": "FAILED", "reason": "PUBLISH_UNAVAILABLE", "message": str(exc)}
+        read_failure = {"status": "FINISHED", "outcome": "NOT_APPLIED", "reason": "PUBLISH_UNAVAILABLE", "message": str(exc)}
     except client.NacosError:
         pass
 
     try:
         token_id = require_token(ctx)
     except ValueError:
-        return {"state": "EXPIRED", "reason": "TOKEN_REVOKED"}
+        return {"status": "FINISHED", "outcome": "NOT_APPLIED", "reason": "TOKEN_REVOKED"}
     current = settings.connection_store.get(connection_id)
     if not _matches_binding(current, baseline):
         return stale
     if current["readonly"]:
-        return {"state": "FAILED", "reason": "TARGET_CHANGED"}
+        return {"status": "FINISHED", "outcome": "NOT_APPLIED", "reason": "TARGET_CHANGED"}
     if record is None:
         return read_failure
     if (record.record_id, record.content_digest) != (baseline.record_id, baseline.content_digest):
         return stale
     if record.publish_problem is not None:
-        return {"state": "FAILED", "reason": "PUBLISH_UNAVAILABLE", "message": record.publish_problem}
+        return {"status": "FINISHED", "outcome": "NOT_APPLIED", "reason": "PUBLISH_UNAVAILABLE", "message": record.publish_problem}
 
     proposal_id, reason = approvals.open(baseline, record.content, request.content, token_id)
     if proposal_id is None:
-        return {"state": "EXPIRED" if reason == "TOKEN_REVOKED" else "FAILED", "reason": reason}
+        return {"status": "FINISHED", "outcome": "NOT_APPLIED", "reason": reason}
     return proposal_id
 
 
@@ -192,13 +193,13 @@ def register_tools(server: MCPServer, baselines: BaselineCodec, approvals: Nacos
     async def nacos_propose_config_change(
         connection_id: NacosConnectionID, request: NacosChangeRequest, ctx: Context,
     ) -> dict:
-        """Propose the complete replacement of one existing Nacos config and wait for human review."""
+        """Propose the complete replacement of one existing Nacos config and wait for the recorded approval and publish outcome."""
         try:
             started = await _open_proposal(connection_id, request, ctx, baselines, approvals)
             if isinstance(started, dict):
                 return started
             return await approvals.wait(started)
-        except PublishOutcomeStorageError as exc:
+        except OutcomeStorageError as exc:
             raise ToolError(str(exc)) from None
         except ToolError:
             raise

@@ -381,13 +381,19 @@ def create_api_router(
         response.headers["Cache-Control"] = "no-store"
         return {**module.approval_detail(saved), "kind": module.connection_type}
 
-    @router.post("/approvals/{proposal_id}/decision")
-    async def decide_approval(proposal_id: str, body: ApprovalDecisionRequest, request: Request):
+    @router.post(
+        "/approvals/{proposal_id}/decision",
+        responses={202: {"description": "Approval recorded and execution in progress"}},
+    )
+    async def decide_approval(proposal_id: str, body: ApprovalDecisionRequest, request: Request, response: Response):
         """Resolve the proposal's stored type, then apply the requested decision."""
         _check_cookie(request)
         module, _ = catalog.transaction(lambda db: approval_lookup(db, proposal_id))
         try:
-            return await module.decide_approval(proposal_id, body.action, body.reason)
+            result = await module.decide_approval(proposal_id, body.action, body.reason)
+            if result["status"] == "RUNNING":
+                response.status_code = 202
+            return result
         except ConnectionOperationError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
