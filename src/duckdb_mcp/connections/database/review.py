@@ -34,6 +34,13 @@ def _outcome(script: dict, result: dict) -> dict:
     return {"state": state}
 
 
+def _browser_outcome(script: dict, result: dict) -> dict:
+    outcome = _outcome(script, result)
+    if outcome["state"] == "EXPIRED":
+        outcome["reason"] = script["reason"]
+    return outcome
+
+
 class DatabaseApprovals:
     connection_type = scripts.CONNECTION_TYPE
 
@@ -82,7 +89,7 @@ class DatabaseApprovals:
             return script, False
         if script["state"] == "EXPIRED":
             self.wake_waiter(proposal_id)
-            return _outcome(script, {}) | {"reason": script["reason"]}, True
+            return _browser_outcome(script, {}), True
 
         try:
             result = self._execute_approved(script)
@@ -105,16 +112,13 @@ class DatabaseApprovals:
             return {"state": "FAILED", "error": error}, True
         finally:
             self.wake_waiter(proposal_id)
-        return _outcome({"state": state, "reason": reason}, result), True
+        return _browser_outcome({"state": state, "reason": reason}, result), True
 
     def decline(self, proposal_id: str, state: str, reason: str | None = None) -> tuple[dict | None, bool]:
         script, changed = scripts.decide(proposal_id, state, reason)
         if changed:
             self.wake_waiter(proposal_id)
-            result = _outcome(script, {})
-            if script["state"] == "EXPIRED":
-                result["reason"] = script["reason"]
-            return result, True
+            return _browser_outcome(script, {}), True
         return script, False
 
     def wake_completed(self) -> None:
