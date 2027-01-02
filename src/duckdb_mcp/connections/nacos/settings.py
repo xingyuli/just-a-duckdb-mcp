@@ -4,10 +4,10 @@ import re
 import uuid
 from typing import Literal
 
-import duckdb
 from pydantic import BaseModel
 
 from duckdb_mcp import catalog
+from duckdb_mcp.catalog.connections import ConnectionStore
 
 from . import client, proposals
 
@@ -105,18 +105,6 @@ def _read_settings(db, connection_id: str) -> dict | None:
     return dict(zip(_SETTINGS_FIELDS, row)) if row is not None else None
 
 
-def _read_saved(db, connection_id: str) -> dict | None:
-    connection = catalog.get_connection_by_id(connection_id, db=db)
-    if connection is None or connection["connection_type"] != "nacos":
-        return None
-    settings = _read_settings(db, connection_id)
-    return {**connection, **settings} if settings is not None else None
-
-
-def get_saved_connection(connection_id: str) -> dict | None:
-    return catalog.transaction(lambda db: _read_saved(db, connection_id))
-
-
 def _public_namespaces(settings: dict) -> list[dict]:
     return [
         {"namespace_id": row["namespace_id"], "namespace_name": row["namespace_name"]}
@@ -124,23 +112,16 @@ def _public_namespaces(settings: dict) -> list[dict]:
     ]
 
 
-def describe_resources(db, connection: dict) -> dict | None:
-    settings = _read_settings(db, connection["id"])
-    return {"allowed_namespaces": _public_namespaces(settings)} if settings is not None else None
+def describe_resources(saved: dict) -> dict:
+    return {"allowed_namespaces": _public_namespaces(saved)}
 
 
-def _browser(saved: dict) -> dict:
+def browser_view(saved: dict) -> dict:
     return {**saved, "allowed_namespaces": _public_namespaces(saved)}
 
 
-def browser_connection(db, connection: dict) -> dict | None:
-    settings = _read_settings(db, connection["id"])
-    return _browser({**connection, **settings}) if settings is not None else None
-
-
-async def save_connection(
-    request: CreateNacosConnectionRequest | UpdateNacosConnectionRequest,
-    previous: dict | None = None,
+async def prepare_settings(
+    request: CreateNacosConnectionRequest | UpdateNacosConnectionRequest, previous: dict | None,
 ) -> dict:
     fields = request.model_dump(exclude_none=True, exclude={"connection_type", "namespace_ids"})
     values = {**(previous or {}), **fields}
@@ -170,90 +151,52 @@ async def save_connection(
             raise client.NacosError("One or more selected namespaces are unavailable on this Nacos endpoint.")
         namespaces = {namespace_id: known[namespace_id] for namespace_id in namespace_ids}
 
-    saved = save_settings(
-        name, **settings, readonly=values["readonly"], prod=values["prod"],
-        namespaces=namespaces, previous=previous,
-    )
-    return _browser(saved)
+    return {
+        "name": name, **settings, "readonly": values["readonly"], "prod": values["prod"],
+        "namespaces": namespaces,
+    }
 
 
-def save_settings(
-    name: str, endpoint: str, username: str, password_env: str, readonly: bool,
-    prod: bool, namespaces: dict[str, str], *, previous: dict | None = None,
-) -> dict:
-    """Save the shared fields, endpoint binding, and namespace selections together."""
-    connection_id = previous["id"] if previous else str(uuid.uuid4())
+def _write_settings(db, connection_id: str, fields: dict, previous: dict | None) -> None:
+    endpoint = fields["endpoint"]
+    same_endpoint = previous is not None and previous["endpoint"] == endpoint
+    same_binding = same_endpoint and all(previous[key] == fields[key] for key in ("username", "password_env"))
+    revision = previous["endpoint_revision"] if same_binding else str(uuid.uuid4())
+    selection_ids = {
+        row["namespace_id"]: row["selection_id"] for row in previous["allowed_namespaces"]
+    } if same_endpoint else {}
 
-    def write(db):
-        current = _read_saved(db, connection_id)
-        if current != previous:
-            raise catalog.CatalogError("The connection changed. Reload it and try again.", 409)
-
-        same_endpoint = current is not None and current["endpoint"] == endpoint
-        same_credentials = current is not None and (
-            current["username"], current["password_env"]
-        ) == (username, password_env)
-        same_binding = same_endpoint and same_credentials
-        revision = current["endpoint_revision"] if same_binding else str(uuid.uuid4())
-        selection_ids = {
-            row["namespace_id"]: row["selection_id"] for row in current["allowed_namespaces"]
-        } if same_endpoint else {}
-
-        identity = {
-            "name": name,
-            "username": username,
-            "password_env": password_env,
-            "readonly": readonly,
-            "prod": prod,
-        }
-        if current is None:
-            catalog.insert_connection(db, connection_id, "nacos", identity)
-        else:
-            catalog.update_connection(db, connection_id, identity)
-            db.execute(
-                "DELETE FROM duckdb_mcp.nacos_namespace_selections WHERE connection_id = ?",
-                [connection_id],
-            )
-        db.execute(
-            "INSERT INTO duckdb_mcp.nacos_connections (connection_id, endpoint, endpoint_revision) "
-            "VALUES (?, ?, ?) ON CONFLICT (connection_id) DO UPDATE "
-            "SET endpoint = EXCLUDED.endpoint, endpoint_revision = EXCLUDED.endpoint_revision",
-            [connection_id, endpoint, revision],
-        )
-        if namespaces:
-            db.executemany(
-                "INSERT INTO duckdb_mcp.nacos_namespace_selections "
-                "(connection_id, namespace_id, namespace_name, selection_id) VALUES (?, ?, ?, ?)",
-                [
-                    (
-                        connection_id, namespace_id, namespace_name,
-                        selection_ids[namespace_id] if namespace_id in selection_ids else str(uuid.uuid4()),
-                    )
-                    for namespace_id, namespace_name in namespaces.items()
-                ],
-            )
-        if current is not None:
-            proposals.invalidate_waiting(db, connection_id, all_namespaces=readonly or not same_binding)
-        saved = _read_saved(db, connection_id)
-        assert saved is not None
-        return saved
-
-    try:
-        return catalog.transaction(write)
-    except duckdb.ConstraintException:
-        raise catalog.CatalogError("A connection with this name already exists.") from None
-
-
-def delete_connection(connection_id: str) -> bool:
-    def delete(db):
-        if not catalog.delete_connection(db, connection_id, "nacos"):
-            return False
-        db.execute("DELETE FROM duckdb_mcp.nacos_connections WHERE connection_id = ?", [connection_id])
+    if previous is not None:
         db.execute(
             "DELETE FROM duckdb_mcp.nacos_namespace_selections WHERE connection_id = ?",
             [connection_id],
         )
-        proposals.invalidate_waiting(db, connection_id, all_namespaces=True)
-        return True
+    db.execute(
+        "INSERT INTO duckdb_mcp.nacos_connections (connection_id, endpoint, endpoint_revision) "
+        "VALUES (?, ?, ?) ON CONFLICT (connection_id) DO UPDATE "
+        "SET endpoint = EXCLUDED.endpoint, endpoint_revision = EXCLUDED.endpoint_revision",
+        [connection_id, endpoint, revision],
+    )
+    if fields["namespaces"]:
+        db.executemany(
+            "INSERT INTO duckdb_mcp.nacos_namespace_selections "
+            "(connection_id, namespace_id, namespace_name, selection_id) VALUES (?, ?, ?, ?)",
+            [
+                (
+                    connection_id, namespace_id, namespace_name,
+                    selection_ids[namespace_id] if namespace_id in selection_ids else str(uuid.uuid4()),
+                )
+                for namespace_id, namespace_name in fields["namespaces"].items()
+            ],
+        )
+    if previous is not None:
+        proposals.invalidate_waiting(db, connection_id, all_namespaces=fields["readonly"] or not same_binding)
 
-    return catalog.transaction(delete)
+
+def _delete_settings(db, connection_id: str) -> None:
+    db.execute("DELETE FROM duckdb_mcp.nacos_connections WHERE connection_id = ?", [connection_id])
+    db.execute("DELETE FROM duckdb_mcp.nacos_namespace_selections WHERE connection_id = ?", [connection_id])
+    proposals.invalidate_waiting(db, connection_id, all_namespaces=True)
+
+
+connection_store = ConnectionStore("nacos", _read_settings, _write_settings, _delete_settings)

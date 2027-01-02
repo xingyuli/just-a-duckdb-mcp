@@ -79,7 +79,7 @@ def _matches_binding(connection: dict | None, baseline: Baseline) -> bool:
 async def read_config(
     connection_id: str, request: NacosReadRequest, baselines: BaselineCodec
 ) -> dict:
-    connection = settings.get_saved_connection(connection_id)
+    connection = settings.connection_store.get(connection_id)
     if connection is None:
         if _is_other_connection_type(connection_id):
             raise client.NacosError("The connection is not a Nacos connection.")
@@ -105,7 +105,7 @@ async def read_config(
         record_id=record.record_id,
         content_digest=record.content_digest,
     )
-    if not _matches_binding(settings.get_saved_connection(connection_id), baseline):
+    if not _matches_binding(settings.connection_store.get(connection_id), baseline):
         raise client.NacosError("The Nacos connection or namespace selection changed during the read.")
     return {"content": record.content, "baseline": baselines.issue(baseline)}
 
@@ -131,7 +131,7 @@ async def _open_proposal(
         baseline = baselines.resolve(request.baseline)
     except client.NacosError:
         return stale
-    connection = settings.get_saved_connection(connection_id)
+    connection = settings.connection_store.get(connection_id)
     if connection is None and _is_other_connection_type(connection_id):
         raise ToolError("The connection is not a Nacos connection.")
     if baseline.connection_id != connection_id or not _matches_binding(connection, baseline):
@@ -158,7 +158,7 @@ async def _open_proposal(
         token_id = require_token(ctx)
     except ValueError:
         return {"state": "EXPIRED", "reason": "TOKEN_REVOKED"}
-    current = settings.get_saved_connection(connection_id)
+    current = settings.connection_store.get(connection_id)
     if not _matches_binding(current, baseline):
         return stale
     if current["readonly"]:

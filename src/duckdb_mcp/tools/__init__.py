@@ -1,13 +1,11 @@
 """Shared MCP authentication and discovery."""
 
-from collections.abc import Callable, Mapping
-
-from duckdb import DuckDBPyConnection
 from mcp.server.mcpserver import Context, MCPServer
 
 from duckdb_mcp import catalog
+from duckdb_mcp.catalog.connections import list_saved
+from duckdb_mcp.connections import ConnectionModule
 
-ConnectionResources = Mapping[str, Callable[[DuckDBPyConnection, dict], dict | None]]
 
 def require_token(ctx: Context) -> str:
     headers = ctx.headers or {}
@@ -21,34 +19,28 @@ def require_token(ctx: Context) -> str:
 
 
 def list_connections(
-    ctx: Context, connection_resources: ConnectionResources
+    ctx: Context, modules: tuple[ConnectionModule, ...],
 ) -> list[dict]:
     require_token(ctx)
+    by_type = {module.connection_type: module for module in modules}
+    stores = {module.connection_type: module.connection_store for module in modules}
 
     def read(db):
         entries = []
-        for connection in catalog.list_connections(db=db):
+        for connection in list_saved(db, stores):
             if connection["name"] == catalog.CATALOG_DB_NAME:
                 continue
-            connection_type = connection["connection_type"]
-            describe_resources = connection_resources.get(connection_type)
-            if describe_resources is None:
-                continue
-            resources = describe_resources(db, connection)
-            if resources is None:
-                continue
+            module = by_type[connection["connection_type"]]
             entries.append({
                 **{key: connection[key] for key in ("id", "name", "connection_type", "readonly", "prod")},
-                **resources,
+                **module.describe_resources(connection),
             })
         return entries
 
     return catalog.transaction(read)
 
 
-def create_mcp_server(
-    connection_resources: ConnectionResources,
-) -> MCPServer:
+def create_mcp_server(modules: tuple[ConnectionModule, ...]) -> MCPServer:
     server = MCPServer("duckdb-mcp")
 
     @server.tool(name="list_connections")
@@ -57,6 +49,6 @@ def create_mcp_server(
 
         Use the connection type to choose a tool. Requires a valid MCP bearer token.
         """
-        return list_connections(ctx, connection_resources)
+        return list_connections(ctx, modules)
 
     return server

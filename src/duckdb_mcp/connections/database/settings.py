@@ -1,13 +1,14 @@
 """MySQL connection settings and the public MCP resource scope."""
 
 import json
-import uuid
 from typing import Literal
 
-import duckdb
 from pydantic import BaseModel
 
 from duckdb_mcp import catalog
+from duckdb_mcp.catalog.connections import ConnectionStore
+
+from .. import ConnectionOperationError
 
 MYSQL_ENGINE = "mysql"
 _SETTING_FIELDS = ("host", "port", "allowed_databases", "default_schema")
@@ -141,97 +142,46 @@ def _read_settings(db, connection_id: str) -> dict | None:
     }
 
 
-def _with_settings(db, connection: dict) -> dict | None:
-    settings = _read_settings(db, connection["id"])
-    return {**connection, **settings} if settings is not None else None
+async def prepare_settings(
+    request: CreateConnectionRequest | UpdateConnectionRequest, previous: dict | None,
+) -> dict:
+    try:
+        if previous is None:
+            return create_settings(request)
+        return update_settings(request, previous)
+    except ValueError as exc:
+        raise ConnectionOperationError(str(exc)) from exc
 
 
-def browser_connection(db, connection: dict) -> dict | None:
-    return _with_settings(db, connection)
-
-
-def _read_saved(db, connection_id: str) -> dict | None:
-    connection = catalog.get_connection_by_id(connection_id, db=db)
-    if connection is None or connection["connection_type"] != "database":
-        return None
-    return _with_settings(db, connection)
-
-
-def get_saved_connection(connection_id: str) -> dict | None:
-    return catalog.transaction(lambda db: _read_saved(db, connection_id))
-
-
-def _name_taken(name: str) -> catalog.CatalogError:
-    return catalog.CatalogError(f"A connection named '{name}' already exists.")
-
-
-def create_connection(settings: dict) -> dict:
-    connection_id = str(uuid.uuid4())
-
-    def write(db):
-        catalog.insert_connection(db, connection_id, "database", settings)
+def _write_settings(db, connection_id: str, fields: dict, previous: dict | None) -> None:
+    if previous is None:
         db.execute(
             "INSERT INTO duckdb_mcp.database_connections "
             "(connection_id, engine, host, port, allowed_databases, default_schema) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             [
-                connection_id,
-                MYSQL_ENGINE,
-                settings["host"],
-                settings["port"],
-                json.dumps(settings["allowed_databases"]),
-                settings["default_schema"],
+                connection_id, MYSQL_ENGINE, fields["host"], fields["port"],
+                json.dumps(fields["allowed_databases"]), fields["default_schema"],
             ],
         )
-        return _read_saved(db, connection_id)
+        return
 
-    try:
-        return catalog.transaction(write)
-    except duckdb.ConstraintException:
-        raise _name_taken(settings["name"]) from None
-
-
-def update_connection(connection_id: str, fields: dict) -> dict | None:
-    def write(db):
-        current = _read_saved(db, connection_id)
-        if current is None or not fields:
-            return current
-
-        catalog.update_connection(db, connection_id, fields)
-        keys = [key for key in _SETTING_FIELDS if key in fields]
-        if keys:
-            assignments = ", ".join(f"{key} = ?" for key in keys)
-            values = [
-                json.dumps(fields[key]) if key == "allowed_databases" else fields[key]
-                for key in keys
-            ]
-            db.execute(
-                f"UPDATE duckdb_mcp.database_connections SET {assignments} WHERE connection_id = ?",
-                [*values, connection_id],
-            )
-        return _read_saved(db, connection_id)
-
-    try:
-        return catalog.transaction(write)
-    except duckdb.ConstraintException:
-        raise _name_taken(fields.get("name", "")) from None
+    keys = [key for key in _SETTING_FIELDS if key in fields]
+    if keys:
+        assignments = ", ".join(f"{key} = ?" for key in keys)
+        values = [json.dumps(fields[key]) if key == "allowed_databases" else fields[key] for key in keys]
+        db.execute(
+            f"UPDATE duckdb_mcp.database_connections SET {assignments} WHERE connection_id = ?",
+            [*values, connection_id],
+        )
 
 
-def delete_connection(connection_id: str) -> bool:
-    def delete(db):
-        if not catalog.delete_connection(db, connection_id, "database"):
-            return False
-        db.execute("DELETE FROM duckdb_mcp.database_connections WHERE connection_id = ?", [connection_id])
-        return True
-
-    return catalog.transaction(delete)
+def _delete_settings(db, connection_id: str) -> None:
+    db.execute("DELETE FROM duckdb_mcp.database_connections WHERE connection_id = ?", [connection_id])
 
 
-def describe_resources(db, connection: dict) -> dict | None:
-    settings = _read_settings(db, connection["id"])
-    if settings is None:
-        return None
-    return {
-        "engine": settings["engine"],
-        "allowed_databases": settings["allowed_databases"],
-    }
+connection_store = ConnectionStore("database", _read_settings, _write_settings, _delete_settings)
+
+
+def describe_resources(saved: dict) -> dict:
+    return {"engine": saved["engine"], "allowed_databases": saved["allowed_databases"]}

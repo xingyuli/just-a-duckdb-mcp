@@ -9,10 +9,11 @@ from typing import TYPE_CHECKING, Literal
 from duckdb import DuckDBPyConnection
 from pydantic import BaseModel
 
+from duckdb_mcp.catalog.connections import ConnectionStore
+
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
 
-ConnectionProjection = Callable[[DuckDBPyConnection, dict], dict | None]
 ApprovalAction = Literal["approve", "reject", "ignore"]
 
 
@@ -39,25 +40,30 @@ class ConnectionModule:
     models use the module's connection type to distinguish its payloads.
     """
 
-    connection_type: str
+    connection_store: ConnectionStore
     ensure_tables: Callable[[DuckDBPyConnection], None]
     recover_approvals: Callable[[DuckDBPyConnection], None]
     create_request: type[BaseModel]
     update_request: type[BaseModel]
-    create_connection: Callable[..., Awaitable[dict]]
-    update_connection: Callable[..., Awaitable[dict | None]]
-    delete_connection: Callable[[str], bool]
-    browser_connection: ConnectionProjection
+    prepare_settings: Callable[[BaseModel, dict | None], Awaitable[dict]]
     summarize_approvals: Callable[[DuckDBPyConnection, list[dict]], list[dict]]
     approval_detail: Callable[[str], dict | None]
     decide_approval: Callable[[str, ApprovalAction, str | None], Awaitable[dict]]
-    describe_resources: ConnectionProjection
+    describe_resources: Callable[[dict], dict]
     register_tools: Callable[[MCPServer], None]
     wake_completed: Callable[[], None]
     wake_waiter: Callable[[str], None]
+    browser_view: Callable[[dict], dict] | None = None
     test_draft: DraftOperation | None = None
     discover_draft_resources: DraftOperation | None = None
     drain: Callable[[], Awaitable[None]] | None = None
+
+    @property
+    def connection_type(self) -> str:
+        return self.connection_store.connection_type
+
+    def browser_connection(self, saved: dict) -> dict:
+        return self.browser_view(saved) if self.browser_view is not None else saved
 
 
 def built_in_modules(deadline_changed: Callable[[], None] | None = None) -> tuple[ConnectionModule, ...]:

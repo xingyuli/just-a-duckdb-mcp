@@ -13,13 +13,13 @@ from duckdb_mcp.app import main
 from duckdb_mcp.api import create_api_router
 from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.connections import built_in_modules
+from duckdb_mcp.connections import database
 from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.database import sql as database_sql
 from duckdb_mcp.connections.database.mcp_tools import DatabaseReadRequest, database_read
 from duckdb_mcp.connections.nacos import client as nacos_client
-from duckdb_mcp.connections.nacos import settings as nacos_settings
 from duckdb_mcp.tools import list_connections
-from mcp_test_support import bearer_context, create_database_connection
+from mcp_test_support import bearer_context, create_database_connection, save_nacos_connection
 from test_mcp_list_connections import _mcp_session, _rpc
 from test_nacos_connections import ConsoleFixture, _CONTENT, _PASSWORD, _SETTINGS, _TARGET
 
@@ -52,7 +52,7 @@ def _module_settings(connection_id: str):
 def _discover(secret: str) -> list[dict]:
     return list_connections(
         bearer_context(secret),
-        {"database": database_settings.describe_resources},
+        (database.register(),),
     )
 
 
@@ -215,7 +215,7 @@ def test_saved_database_connection_keeps_its_id_and_serves_a_read(tmp_path, monk
     assert _module_settings(connection_id) == (
         "billing_edited", "database", "editor", "EDITED_PASSWORD", False, True,
         "percona", "edited.example", 3310, '["extra", "a"]', "extra",
-        database_settings.get_saved_connection(connection_id)["created_at"],
+        database_settings.connection_store.get(connection_id)["created_at"],
     )
     assert _read(secret, connection_id, "billing_edited", "extra")["rows"] == [[7]]
     assert captured[-1]["host"] == "edited.example"
@@ -243,7 +243,7 @@ def test_delete_removes_the_shared_row_and_database_settings(tmp_path):
     assert created.json()["engine"] == "mysql"
     assert _module_settings(connection_id)[:2] == ("billing", "database")
 
-    nacos = nacos_settings.save_settings(
+    nacos = save_nacos_connection(
         "nacos_main",
         endpoint="https://nacos.example.test/console",
         username="reader",

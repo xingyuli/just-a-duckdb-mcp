@@ -1,0 +1,90 @@
+"""Shared persistence for catalog connections and their type-specific settings."""
+
+import uuid
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+
+import duckdb
+
+from duckdb_mcp import catalog
+
+
+@dataclass(frozen=True)
+class ConnectionStore:
+    """Run parent and extension operations together under the catalog lock."""
+
+    connection_type: str
+    read_settings: Callable[[duckdb.DuckDBPyConnection, str], dict | None]
+    write_settings: Callable[[duckdb.DuckDBPyConnection, str, dict, dict | None], None]
+    delete_settings: Callable[[duckdb.DuckDBPyConnection, str], None]
+
+    def load(self, db, parent: dict) -> dict | None:
+        """Load the extension for an existing parent in the same snapshot."""
+        if parent["connection_type"] != self.connection_type:
+            return None
+        settings = self.read_settings(db, parent["id"])
+        return {**settings, **parent} if settings is not None else None
+
+    def get(self, connection_id: str, *, db=None) -> dict | None:
+        if db is None:
+            return catalog.transaction(lambda db: self.get(connection_id, db=db))
+        parent = catalog.get_connection_by_id(connection_id, db=db)
+        return self.load(db, parent) if parent is not None else None
+
+    def create(self, fields: dict) -> dict:
+        connection_id = str(uuid.uuid4())
+
+        def write(db):
+            try:
+                catalog.insert_connection(db, connection_id, self.connection_type, fields)
+            except duckdb.ConstraintException:
+                raise self._name_taken(fields["name"]) from None
+            return self._save_settings(db, connection_id, fields, None)
+
+        return catalog.transaction(write)
+
+    def update(self, connection_id: str, fields: dict, *, expected: dict) -> dict:
+        """Apply prepared fields only if the saved settings still match the draft's base."""
+        def write(db):
+            current = self.get(connection_id, db=db)
+            if current != expected:
+                raise catalog.CatalogError("The connection changed. Reload it and try again.", 409)
+            if not fields:
+                return current
+            try:
+                catalog.update_connection(db, connection_id, fields)
+            except duckdb.ConstraintException:
+                raise self._name_taken(fields["name"]) from None
+            return self._save_settings(db, connection_id, fields, current)
+
+        return catalog.transaction(write)
+
+    def delete(self, connection_id: str) -> bool:
+        def write(db):
+            if not catalog.delete_connection(db, connection_id, self.connection_type):
+                return False
+            self.delete_settings(db, connection_id)
+            return True
+
+        return catalog.transaction(write)
+
+    def _save_settings(self, db, connection_id: str, fields: dict, previous: dict | None) -> dict:
+        self.write_settings(db, connection_id, fields, previous)
+        saved = self.get(connection_id, db=db)
+        if saved is None:
+            raise RuntimeError("The connection extension did not save its settings.")
+        return saved
+
+    @staticmethod
+    def _name_taken(name: str) -> catalog.CatalogError:
+        return catalog.CatalogError(f"A connection named '{name}' already exists.")
+
+
+def list_saved(db, stores: Mapping[str, ConnectionStore]) -> Iterator[dict]:
+    """Read saved connections and their registered extensions in catalog order."""
+    for parent in catalog.list_connections(db=db):
+        store = stores.get(parent["connection_type"])
+        if store is not None:
+            saved = store.load(db, parent)
+            if saved is not None:
+                yield saved

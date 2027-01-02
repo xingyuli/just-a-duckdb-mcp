@@ -26,6 +26,8 @@ The browser's httpOnly cookie identifies an in-memory login session. MCP tool ca
 
 The catalog stores each connection's ID, name, connection type, username, credential environment variable, flags, and creation time in `connections`. The database module stores the engine, host, port, allowed databases, and default schema in `database_connections`. The Nacos module stores the Console endpoint and endpoint revision in `nacos_connections` and the selections in `nacos_namespace_selections`. See [connection type modules](adr/0030-connection-type-modules.md).
 
+The catalog connection store checks the saved type, reads and combines the parent and extension, and owns the create, update, and delete transactions. Each type registers its settings reader, writer, and cleanup. The browser prepares and validates the type-specific draft before saving, and the catalog compares the saved snapshot before applying an edit. The browser and MCP each render their own view of the loaded connection.
+
 Startup creates the shared tables for a new catalog and uses each registered module to set up its extension tables and recover approvals. Catalogs with the older layout require the [one-time upgrade](adr/0030-connection-type-modules.md#catalog-cutover) before startup.
 
 ## Nacos connection reads

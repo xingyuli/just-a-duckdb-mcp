@@ -6,6 +6,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from starlette.datastructures import Headers
 
 from duckdb_mcp.connections.database import settings as database_settings
+from duckdb_mcp.connections.nacos import settings as nacos_settings
 
 mcp_app = MCPServer("duckdb-mcp-test")
 
@@ -28,7 +29,7 @@ def create_database_connection(
     default_schema: str,
 ) -> dict:
     """Supply DB fixture defaults and save settings through the database module."""
-    return database_settings.create_connection({
+    return database_settings.connection_store.create({
         "name": name,
         "host": host,
         "port": port,
@@ -39,3 +40,17 @@ def create_database_connection(
         "prod": prod,
         "default_schema": default_schema,
     })
+
+
+def save_nacos_connection(
+    name: str, endpoint: str, username: str, password_env: str, readonly: bool,
+    prod: bool, namespaces: dict[str, str], *, previous: dict | None = None,
+) -> dict:
+    fields = {
+        "name": name, "endpoint": endpoint, "username": username, "password_env": password_env,
+        "readonly": readonly, "prod": prod, "namespaces": namespaces,
+    }
+    store = nacos_settings.connection_store
+    if previous is None:
+        return store.create(fields)
+    return store.update(previous["id"], fields, expected=previous)

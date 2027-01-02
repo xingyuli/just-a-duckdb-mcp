@@ -23,15 +23,13 @@ def register(deadline_changed: Callable[[], None] | None = None) -> ConnectionMo
         mcp_tools.register_tools(server, BaselineCodec(), approvals)
 
     return ConnectionModule(
-        connection_type=proposals.CONNECTION_TYPE,
+        connection_store=settings.connection_store,
         ensure_tables=_ensure_tables,
         recover_approvals=proposals.recover,
         create_request=settings.CreateNacosConnectionRequest,
         update_request=settings.UpdateNacosConnectionRequest,
-        create_connection=api.create_connection,
-        update_connection=api.update_connection,
-        delete_connection=settings.delete_connection,
-        browser_connection=settings.browser_connection,
+        prepare_settings=settings.prepare_settings,
+        browser_view=settings.browser_view,
         summarize_approvals=proposals.summaries,
         approval_detail=partial(api.approval_detail, approvals=approvals),
         decide_approval=partial(api.decide_approval, approvals=approvals),

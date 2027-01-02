@@ -18,7 +18,7 @@ from duckdb_mcp.connections.nacos import mcp_tools as nacos_tools
 from duckdb_mcp.connections.nacos import settings as nacos_settings
 from duckdb_mcp.connections.nacos.baseline import Baseline, BaselineCodec
 from test_mcp_list_connections import _mcp_session, _rpc
-from mcp_test_support import create_database_connection
+from mcp_test_support import create_database_connection, save_nacos_connection
 
 _ENDPOINT = "https://nacos.example.test/console"
 _DEV_ID = "7b35acf5-e316-4ab3-83ca-93fd0d0d033d"
@@ -220,7 +220,7 @@ def test_nacos_connection_settings_and_exact_read(tmp_path, monkeypatch, console
             assert len(console.calls) == before
             result = read(8)["structuredContent"]
             assert result["content"] == _CONTENT
-            stored = nacos_settings.get_saved_connection(saved["id"])
+            stored = nacos_settings.connection_store.get(saved["id"])
             assert saved["endpoint_revision"] == stored["endpoint_revision"]
             baseline = baselines.resolve(result["baseline"])
             assert baseline == Baseline(
@@ -284,12 +284,12 @@ def test_nacos_connection_settings_and_exact_read(tmp_path, monkeypatch, console
 async def test_in_flight_read_checks_endpoint_and_selection(tmp_path, console, change):
     catalog.init(str(tmp_path / "catalog.duckdb"))
     module_rows.initialize_open_catalog()
-    stored = nacos_settings.save_settings(
+    stored = save_nacos_connection(
         "nacos_main", **_SETTINGS, readonly=False, prod=False, namespaces={"public": "Public"},
     )
 
     def edit(previous, *, endpoint=_ENDPOINT, password_env=_SETTINGS["password_env"], namespaces=None):
-        return nacos_settings.save_settings(
+        return save_nacos_connection(
             "renamed_connection", endpoint, _SETTINGS["username"], password_env, readonly=False, prod=False,
             namespaces=namespaces if namespaces is not None else {"public": "Renamed namespace"},
             previous=previous,

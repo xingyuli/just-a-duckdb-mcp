@@ -1,32 +1,8 @@
 """Database operations registered with the shared browser workflows."""
 
-from duckdb_mcp import catalog
-
 from .. import ApprovalAction, ConnectionOperationError
 from . import scripts, settings, sql
 from .review import DatabaseApprovals
-
-
-async def create_connection(body: settings.CreateConnectionRequest) -> dict:
-    try:
-        return settings.create_connection(settings.create_settings(body))
-    except catalog.CatalogError:
-        raise
-    except Exception as exc:
-        raise ConnectionOperationError(str(exc)) from exc
-
-
-async def update_connection(connection_id: str, body: settings.UpdateConnectionRequest) -> dict | None:
-    current = settings.get_saved_connection(connection_id)
-    if current is None:
-        return None
-
-    try:
-        return settings.update_connection(connection_id, settings.update_settings(body, current))
-    except catalog.CatalogError:
-        raise
-    except Exception as exc:
-        raise ConnectionOperationError(str(exc)) from exc
 
 
 async def test_connection(body: settings.CreateConnectionRequest) -> dict:

@@ -15,11 +15,11 @@ from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.app import main
 from duckdb_mcp.connections.database import mcp_tools as database_tools
+from duckdb_mcp.connections import database
 from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.database import sql as database_sql
-from duckdb_mcp.connections.nacos import settings as nacos_settings
 from duckdb_mcp.tools import list_connections
-from mcp_test_support import bearer_context, create_database_connection
+from mcp_test_support import bearer_context, create_database_connection, save_nacos_connection
 
 
 def _setup_catalog(db_path: str) -> str:
@@ -45,7 +45,7 @@ def _create_connection(name: str = "my_conn", username: str = "root"):
 
 
 def _call_tool(token: str) -> list[dict]:
-    return list_connections(bearer_context(token), {"database": database_settings.describe_resources})
+    return list_connections(bearer_context(token), (database.register(),))
 
 
 def _mcp_session(client, token):
@@ -137,7 +137,7 @@ class TestMCPListConnections:
                 "qimiolab_uc_prod",
             ]
             assert "default_schema" not in entry
-            assert database_settings.get_saved_connection(connection["id"])["default_schema"] == "qimiolab_uc_prod"
+            assert database_settings.connection_store.get(connection["id"])["default_schema"] == "qimiolab_uc_prod"
 
     def test_omits_password_fields(self):
         """The tool result excludes login and endpoint settings."""
@@ -397,7 +397,7 @@ def test_database_tools_read_and_approve_through_app(tmp_path, monkeypatch):
             username="mysql_user",
             prod=True,
         )
-        other = nacos_settings.save_settings(
+        other = save_nacos_connection(
             "other", "https://nacos.example.test/console", "reader", "NACOS_PASSWORD",
             readonly=False, prod=False, namespaces={},
         )

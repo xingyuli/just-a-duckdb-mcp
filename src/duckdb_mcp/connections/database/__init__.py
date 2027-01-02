@@ -25,15 +25,12 @@ def register(
         mcp_tools.register_tools(server, approvals)
 
     return ConnectionModule(
-        connection_type=scripts.CONNECTION_TYPE,
+        connection_store=settings.connection_store,
         ensure_tables=_ensure_tables,
         recover_approvals=scripts.recover,
         create_request=settings.CreateConnectionRequest,
         update_request=settings.UpdateConnectionRequest,
-        create_connection=api.create_connection,
-        update_connection=api.update_connection,
-        delete_connection=settings.delete_connection,
-        browser_connection=settings.browser_connection,
+        prepare_settings=settings.prepare_settings,
         summarize_approvals=scripts.summaries,
         approval_detail=partial(api.approval_detail, approvals=approvals),
         decide_approval=partial(api.decide_approval, approvals=approvals),

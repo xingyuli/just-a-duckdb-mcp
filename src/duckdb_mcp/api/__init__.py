@@ -10,6 +10,7 @@ from starlette.routing import Mount
 
 from duckdb_mcp import catalog
 from duckdb_mcp.catalog import proposals
+from duckdb_mcp.catalog.connections import list_saved
 from duckdb_mcp.connections import (
     ApprovalAction, ConnectionModule, ConnectionOperationError, DraftOperation, built_in_modules,
 )
@@ -81,6 +82,7 @@ def create_api_router(
     if modules is None:
         modules = built_in_modules()
     modules_by_type = {module.connection_type: module for module in modules}
+    connection_stores = {module.connection_type: module.connection_store for module in modules}
     modules_by_create_request = {module.create_request: module for module in modules}
     CreateConnection = Union[tuple(modules_by_create_request)]
     UpdateConnection = Union[tuple(module.update_request for module in modules)]
@@ -275,15 +277,10 @@ def create_api_router(
         """List all connections. Includes ``password_env``, omits the password value."""
         _check_cookie(request)
         def read(db):
-            connections = []
-            for connection in catalog.list_connections(db=db):
-                module = modules_by_type.get(connection["connection_type"])
-                if module is None:
-                    continue
-                saved = module.browser_connection(db, connection)
-                if saved is not None:
-                    connections.append(saved)
-            return connections
+            return [
+                modules_by_type[saved["connection_type"]].browser_connection(saved)
+                for saved in list_saved(db, connection_stores)
+            ]
 
         return catalog.transaction(read)
 
@@ -294,9 +291,11 @@ def create_api_router(
 
         module = modules_by_create_request[type(body)]
         try:
-            return await module.create_connection(body)
+            fields = await module.prepare_settings(body, None)
+            saved = module.connection_store.create(fields)
         except (catalog.CatalogError, ConnectionOperationError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        return module.browser_connection(saved)
 
     @router.patch("/connections/{conn_id}")
     async def update_connection(
@@ -307,24 +306,27 @@ def create_api_router(
         """Update (rename) a connection, keeping its id. Returns 400 on validation errors."""
         _check_cookie(request)
 
-        existing = catalog.get_connection_by_id(conn_id)
-        if existing is None:
+        def read(db):
+            parent = catalog.get_connection_by_id(conn_id, db=db)
+            if parent is None:
+                raise HTTPException(status_code=404, detail="Connection not found")
+            module = modules_by_type.get(parent["connection_type"])
+            if module is None or not isinstance(body, module.update_request):
+                raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
+            return module, module.connection_store.load(db, parent)
+
+        module, previous = catalog.transaction(read)
+        if previous is None:
             raise HTTPException(status_code=404, detail="Connection not found")
 
-        module = modules_by_type.get(existing["connection_type"])
-        if module is None or not isinstance(body, module.update_request):
-            raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
-
         try:
-            updated = await module.update_connection(conn_id, body)
+            fields = await module.prepare_settings(body, previous)
+            updated = module.connection_store.update(conn_id, fields, expected=previous)
         except (catalog.CatalogError, ConnectionOperationError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
-        if updated is None:
-            raise HTTPException(status_code=404, detail="Connection not found")
-
         module.wake_completed()
-        return updated
+        return module.browser_connection(updated)
 
     @router.delete("/connections/{conn_id}", status_code=204)
     async def delete_connection(conn_id: str, request: Request) -> None:
@@ -337,7 +339,7 @@ def create_api_router(
         if module is None:
             raise HTTPException(status_code=400, detail="Use the saved connection type when editing.")
         try:
-            deleted = module.delete_connection(conn_id)
+            deleted = module.connection_store.delete(conn_id)
         except catalog.CatalogError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         if not deleted:

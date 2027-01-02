@@ -85,9 +85,7 @@ def main(argv: list[str] | None = None) -> None:
     active_sessions: set[str] = set()
 
     # --- Built-in connection packages -----------------------------------------
-    mcp_app = tools.create_mcp_server({
-        module.connection_type: module.describe_resources for module in modules
-    })
+    mcp_app = tools.create_mcp_server(modules)
     for module in modules:
         module.register_tools(mcp_app)
     api_router = create_api_router(ui_password, active_sessions, modules=modules)

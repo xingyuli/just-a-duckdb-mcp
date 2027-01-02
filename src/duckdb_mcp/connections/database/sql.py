@@ -7,7 +7,7 @@ import re
 import duckdb
 
 from duckdb_mcp import catalog
-from duckdb_mcp.connections.database.settings import get_saved_connection
+from duckdb_mcp.connections.database.settings import connection_store
 
 _ADMIN_TYPES = frozenset({
     "ATTACH", "DETACH", "COPY", "COPY_DATABASE", "IMPORT_DATABASE",
@@ -53,7 +53,7 @@ def _classify_parsed_statement(statement: duckdb.Statement) -> str:
 
 
 def _get_connection(connection_id: str) -> dict:
-    connection = get_saved_connection(connection_id)
+    connection = connection_store.get(connection_id)
     if connection is not None:
         return connection
     if catalog.get_connection_by_id(connection_id) is None:

@@ -16,14 +16,14 @@ from duckdb_mcp.catalog import module_rows
 from duckdb_mcp.catalog import proposals as shared_proposals
 from duckdb_mcp.connections.database import scripts as database_scripts
 from duckdb_mcp.connections.nacos import proposals as nacos_proposals
-from duckdb_mcp.connections.nacos import review, settings
+from duckdb_mcp.connections.nacos import review
 from test_mcp_list_connections import _mcp_session, _rpc
 from test_nacos_connections import (
     _CONSOLE_TARGET, _CONTENT, _DIGEST, _ENDPOINT, _METADATA, _PASSWORD, _RECORD_ID, _SETTINGS,
     _TARGET, _UPSTREAM_TOKEN,
     console,
 )
-from mcp_test_support import create_database_connection
+from mcp_test_support import create_database_connection, save_nacos_connection
 
 _REPLACEMENT = "timeout_seconds: 30\r\nmessage: café  \r\n# proposed\t \n"
 _QUEUE = "/api/approvals"
@@ -39,7 +39,7 @@ def service(tmp_path, monkeypatch, console):
     app.main([
         "--catalog", catalog_path, "--theme", "pebble", "--profile", "debug",
     ])
-    connection = settings.save_settings(
+    connection = save_nacos_connection(
         "nacos_main", **_SETTINGS, readonly=False, prod=True, namespaces={"public": "Public"},
     )
     token = catalog.create_token("nacos-review")
@@ -257,7 +257,7 @@ def test_submission_rechecks_the_binding_after_the_upstream_read(service, consol
         endpoint_settings = {**_SETTINGS}
         if change == "endpoint":
             endpoint_settings["endpoint"] = "https://repointed.example.test"
-        settings.save_settings(
+        save_nacos_connection(
             connection["name"], **endpoint_settings, readonly=False, prod=True,
             namespaces={"public": "Public"} if change == "endpoint" else {},
             previous=connection,
@@ -628,7 +628,7 @@ def test_approval_claim_rechecks_bindings_under_the_catalog_lock(service, consol
     with _pending(web, headers, connection) as (proposal, waiting):
         calls_before_approval = list(console.calls)
         if change == "credentials":
-            settings.save_settings(
+            save_nacos_connection(
                 connection["name"], **{**_SETTINGS, "password_env": "OTHER_PASSWORD"},
                 readonly=False, prod=True, namespaces={"public": "Public"}, previous=connection,
             )

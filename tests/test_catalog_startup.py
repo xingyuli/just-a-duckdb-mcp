@@ -1,5 +1,7 @@
 """Exercise initialization and recovery of the current catalog."""
 
+from dataclasses import replace
+
 import duckdb
 import pytest
 from fastapi.testclient import TestClient
@@ -8,9 +10,10 @@ from duckdb_mcp import catalog
 from duckdb_mcp.app import main
 from duckdb_mcp.catalog import module_rows, proposals
 from duckdb_mcp.connections.database import scripts as database_scripts
+from duckdb_mcp.connections.database import settings as database_settings
 from duckdb_mcp.connections.nacos import proposals as nacos_proposals
 from duckdb_mcp.connections.nacos import settings as nacos_settings
-from mcp_test_support import create_database_connection
+from mcp_test_support import create_database_connection, save_nacos_connection
 
 
 def _query(sql: str, params: list | None = None):
@@ -50,6 +53,31 @@ def test_transaction_commits_and_rolls_back_together(tmp_path):
     assert _query("SELECT id FROM duckdb_mcp.tx_probe ORDER BY id") == [(1,), (2,)]
 
 
+def test_connection_store_rolls_back_failed_extensions_and_rejects_stale_updates(tmp_path):
+    catalog.init(str(tmp_path / "connection.duckdb"))
+    module_rows.initialize_open_catalog()
+    store = database_settings.connection_store
+    saved = create_database_connection(
+        "original", "db.example.test", 3306, "PASSWORD", ["orders"], default_schema="orders",
+    )
+    connection_id = saved["id"]
+
+    def fail_after_write(db, connection_id, fields, previous):
+        store.write_settings(db, connection_id, fields, previous)
+        raise RuntimeError("extension write failed")
+
+    failing_store = replace(store, write_settings=fail_after_write)
+    with pytest.raises(RuntimeError, match="extension write failed"):
+        failing_store.update(connection_id, {"name": "lost", "host": "other.test"}, expected=saved)
+    assert store.get(connection_id) == saved
+
+    updated = store.update(connection_id, {"name": "updated"}, expected=saved)
+    with pytest.raises(catalog.CatalogError, match="The connection changed") as conflict:
+        store.update(connection_id, {"host": "stale.test"}, expected=saved)
+    assert conflict.value.status_code == 409
+    assert store.get(connection_id) == updated
+
+
 def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
     catalog.init(str(tmp_path / "fresh.duckdb"))
     module_rows.initialize_open_catalog()
@@ -84,7 +112,7 @@ def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
         prod=True,
     )
     script = database_scripts.create([database["id"]], "SELECT 1", True, None)
-    nacos = nacos_settings.save_settings(
+    nacos = save_nacos_connection(
         "nacos_main", "https://nacos.example.test/console", "reader", "NACOS_PASSWORD",
         readonly=False, prod=False, namespaces={"public": "Public"},
     )
@@ -106,7 +134,7 @@ def test_fresh_catalog_saves_both_types_to_connections_and_proposals(tmp_path):
     assert catalog.get_connection_by_id(database["id"])["connection_type"] == "database"
     assert database["allowed_databases"] == ["a", "z"]
     assert database["default_schema"] == "a"
-    assert nacos_settings.get_saved_connection(nacos["id"]) == nacos
+    assert nacos_settings.connection_store.get(nacos["id"]) == nacos
     assert database_scripts.get(script["id"])["token_id"] is None
     assert nacos_proposals.get("prop-after")["state"] == "WAIT_FOR_APPROVAL"
 

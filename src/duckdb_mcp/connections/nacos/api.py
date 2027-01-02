@@ -1,19 +1,8 @@
 """Nacos operations registered with the shared browser workflows."""
 
 from .. import ApprovalAction, ConnectionOperationError
-from . import proposals, settings
+from . import proposals
 from .review import NacosApprovals, PublishOutcomeStorageError, outcome
-
-
-async def create_connection(body: settings.CreateNacosConnectionRequest) -> dict:
-    return await settings.save_connection(body)
-
-
-async def update_connection(connection_id: str, body: settings.UpdateNacosConnectionRequest) -> dict | None:
-    previous = settings.get_saved_connection(connection_id)
-    if previous is None:
-        return None
-    return await settings.save_connection(body, previous=previous)
 
 
 def approval_detail(proposal_id: str, *, approvals: NacosApprovals) -> dict | None:

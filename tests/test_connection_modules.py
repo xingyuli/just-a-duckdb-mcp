@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from duckdb_mcp import app, catalog
 from duckdb_mcp.api import create_api_router
 from duckdb_mcp.catalog import module_rows, proposals
+from duckdb_mcp.catalog.connections import ConnectionStore
 from duckdb_mcp.connections import ConnectionModule, DraftOperation
 from duckdb_mcp.tools import require_token
 from test_mcp_list_connections import _mcp_session, _rpc
@@ -32,37 +33,19 @@ def _register_fixture(deadline_changed):
     def recover_approvals(db):
         proposals.transition_waiting(db, connection_type, "EXPIRED", "RESTART")
 
-    def describe_resources(db, connection):
-        row = db.execute("SELECT id FROM duckdb_mcp.fixture_settings WHERE id = ?", [connection["id"]]).fetchone()
+    def read_settings(db, connection_id):
+        row = db.execute("SELECT id FROM duckdb_mcp.fixture_settings WHERE id = ?", [connection_id]).fetchone()
         return {"resource": row[0]} if row is not None else None
 
-    def browser_connection(db, connection):
-        return {**connection, **describe_resources(db, connection)}
-
-    async def create_connection(body):
-        def write(db):
-            connection_id = "fixture-id"
-            catalog.insert_connection(db, connection_id, connection_type, {
-                "name": body.name, "username": "", "password_env": None, "readonly": False, "prod": False,
-            })
+    def write_settings(db, connection_id, _fields, previous):
+        if previous is None:
             db.execute("INSERT INTO duckdb_mcp.fixture_settings VALUES (?)", [connection_id])
-            return browser_connection(db, catalog.get_connection_by_id(connection_id, db=db))
 
-        return catalog.transaction(write)
+    def delete_settings(db, connection_id):
+        db.execute("DELETE FROM duckdb_mcp.fixture_settings WHERE id = ?", [connection_id])
 
-    async def update_connection(connection_id, body):
-        def write(db):
-            catalog.update_connection(db, connection_id, {"name": body.name})
-            return browser_connection(db, catalog.get_connection_by_id(connection_id, db=db))
-
-        return catalog.transaction(write)
-
-    def delete_connection(connection_id):
-        def write(db):
-            db.execute("DELETE FROM duckdb_mcp.fixture_settings WHERE id = ?", [connection_id])
-            return catalog.delete_connection(db, connection_id, connection_type)
-
-        return catalog.transaction(write)
+    async def prepare_settings(body, _previous):
+        return {"name": body.name, "username": "", "password_env": None, "readonly": False, "prod": False}
 
     async def test_draft(body):
         return {"ok": True, "name": body.name}
@@ -102,19 +85,16 @@ def _register_fixture(deadline_changed):
             wake_waiter(proposal_id)
 
     return ConnectionModule(
-        connection_type=connection_type,
+        connection_store=ConnectionStore(connection_type, read_settings, write_settings, delete_settings),
         ensure_tables=ensure_tables,
         recover_approvals=recover_approvals,
         create_request=FixtureConnection,
         update_request=FixtureConnection,
-        create_connection=create_connection,
-        update_connection=update_connection,
-        delete_connection=delete_connection,
-        browser_connection=browser_connection,
+        prepare_settings=prepare_settings,
         summarize_approvals=lambda db, rows: [{**row, "kind": connection_type} for row in rows],
         approval_detail=detail,
         decide_approval=decide,
-        describe_resources=describe_resources,
+        describe_resources=lambda saved: {"resource": saved["resource"]},
         register_tools=register_tools,
         wake_completed=wake_completed,
         wake_waiter=wake_waiter,
