@@ -52,8 +52,11 @@ class NamespaceDiscoveryRequest(BaseModel):
     password_env: str
 
 
-class CreateNacosConnectionRequest(NamespaceDiscoveryRequest):
+class DraftNacosConnectionRequest(NamespaceDiscoveryRequest):
     connection_type: Literal["nacos"]
+
+
+class CreateNacosConnectionRequest(DraftNacosConnectionRequest):
     name: str
     namespace_ids: list[str]
     readonly: bool = False
@@ -86,7 +89,7 @@ def _settings(endpoint: str, username: str, password_env: str) -> dict[str, str]
 
 
 async def discover_namespaces(request: NamespaceDiscoveryRequest) -> list[dict]:
-    namespaces = await client.list_namespaces(**_settings(**request.model_dump()))
+    namespaces = await client.list_namespaces(**_settings(request.endpoint, request.username, request.password_env))
     return [
         {"namespace_id": namespace_id, "namespace_name": namespace_name}
         for namespace_id, namespace_name in namespaces.items()
@@ -94,7 +97,7 @@ async def discover_namespaces(request: NamespaceDiscoveryRequest) -> list[dict]:
 
 
 async def test_connection(request: NamespaceDiscoveryRequest) -> dict:
-    return await client.test_console(**_settings(**request.model_dump()))
+    return await client.test_console(**_settings(request.endpoint, request.username, request.password_env))
 
 
 def _read_settings(db, connection_id: str) -> dict | None:

@@ -333,7 +333,8 @@ class TestExecuteApprove:
             with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
                 mock_run.return_value = {"rows": [[42]], "truncated": False}
                 resp = client.post(
-                    f"/api/scripts/{script_id}/approve",
+                    f"/api/approvals/{script_id}/decision",
+                    json={"action": "approve"},
                     cookies={"duckdb_mcp_session": cookie},
                 )
             assert resp.status_code == 200, resp.text
@@ -396,7 +397,8 @@ class TestExecuteApprove:
             with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
                 mock_run.return_value = {}
                 resp = client.post(
-                    f"/api/scripts/{script_id}/approve",
+                    f"/api/approvals/{script_id}/decision",
+                    json={"action": "approve"},
                     cookies={"duckdb_mcp_session": cookie},
                 )
             assert resp.status_code == 200
@@ -453,7 +455,8 @@ class TestExecuteApprove:
             with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
                 mock_run.return_value = {"rows": [[7]], "truncated": False}
                 resp = client.post(
-                    f"/api/scripts/{script_id}/approve",
+                    f"/api/approvals/{script_id}/decision",
+                    json={"action": "approve"},
                     cookies={"duckdb_mcp_session": cookie},
                 )
             assert resp.status_code == 200
@@ -500,7 +503,7 @@ class TestExecuteApprove:
             time.sleep(0.3)
 
             list_resp = client.get(
-                "/api/scripts",
+                "/api/approvals",
                 cookies={"duckdb_mcp_session": cookie},
             )
             assert list_resp.status_code == 200
@@ -511,7 +514,8 @@ class TestExecuteApprove:
             # Clean up: approve the script to unblock the thread.
             script_id = scripts[0]["id"]
             client.post(
-                f"/api/scripts/{script_id}/approve",
+                f"/api/approvals/{script_id}/decision",
+                json={"action": "approve"},
                 cookies={"duckdb_mcp_session": cookie},
             )
             t.join(timeout=5)
@@ -563,8 +567,8 @@ class TestExecuteReject:
             script_id = scripts[0]["id"]
 
             resp = client.post(
-                f"/api/scripts/{script_id}/reject",
-                json={"reason": "Too risky"},
+                f"/api/approvals/{script_id}/decision",
+                json={"action": "reject", "reason": "Too risky"},
                 cookies={"duckdb_mcp_session": cookie},
             )
             assert resp.status_code == 200
@@ -632,7 +636,8 @@ class TestExecuteIgnore:
             script_id = scripts[0]["id"]
 
             resp = client.post(
-                f"/api/scripts/{script_id}/ignore",
+                f"/api/approvals/{script_id}/decision",
+                json={"action": "ignore"},
                 cookies={"duckdb_mcp_session": cookie},
             )
             assert resp.status_code == 200
@@ -687,14 +692,16 @@ class TestExecuteIgnore:
 
             # Approve first.
             client.post(
-                f"/api/scripts/{script_id}/approve",
+                f"/api/approvals/{script_id}/decision",
+                json={"action": "approve"},
                 cookies={"duckdb_mcp_session": cookie},
             )
             t.join(timeout=5)
 
             # Now ignore should fail — the event is no longer in the registry.
             resp = client.post(
-                f"/api/scripts/{script_id}/ignore",
+                f"/api/approvals/{script_id}/decision",
+                json={"action": "ignore"},
                 cookies={"duckdb_mcp_session": cookie},
             )
             assert resp.status_code == 409
@@ -752,7 +759,8 @@ class TestExecuteFail:
 
             # Try to approve — should fail.
             resp = client.post(
-                f"/api/scripts/{script_id}/approve",
+                f"/api/approvals/{script_id}/decision",
+                json={"action": "approve"},
                 cookies={"duckdb_mcp_session": cookie},
             )
             assert resp.status_code == 200
@@ -806,7 +814,8 @@ class TestExecuteFail:
             script_id = scripts[0]["id"]
 
             resp = client.post(
-                f"/api/scripts/{script_id}/approve",
+                f"/api/approvals/{script_id}/decision",
+                json={"action": "approve"},
                 cookies={"duckdb_mcp_session": cookie},
             )
             assert resp.status_code == 200
@@ -880,7 +889,8 @@ class TestConcurrentQueryAndExecute:
             with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
                 mock_run.return_value = {}
                 client.post(
-                    f"/api/scripts/{script_id}/approve",
+                    f"/api/approvals/{script_id}/decision",
+                    json={"action": "approve"},
                     cookies={"duckdb_mcp_session": cookie},
                 )
 
@@ -898,47 +908,47 @@ class TestScriptsAuth:
     """All scripts routes reject requests without the login cookie."""
 
     def test_list_scripts_rejects_unauth(self):
-        """GET /api/scripts without a cookie returns 401."""
+        """GET /api/approvals without a cookie returns 401."""
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             app = _build_app(pw, catalog_path=db_path)
             client = TestClient(app)
 
-            resp = client.get("/api/scripts")
+            resp = client.get("/api/approvals")
             assert resp.status_code == 401
 
     def test_approve_rejects_unauth(self):
-        """POST /api/scripts/{id}/approve without a cookie returns 401."""
+        """POST /api/approvals/{id}/decision without a cookie returns 401."""
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             app = _build_app(pw, catalog_path=db_path)
             client = TestClient(app)
 
-            resp = client.post("/api/scripts/some-id/approve")
+            resp = client.post("/api/approvals/some-id/decision", json={"action": "approve"})
             assert resp.status_code == 401
 
     def test_reject_rejects_unauth(self):
-        """POST /api/scripts/{id}/reject without a cookie returns 401."""
+        """POST /api/approvals/{id}/decision without a cookie returns 401."""
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             app = _build_app(pw, catalog_path=db_path)
             client = TestClient(app)
 
-            resp = client.post("/api/scripts/some-id/reject")
+            resp = client.post("/api/approvals/some-id/decision", json={"action": "reject"})
             assert resp.status_code == 401
 
     def test_ignore_rejects_unauth(self):
-        """POST /api/scripts/{id}/ignore without a cookie returns 401."""
+        """POST /api/approvals/{id}/decision without a cookie returns 401."""
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
             app = _build_app(pw, catalog_path=db_path)
             client = TestClient(app)
 
-            resp = client.post("/api/scripts/some-id/ignore")
+            resp = client.post("/api/approvals/some-id/decision", json={"action": "ignore"})
             assert resp.status_code == 401
 
 
@@ -1032,10 +1042,10 @@ class TestRunExecute:
 
 
 class TestScriptsList:
-    """GET /api/scripts returns all scripts."""
+    """GET /api/approvals returns all scripts."""
 
     def test_list_scripts_returns_scripts(self):
-        """GET /api/scripts returns scripts ordered by created_at DESC."""
+        """GET /api/approvals returns scripts ordered by created_at DESC."""
         pw = secrets.token_urlsafe(16)
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "test.duckdb")
@@ -1053,7 +1063,7 @@ class TestScriptsList:
             cookie = _login(client, pw)
 
             resp = client.get(
-                "/api/scripts",
+                "/api/approvals",
                 cookies={"duckdb_mcp_session": cookie},
             )
             assert resp.status_code == 200

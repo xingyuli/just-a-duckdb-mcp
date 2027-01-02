@@ -5,14 +5,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Literal
 
-from fastapi import Request
 from fastapi.testclient import TestClient
 from mcp.server.mcpserver import Context
 from pydantic import BaseModel
 
 from duckdb_mcp import app, catalog
+from duckdb_mcp.api import create_api_router
 from duckdb_mcp.catalog import module_rows, proposals
-from duckdb_mcp.connections import ConnectionModule
+from duckdb_mcp.connections import ConnectionModule, DraftOperation
 from duckdb_mcp.tools import require_token
 from test_mcp_list_connections import _mcp_session, _rpc
 
@@ -64,11 +64,19 @@ def _register_fixture(deadline_changed):
 
         return catalog.transaction(write)
 
-    def register_routes(router, check_cookie):
-        @router.get("/approvals/fixture/{proposal_id}")
-        async def detail(proposal_id: str, request: Request):
-            check_cookie(request)
-            return catalog.transaction(lambda db: proposals.get(db, proposal_id, connection_type))
+    async def test_draft(body):
+        return {"ok": True, "name": body.name}
+
+    def detail(proposal_id):
+        return catalog.transaction(lambda db: proposals.get(db, proposal_id, connection_type))
+
+    async def decide(proposal_id, action, reason):
+        assert action == "reject"
+        [updated] = catalog.transaction(lambda db: proposals.transition_waiting(
+            db, connection_type, "REJECTED", reason, proposal_ids=[proposal_id],
+        ))
+        wake_waiter(proposal_id)
+        return {"state": updated["state"], "reason": updated["reason"]}
 
     def register_tools(server):
         @server.tool(structured_output=True)
@@ -104,11 +112,13 @@ def _register_fixture(deadline_changed):
         delete_connection=delete_connection,
         browser_connection=browser_connection,
         summarize_approvals=lambda db, rows: [{**row, "kind": connection_type} for row in rows],
-        register_routes=register_routes,
+        approval_detail=detail,
+        decide_approval=decide,
         describe_resources=describe_resources,
         register_tools=register_tools,
         wake_completed=wake_completed,
         wake_waiter=wake_waiter,
+        test_draft=DraftOperation(FixtureConnection, test_draft),
     )
 
 
@@ -123,16 +133,26 @@ def test_third_registration_works_on_an_already_upgraded_catalog(tmp_path, monke
     monkeypatch.setenv("UI_PASSWORD", "fixture")
     monkeypatch.setattr("uvicorn.run", lambda application, **_: applications.append(application))
     built_in_modules = app.built_in_modules
+    built_ins = built_in_modules(None)
+    base_routes = create_api_router("fixture", set(), modules=built_ins).routes
+    extended_routes = create_api_router("fixture", set(), modules=(*built_ins, _register_fixture(None))).routes
+    assert [(route.path, route.methods) for route in extended_routes] == [
+        (route.path, route.methods) for route in base_routes
+    ]
     monkeypatch.setattr(app, "built_in_modules", lambda notify: (*built_in_modules(notify), _register_fixture(notify)))
     app.main(["--catalog", catalog_path, "--theme", "pebble", "--profile", "debug"])
     token = catalog.create_token("fixture-live")
 
     with TestClient(applications[0], base_url="http://127.0.0.1:8000") as web:
         web.post("/api/login", json={"password": "fixture"}).raise_for_status()
-        old = web.get("/api/approvals/fixture/fixture-restart").raise_for_status().json()
+        old = web.get("/api/approvals/fixture-restart").raise_for_status().json()
         assert (old["state"], old["reason"]) == ("EXPIRED", "RESTART")
 
         payload = {"connection_type": "fixture", "name": "before"}
+        assert web.post("/api/connections/test", json=payload).raise_for_status().json() == {
+            "ok": True, "name": "before",
+        }
+        assert web.post("/api/connections/resources", json=payload).status_code == 400
         connection = web.post("/api/connections", json=payload).raise_for_status().json()
         url = f"/api/connections/{connection['id']}"
         edited = web.patch(url, json={**payload, "name": "after"}).raise_for_status().json()
@@ -143,6 +163,21 @@ def test_third_registration_works_on_an_already_upgraded_catalog(tmp_path, monke
         discovered = _rpc(web, headers, 2, "tools/call", {"name": "list_connections", "arguments": {}})
         resource = discovered["structuredContent"]["result"][0]
         assert (resource["connection_type"], resource["resource"]) == ("fixture", connection["id"])
+
+        known_routes = {route["path"] for route in web.get("/api/routes").raise_for_status().json()}
+        assert {
+            "/api/connections/test", "/api/connections/resources", "/api/approvals/{proposal_id}/decision",
+        } <= known_routes
+        assert known_routes.isdisjoint({
+            "/api/scripts", "/api/connections/nacos/test", "/api/connections/nacos/namespaces",
+            "/api/approvals/nacos/{proposal_id}", "/api/approvals/fixture/{proposal_id}",
+        })
+        assert web.get("/api/scripts").status_code == 404
+        assert web.get("/api/approvals/nacos/fixture-restart").status_code == 404
+        catalog.transaction(lambda db: proposals.create(db, "fixture-decision", "fixture", token["id"], False, 900))
+        decision = web.post("/api/approvals/fixture-decision/decision", json={"action": "reject", "reason": "test"})
+        assert decision.raise_for_status().json() == {"state": "REJECTED", "reason": "test"}
+        assert web.get("/api/approvals/fixture-decision").raise_for_status().json()["state"] == "REJECTED"
 
         with ThreadPoolExecutor(max_workers=1) as calls:
             waiting = calls.submit(_rpc, web, headers, 3, "tools/call", {"name": "fixture_propose", "arguments": {}})

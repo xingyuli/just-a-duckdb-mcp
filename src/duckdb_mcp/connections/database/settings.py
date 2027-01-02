@@ -141,16 +141,20 @@ def _read_settings(db, connection_id: str) -> dict | None:
     }
 
 
-def browser_connection(db, connection: dict) -> dict | None:
+def _with_settings(db, connection: dict) -> dict | None:
     settings = _read_settings(db, connection["id"])
     return {**connection, **settings} if settings is not None else None
+
+
+def browser_connection(db, connection: dict) -> dict | None:
+    return _with_settings(db, connection)
 
 
 def _read_saved(db, connection_id: str) -> dict | None:
     connection = catalog.get_connection_by_id(connection_id, db=db)
     if connection is None or connection["connection_type"] != "database":
         return None
-    return browser_connection(db, connection)
+    return _with_settings(db, connection)
 
 
 def get_saved_connection(connection_id: str) -> dict | None:

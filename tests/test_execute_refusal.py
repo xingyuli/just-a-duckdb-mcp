@@ -481,7 +481,8 @@ class TestNotAllReadOnlySucceeds:
             with patch("duckdb_mcp.connections.database.sql.run_execute") as mock_run:
                 mock_run.return_value = {}
                 resp = client.post(
-                    f"/api/scripts/{script_id}/approve",
+                    f"/api/approvals/{script_id}/decision",
+                    json={"action": "approve"},
                     cookies={"duckdb_mcp_session": cookie},
                 )
             assert resp.status_code == 200

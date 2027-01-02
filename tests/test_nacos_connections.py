@@ -148,30 +148,31 @@ def test_nacos_connection_settings_and_exact_read(tmp_path, monkeypatch, console
             "mysql_connection", "mysql.example.test", 3306, "DB_PASSWORD",
             ["analytics"], username="mysql-reader", default_schema="analytics",
         )
-        namespaces_url = "/api/connections/nacos/namespaces"
-        test_url = "/api/connections/nacos/test"
+        namespaces_url = "/api/connections/resources"
+        test_url = "/api/connections/test"
+        draft = {"connection_type": "nacos", **_SETTINGS}
         with TestClient(application, base_url="http://127.0.0.1:8000") as web:
-            assert web.post(namespaces_url, json=_SETTINGS).status_code == 401
-            assert web.post(test_url, json=_SETTINGS).status_code == 401
+            assert web.post(namespaces_url, json=draft).status_code == 401
+            assert web.post(test_url, json=draft).status_code == 401
             web.post("/api/login", json={"password": "fixture"}).raise_for_status()
-            assert web.post(test_url, json=_SETTINGS).raise_for_status().json() == {
+            assert web.post(test_url, json=draft).raise_for_status().json() == {
                 "ok": True, "publish_available": True, "message": "Nacos account verified. Merged mode confirmed.",
             }
             legacy_state = console.legacy_state
             console.legacy_state = httpx.Response(404)
-            unverified = web.post(test_url, json=_SETTINGS).raise_for_status().json()
+            unverified = web.post(test_url, json=draft).raise_for_status().json()
             assert unverified["ok"] and not unverified["publish_available"]
             assert "Could not confirm merged mode" in unverified["message"]
             console.legacy_state = legacy_state
             console.login_error = httpx.Response(403, text=_PASSWORD)
-            failed_login = web.post(test_url, json=_SETTINGS)
+            failed_login = web.post(test_url, json=draft)
             assert failed_login.status_code == 502
             assert "rejected the credentials" in failed_login.json()["detail"]
             assert _PASSWORD not in failed_login.text
             console.login_error = None
             assert len(catalog.list_connections()) == 1
             assert not console.publishes
-            choices = web.post(namespaces_url, json=_SETTINGS).raise_for_status().json()
+            choices = web.post(namespaces_url, json=draft).raise_for_status().json()
             assert choices == [
                 {"namespace_id": namespace_id, "namespace_name": name}
                 for namespace_id, name in console.namespaces.items()
@@ -231,7 +232,7 @@ def test_nacos_connection_settings_and_exact_read(tmp_path, monkeypatch, console
 
             console.namespaces["public"] = "Public renamed"
             del console.namespaces[_DEV_ID]
-            choices = web.post(namespaces_url, json=_SETTINGS).raise_for_status().json()
+            choices = web.post(namespaces_url, json=draft).raise_for_status().json()
             assert [row["namespace_id"] for row in choices] == ["public", "other"]
             refreshed = web.patch(f"/api/connections/{saved['id']}", json={
                 "connection_type": "nacos", "namespace_ids": [_DEV_ID, "public"],

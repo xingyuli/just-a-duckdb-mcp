@@ -44,6 +44,9 @@ interface NacosProposal extends ApprovalBase {
 
 type Approval = Script | NacosProposal;
 type ApprovalAction = "approve" | "reject" | "ignore";
+type ApprovalDetail = (Script | (NacosProposal & { diff?: string[]; publish_available?: boolean })) & {
+  available_actions: ApprovalAction[];
+};
 
 interface ActionResult {
   state: string;
@@ -60,8 +63,10 @@ const loading = ref(false);
 const reviewOpen = ref(false);
 const selectedId = ref<string | null>(null);
 const selected = computed(() => approvals.value.find((row) => row.id === selectedId.value));
-const selectedScript = computed(() => selected.value?.kind === "database" ? selected.value : null);
 const selectedNacos = computed(() => selected.value?.kind === "nacos" ? selected.value : null);
+const detail = ref<ApprovalDetail | null>(null);
+const selectedScript = computed(() => detail.value?.kind === "database" ? detail.value : null);
+const availableActions = computed(() => detail.value?.available_actions ?? []);
 const waitingForApproval = computed(() => selected.value?.state === "WAIT_FOR_APPROVAL");
 const pendingAction = ref<ApprovalAction | null>(null);
 const actionError = ref("");
@@ -71,6 +76,7 @@ const rejectInput = ref<HTMLTextAreaElement | null>(null);
 const closeButton = ref<HTMLButtonElement | null>(null);
 const diff = ref<string[] | null>(null);
 const diffError = ref("");
+const detailError = ref("");
 const publishAvailable = ref<boolean | null>(null);
 const showWhitespace = ref(false);
 let refreshTimer: number | undefined;
@@ -107,31 +113,33 @@ onMounted(() => {
 });
 onUnmounted(() => window.clearInterval(refreshTimer));
 
-watch([reviewOpen, () => selectedNacos.value?.id, waitingForApproval], async ([open, id, waiting], _, onCleanup) => {
+watch([reviewOpen, selectedId, () => selected.value?.state], async ([open, id, state], _, onCleanup) => {
+  detail.value = null;
+  detailError.value = "";
   diff.value = null;
   diffError.value = "";
   publishAvailable.value = null;
-  if (!open || !id || !waiting) return;
+  if (!open || !id || !state) return;
   const request = new AbortController();
   onCleanup(() => request.abort());
   try {
-    const resp = await fetch(`/api/approvals/nacos/${id}`, { signal: request.signal });
+    const resp = await fetch(`/api/approvals/${id}`, { signal: request.signal });
     if (resp.status === 401) {
       router.push("/login");
       return;
     }
-    if (!resp.ok) throw new Error("Content diff unavailable");
-    const proposal = await resp.json();
+    if (!resp.ok) throw new Error("Approval details unavailable");
+    const proposal: ApprovalDetail = await resp.json();
     if (request.signal.aborted) return;
-    if (proposal.state === "WAIT_FOR_APPROVAL") {
+    detail.value = proposal;
+    if (proposal.kind === "nacos" && proposal.state === "WAIT_FOR_APPROVAL") {
       diff.value = proposal.diff ?? null;
       publishAvailable.value = proposal.publish_available === true;
       if (diff.value === null) diffError.value = "The content diff is unavailable.";
-    } else {
-      await loadApprovals();
     }
+    if (proposal.state !== state) await loadApprovals();
   } catch {
-    if (!request.signal.aborted) diffError.value = "Couldn't load the content diff. Reopen the review to try again.";
+    if (!request.signal.aborted) detailError.value = "Couldn't load the approval details. Reopen the review to try again.";
   }
 });
 
@@ -160,7 +168,7 @@ async function cancelReject() {
 
 async function handleAction(action: ApprovalAction) {
   const approval = selected.value;
-  if (!approval || !waitingForApproval.value || pendingAction.value) return;
+  if (!approval || !waitingForApproval.value || pendingAction.value || !availableActions.value.includes(action)) return;
 
   const reason = rejectReason.value.trim();
   const rejectScript = approval.kind === "database" && action === "reject";
@@ -169,13 +177,10 @@ async function handleAction(action: ApprovalAction) {
   pendingAction.value = action;
   actionError.value = "";
   try {
-    const path = approval.kind === "nacos" ? "/api/approvals/nacos" : "/api/scripts";
-    const resp = await fetch(`${path}/${approval.id}/${action}`, {
+    const resp = await fetch(`/api/approvals/${approval.id}/decision`, {
       method: "POST",
-      ...(rejectScript && {
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reason }),
-      }),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, ...(rejectScript && { reason }) }),
     });
     if (resp.status === 401) {
       router.push("/login");
@@ -407,7 +412,9 @@ const columns: DataTableColumns<Approval> = [
               {{ actionError }}
             </NAlert>
             <div class="review-body" tabindex="0" role="region" aria-label="Approval details">
-              <template v-if="selectedNacos">
+              <NAlert v-if="detailError" type="error" role="alert">{{ detailError }}</NAlert>
+              <p v-else-if="!detail" role="status">Loading approval details…</p>
+              <template v-else-if="selectedNacos">
                 <dl class="nacos-target">
                   <div><dt>Proposal ID</dt><dd><code>{{ selectedNacos.id }}</code></dd></div>
                   <div>
@@ -490,17 +497,17 @@ const columns: DataTableColumns<Approval> = [
             <footer v-if="waitingForApproval" class="review-footer">
               <template v-if="selectedNacos">
                 <div class="review-alternatives">
-                  <NButton :loading="pendingAction === 'reject'" :disabled="!!pendingAction" @click="handleAction('reject')">
+                  <NButton :loading="pendingAction === 'reject'" :disabled="!!pendingAction || !availableActions.includes('reject')" @click="handleAction('reject')">
                     Reject
                   </NButton>
-                  <NButton quaternary :loading="pendingAction === 'ignore'" :disabled="!!pendingAction" @click="handleAction('ignore')">
+                  <NButton quaternary :loading="pendingAction === 'ignore'" :disabled="!!pendingAction || !availableActions.includes('ignore')" @click="handleAction('ignore')">
                     Ignore
                   </NButton>
                 </div>
                 <NButton
                   type="primary"
                   :loading="pendingAction === 'approve'"
-                  :disabled="!!pendingAction || !publishAvailable || diff === null"
+                  :disabled="!!pendingAction || !availableActions.includes('approve') || diff === null"
                   @click="handleAction('approve')"
                 >
                   Approve and publish
@@ -511,7 +518,7 @@ const columns: DataTableColumns<Approval> = [
                 <NButton
                   type="error"
                   :loading="pendingAction === 'reject'"
-                  :disabled="!rejectReason.trim() || !!pendingAction"
+                  :disabled="!rejectReason.trim() || !!pendingAction || !availableActions.includes('reject')"
                   @click="handleAction('reject')"
                 >
                   Reject script
@@ -519,11 +526,11 @@ const columns: DataTableColumns<Approval> = [
               </template>
               <template v-else>
                 <div class="review-alternatives">
-                  <NButton :disabled="!!pendingAction" @click="openRejectForm">Reject…</NButton>
+                  <NButton :disabled="!!pendingAction || !availableActions.includes('reject')" @click="openRejectForm">Reject…</NButton>
                   <NButton
                     quaternary
                     :loading="pendingAction === 'ignore'"
-                    :disabled="!!pendingAction"
+                    :disabled="!!pendingAction || !availableActions.includes('ignore')"
                     @click="handleAction('ignore')"
                   >
                     Ignore
@@ -532,7 +539,7 @@ const columns: DataTableColumns<Approval> = [
                 <NButton
                   type="primary"
                   :loading="pendingAction === 'approve'"
-                  :disabled="!!pendingAction"
+                  :disabled="!!pendingAction || !availableActions.includes('approve')"
                   @click="handleAction('approve')"
                 >
                   Approve and run

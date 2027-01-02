@@ -409,10 +409,10 @@ async function discoverNamespaces({ endpoint, username, password_env }: {
   username: string;
   password_env: string;
 }): Promise<NacosNamespace[] | null> {
-  const resp = await fetch("/api/connections/nacos/namespaces", {
+  const resp = await fetch("/api/connections/resources", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ endpoint, username, password_env }),
+    body: JSON.stringify({ connection_type: "nacos", endpoint, username, password_env }),
   });
   if (resp.status === 401) {
     goToLogin();
@@ -451,7 +451,8 @@ async function handleTest() {
   if (isNacos.value) {
     pendingRequest.value = "test";
     try {
-      await testNacosConnection({
+      await testConnection({
+        connection_type: "nacos",
         endpoint: form.value.endpoint,
         username: form.value.username,
         password_env: form.value.passwordEnv,
@@ -483,7 +484,7 @@ async function handleTest() {
       payload.port = form.value.port;
     }
 
-    await testDatabaseConnection(payload);
+    await testConnection({ ...payload, connection_type: "database" });
   } finally {
     pendingRequest.value = null;
   }
@@ -700,32 +701,7 @@ async function handleDelete(conn: Connection) {
   }
 }
 
-async function testNacosConnection(settings: Pick<NacosConnection, "endpoint" | "username" | "password_env">) {
-  const { endpoint, username, password_env } = settings;
-  try {
-    const resp = await fetch("/api/connections/nacos/test", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ endpoint, username, password_env }),
-    });
-    if (resp.status === 401) {
-      goToLogin();
-      return;
-    }
-    const body = await resp.json();
-    if (!resp.ok) {
-      message.error(errorDetail(body, "Nacos connection failed"));
-    } else if (body.publish_available) {
-      message.success(body.message);
-    } else {
-      message.warning(body.message);
-    }
-  } catch {
-    message.error("Test failed — is the server running?");
-  }
-}
-
-async function testDatabaseConnection(payload: Record<string, unknown>) {
+async function testConnection(payload: Record<string, unknown>) {
   try {
     const resp = await fetch("/api/connections/test", {
       method: "POST",
@@ -738,10 +714,12 @@ async function testDatabaseConnection(payload: Record<string, unknown>) {
       return;
     }
     const body = await resp.json();
-    if (resp.ok) {
-      message.success("Connection successful");
-    } else {
+    if (!resp.ok) {
       message.error(errorDetail(body, "Connection failed"));
+    } else if (body.publish_available === false) {
+      message.warning(body.message);
+    } else {
+      message.success(body.message ?? "Connection successful");
     }
   } catch {
     message.error("Test failed — is the server running?");
@@ -753,9 +731,11 @@ async function handleTestForRow(conn: Connection) {
   pendingRequest.value = "row-test";
   try {
     if (conn.connection_type === "nacos") {
-      await testNacosConnection(conn);
+      const { connection_type, endpoint, username, password_env } = conn;
+      await testConnection({ connection_type, endpoint, username, password_env });
     } else {
       const payload: Record<string, unknown> = {
+        connection_type: conn.connection_type,
         name: conn.name,
         host: conn.host,
         username: conn.username,
@@ -768,7 +748,7 @@ async function handleTestForRow(conn: Connection) {
       if (conn.port !== null) {
         payload.port = conn.port;
       }
-      await testDatabaseConnection(payload);
+      await testConnection(payload);
     }
   } finally {
     pendingRequest.value = null;

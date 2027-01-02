@@ -7,7 +7,7 @@ import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -140,9 +140,11 @@ def main(argv: list[str] | None = None) -> None:
                 return HTMLResponse(status_code=404, content="Not found")
             return FileResponse(index_html)
 
-        # Catch-all SPA fallback: serve index.html for every unmatched GET.
+        # The SPA handles browser pages. Unregistered API URLs return a JSON 404.
         @app.get("/{full_path:path}")
-        async def spa_fallback(full_path: str, request: Request):
+        async def spa_fallback(full_path: str):
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not found")
             if not index_html.is_file():
                 return HTMLResponse(status_code=404, content="Not found")
             return FileResponse(index_html)

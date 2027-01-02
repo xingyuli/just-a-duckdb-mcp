@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from functools import partial
 
-from .. import ConnectionModule
+from .. import ConnectionModule, DraftOperation
 from . import api, scripts, settings
 from .review import DatabaseApprovals
 
@@ -35,9 +35,11 @@ def register(
         delete_connection=settings.delete_connection,
         browser_connection=settings.browser_connection,
         summarize_approvals=scripts.summaries,
-        register_routes=partial(api.register_routes, approvals=approvals),
+        approval_detail=partial(api.approval_detail, approvals=approvals),
+        decide_approval=partial(api.decide_approval, approvals=approvals),
         describe_resources=settings.describe_resources,
         register_tools=register_tools,
         wake_completed=approvals.wake_completed,
         wake_waiter=approvals.wake_waiter,
+        test_draft=DraftOperation(settings.CreateConnectionRequest, api.test_connection),
     )

@@ -1,11 +1,8 @@
-"""Browser handlers for database connection settings and script review."""
-
-from collections.abc import Callable
-
-from fastapi import APIRouter, HTTPException, Request
+"""Database operations registered with the shared browser workflows."""
 
 from duckdb_mcp import catalog
 
+from .. import ApprovalAction, ConnectionOperationError
 from . import scripts, settings, sql
 from .review import DatabaseApprovals
 
@@ -16,7 +13,7 @@ async def create_connection(body: settings.CreateConnectionRequest) -> dict:
     except catalog.CatalogError:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise ConnectionOperationError(str(exc)) from exc
 
 
 async def update_connection(connection_id: str, body: settings.UpdateConnectionRequest) -> dict | None:
@@ -29,58 +26,44 @@ async def update_connection(connection_id: str, body: settings.UpdateConnectionR
     except catalog.CatalogError:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise ConnectionOperationError(str(exc)) from exc
 
 
-def register_routes(
-    router: APIRouter, check_cookie: Callable[[Request], None], approvals: DatabaseApprovals,
-) -> None:
-    @router.post("/connections/test")
-    async def test_connection(body: settings.CreateConnectionRequest, request: Request):
-        """Test a database connection without saving it."""
-        check_cookie(request)
-        try:
-            sql.test_connection(settings.create_settings(body))
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"ok": True}
+async def test_connection(body: settings.CreateConnectionRequest) -> dict:
+    try:
+        sql.test_connection(settings.create_settings(body))
+    except Exception as exc:
+        raise ConnectionOperationError(str(exc)) from exc
+    return {"ok": True}
 
-    def decision(result: dict | None, changed: bool) -> dict:
-        if result is None:
-            raise HTTPException(status_code=404, detail="Script not found")
-        if not changed:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Script is in state {result['state']}, not WAIT_FOR_APPROVAL",
-            )
-        return result
 
-    @router.get("/scripts")
-    async def list_scripts(request: Request):
-        """List all scripts ordered by created_at DESC."""
-        check_cookie(request)
-        return scripts.list_all()
+def approval_detail(proposal_id: str, *, approvals: DatabaseApprovals) -> dict | None:
+    script = scripts.get(proposal_id)
+    if script is None:
+        return None
 
-    @router.post("/scripts/{script_id}/approve")
-    async def approve_script(script_id: str, request: Request):
-        """Approve a waiting script and run its SQL against live connections."""
-        check_cookie(request)
-        return decision(*approvals.approve(script_id))
+    actions = []
+    if script["state"] == "WAIT_FOR_APPROVAL":
+        actions.extend(("approve", "reject"))
+        if approvals.has_waiter(proposal_id):
+            actions.append("ignore")
+    return {**script, "available_actions": actions}
 
-    @router.post("/scripts/{script_id}/reject")
-    async def reject_script(script_id: str, request: Request):
-        """Reject a waiting script with a reason."""
-        check_cookie(request)
-        body = await request.json()
-        return decision(*approvals.decline(script_id, "REJECTED", body.get("reason", "")))
 
-    @router.post("/scripts/{script_id}/ignore")
-    async def ignore_script(script_id: str, request: Request):
-        """Ignore a waiting script while its submitting call is open."""
-        check_cookie(request)
-        if not approvals.has_waiter(script_id):
-            raise HTTPException(
-                status_code=409,
-                detail="Script is no longer waiting (event not found in registry)",
-            )
-        return decision(*approvals.decline(script_id, "IGNORED"))
+async def decide_approval(
+    proposal_id: str, action: ApprovalAction, reason: str | None, *, approvals: DatabaseApprovals,
+) -> dict:
+    if action == "approve":
+        result, changed = approvals.approve(proposal_id)
+    elif action == "reject":
+        result, changed = approvals.decline(proposal_id, "REJECTED", reason or "")
+    else:
+        if not approvals.has_waiter(proposal_id):
+            raise ConnectionOperationError("Script is no longer waiting (event not found in registry)", 409)
+        result, changed = approvals.decline(proposal_id, "IGNORED")
+
+    if result is None:
+        raise ConnectionOperationError("Script not found", 404)
+    if not changed:
+        raise ConnectionOperationError(f"Script is in state {result['state']}, not WAIT_FOR_APPROVAL", 409)
+    return result

@@ -338,7 +338,8 @@ class TestLateApproveRejected:
             cookie = _login(client, pw)
 
             resp = client.post(
-                f"/api/scripts/{script_id}/approve",
+                f"/api/approvals/{script_id}/decision",
+                json={"action": "approve"},
                 cookies={"duckdb_mcp_session": cookie},
             )
             assert resp.status_code == 409
@@ -457,10 +458,10 @@ async def test_past_deadline_takes_precedence_while_mcp_waits(tmp_path, action):
         "UPDATE duckdb_mcp.proposals SET deadline_at = now() - INTERVAL 1 MICROSECOND WHERE id = ?",
         [script["id"]],
     )
-    url = f"/api/scripts/{script['id']}/{action}"
+    url = f"/api/approvals/{script['id']}/decision"
     if action == "revoke":
         url = "/api/tokens/test-token-g/revoke"
-    response = client.post(url, json={"reason": "review decision"})
+    response = client.post(url, json={"action": action, "reason": "review decision"})
     response.raise_for_status()
     if action != "revoke":
         assert response.json() == {"state": "EXPIRED", "reason": "DEADLINE"}
@@ -522,12 +523,12 @@ async def test_claim_prevents_duplicate_execution_and_releases_waiter(tmp_path, 
     ))
     await asyncio.sleep(0)
     [script] = client.get("/api/approvals").raise_for_status().json()
-    url = f"/api/scripts/{script['id']}"
-    approval = asyncio.create_task(asyncio.to_thread(client.post, f"{url}/approve"))
+    url = f"/api/approvals/{script['id']}/decision"
+    approval = asyncio.create_task(asyncio.to_thread(client.post, url, json={"action": "approve"}))
     try:
         assert await asyncio.to_thread(started.wait, 3)
-        assert client.post(f"{url}/approve").status_code == 409
-        assert client.post(f"{url}/reject", json={"reason": "concurrent"}).status_code == 409
+        assert client.post(url, json={"action": "approve"}).status_code == 409
+        assert client.post(url, json={"action": "reject", "reason": "concurrent"}).status_code == 409
         client.post("/api/tokens/test-token-g/revoke").raise_for_status()
         assert not waiting.done()
     finally:
@@ -536,7 +537,7 @@ async def test_claim_prevents_duplicate_execution_and_releases_waiter(tmp_path, 
     response = await asyncio.wait_for(approval, timeout=3)
     if write_fails:
         assert response.json() == {"state": "FAILED", "error": "Could not save the script outcome. The SQL may have run."}
-        assert client.post(f"{url}/approve").status_code == 409
+        assert client.post(url, json={"action": "approve"}).status_code == 409
         assert database_scripts.get(script["id"])["state"] == "EXECUTING"
     else:
         assert response.json() == {"state": "APPROVED", "rows": [[1]], "truncated": False}

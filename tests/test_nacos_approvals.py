@@ -45,9 +45,9 @@ def service(tmp_path, monkeypatch, console):
     token = catalog.create_token("nacos-review")
     with TestClient(application[0], base_url="http://127.0.0.1:8000") as web:
         assert web.get(_QUEUE).status_code == 401
-        assert web.get(f"{_QUEUE}/nacos/anything").status_code == 401
+        assert web.get(f"{_QUEUE}/anything").status_code == 401
         for action in ("approve", "reject", "ignore"):
-            assert web.post(f"{_QUEUE}/nacos/anything/{action}").status_code == 401
+            assert web.post(f"{_QUEUE}/anything/decision", json={"action": action}).status_code == 401
         web.post("/api/login", json={"password": "fixture"}).raise_for_status()
         yield web, _mcp_session(web, token["secret"]), connection, token
 
@@ -108,7 +108,7 @@ def _pending(web, headers, connection, *, replacement=_REPLACEMENT, raw_response
         finally:
             for row in web.get(_QUEUE).raise_for_status().json():
                 if row["kind"] == "nacos" and row["state"] == "WAIT_FOR_APPROVAL":
-                    web.post(f"{_QUEUE}/nacos/{row['id']}/reject")
+                    web.post(f"{_QUEUE}/{row['id']}/decision", json={"action": "reject"})
 
 
 @pytest.mark.parametrize("action", ["reject", "ignore"])
@@ -121,13 +121,15 @@ def test_review_decline_and_keep_only_metadata(service, console, caplog, action)
     script = database_scripts.create([mysql["id"]], "UPDATE mysql_live.orders.items SET enabled = true", False)
     replacement = _CONTENT.rstrip("\r\n") + "\t "
     with _pending(web, headers, connection, replacement=replacement) as (proposal, waiting):
-        url = f"{_QUEUE}/nacos/{proposal['id']}"
+        url = f"{_QUEUE}/{proposal['id']}"
         rows = web.get(_QUEUE).raise_for_status().json()
         assert rows[0] == proposal
         assert rows[1]["id"] == script["id"]
         assert rows[1]["connection_names"] == ["mysql_live"]
         assert rows[1]["kind"] == "database"
-        assert web.get("/api/scripts").raise_for_status().json()[0]["id"] == script["id"]
+        database_detail = web.get(f"{_QUEUE}/{script['id']}").raise_for_status().json()
+        assert database_detail["kind"] == "database"
+        assert database_detail["available_actions"] == ["approve", "reject"]
         assert {
             k: proposal[k] for k in (
                 "connection_id", "connection_name", "namespace_id", "namespace_name", "group",
@@ -140,7 +142,8 @@ def test_review_decline_and_keep_only_metadata(service, console, caplog, action)
         detail = web.get(url).raise_for_status()
         assert detail.headers["cache-control"] == "no-store"
         assert detail.json() == {
-            **{key: value for key, value in proposal.items() if key != "kind"},
+            **proposal,
+            "available_actions": ["approve", "reject", "ignore"],
             "publish_available": True,
             "diff": [
                 "@@ -1,2 +1,2 @@\n", " timeout_seconds: 30\r\n",
@@ -148,12 +151,12 @@ def test_review_decline_and_keep_only_metadata(service, console, caplog, action)
             ],
         }
         assert all("diff" not in row for row in rows)
-        outcome = web.post(f"{url}/{action}").raise_for_status().json()
+        outcome = web.post(f"{url}/decision", json={"action": action}).raise_for_status().json()
         assert outcome == {
             "proposal_id": proposal["id"], "state": {"reject": "REJECTED", "ignore": "IGNORED"}[action],
         }
         assert waiting.result(timeout=5)["structuredContent"] == outcome
-        assert web.post(f"{url}/ignore").status_code == 409
+        assert web.post(f"{url}/decision", json={"action": "ignore"}).status_code == 409
         completed = web.get(url).raise_for_status().json()
         assert completed["completed_at"] >= completed["created_at"]
         assert completed["state"] == outcome["state"]
@@ -239,7 +242,7 @@ def test_target_invalidation_wakes_the_call(service, change):
             web.patch(url, json={"connection_type": "nacos", **change}).raise_for_status()
         result = waiting.result(timeout=5)["structuredContent"]
         assert result == {"proposal_id": proposal["id"], "state": "FAILED", "reason": "TARGET_CHANGED"}
-        assert "diff" not in web.get(f"{_QUEUE}/nacos/{proposal['id']}").raise_for_status().json()
+        assert "diff" not in web.get(f"{_QUEUE}/{proposal['id']}").raise_for_status().json()
 
 
 @pytest.mark.parametrize("change", ["endpoint", "selection", "token"])
@@ -274,10 +277,10 @@ def test_submission_rechecks_the_binding_after_the_upstream_read(service, consol
 def test_one_of_two_concurrent_decisions_wins(service):
     web, headers, connection, _ = service
     with _pending(web, headers, connection) as (proposal, waiting):
-        url = f"{_QUEUE}/nacos/{proposal['id']}"
+        url = f"{_QUEUE}/{proposal['id']}"
         with ThreadPoolExecutor(max_workers=2) as pool:
-            reject = pool.submit(web.post, f"{url}/reject")
-            ignore = pool.submit(web.post, f"{url}/ignore")
+            reject = pool.submit(web.post, f"{url}/decision", json={"action": "reject"})
+            ignore = pool.submit(web.post, f"{url}/decision", json={"action": "ignore"})
             responses = sorted([reject.result(timeout=5), ignore.result(timeout=5)], key=lambda r: r.status_code)
         assert [response.status_code for response in responses] == [200, 409]
         result = waiting.result(timeout=5)["structuredContent"]
@@ -294,7 +297,7 @@ def test_label_updates_keep_the_review_and_revocation_expires_it(service, consol
         web.patch(f"/api/connections/{connection['id']}", json={
             "connection_type": "nacos", "name": "renamed", "namespace_ids": ["public"],
         }).raise_for_status()
-        detail_url = f"{_QUEUE}/nacos/{proposal['id']}"
+        detail_url = f"{_QUEUE}/{proposal['id']}"
         detail = web.get(detail_url).raise_for_status().json()
         assert detail["state"] == "WAIT_FOR_APPROVAL"
         assert detail["connection_name"] == "nacos_main"
@@ -320,8 +323,8 @@ def test_passed_deadline_takes_precedence_over_target_deletion_and_revocation(se
             web.post(f"/api/tokens/{token['id']}/revoke").raise_for_status()
         result = {"proposal_id": proposal["id"], "state": "EXPIRED", "reason": "DEADLINE"}
         assert waiting.result(timeout=5)["structuredContent"] == result
-        url = f"{_QUEUE}/nacos/{proposal['id']}"
-        assert web.post(f"{url}/approve").raise_for_status().json() == result
+        url = f"{_QUEUE}/{proposal['id']}"
+        assert web.post(f"{url}/decision", json={"action": "approve"}).raise_for_status().json() == result
         completed = web.get(url).raise_for_status().json()
         assert completed["completed_at"] is not None
         assert "diff" not in completed
@@ -335,7 +338,7 @@ def test_nacos_submission_wakes_idle_deadline_worker(service, monkeypatch):
     with _pending(web, headers, connection) as (proposal, waiting):
         result = waiting.result(timeout=5)["structuredContent"]
         assert result == {"proposal_id": proposal["id"], "state": "EXPIRED", "reason": "DEADLINE"}
-        assert "diff" not in web.get(f"{_QUEUE}/nacos/{proposal['id']}").raise_for_status().json()
+        assert "diff" not in web.get(f"{_QUEUE}/{proposal['id']}").raise_for_status().json()
 
 
 def test_shared_worker_expires_database_and_nacos_at_their_stored_deadlines(service, console, monkeypatch):
@@ -368,7 +371,7 @@ def test_shared_worker_expires_database_and_nacos_at_their_stored_deadlines(serv
     for row in completed:
         assert (row["state"], row["reason"]) == ("EXPIRED", "DEADLINE")
         assert row["completed_at"] >= row["deadline_at"]
-    detail = web.get(f"{_QUEUE}/nacos/{proposal['id']}").raise_for_status().json()
+    detail = web.get(f"{_QUEUE}/{proposal['id']}").raise_for_status().json()
     assert "diff" not in detail
     assert console.publishes == []
 
@@ -382,7 +385,7 @@ def test_mcp_cancellation_expires_review(service):
         response = waiting.result(timeout=5).raise_for_status()
         frame = next(line[6:] for line in response.text.splitlines() if line.startswith("data: "))
         assert "cancelled" in json.loads(frame)["error"]["message"].lower()
-        detail = web.get(f"{_QUEUE}/nacos/{proposal['id']}").raise_for_status().json()
+        detail = web.get(f"{_QUEUE}/{proposal['id']}").raise_for_status().json()
         assert detail["state"] == "EXPIRED"
         assert detail["reason"] == "CALL_CANCELLED"
         assert "diff" not in detail
@@ -398,7 +401,7 @@ def test_restart_expires_leftover_review(service, tmp_path):
     ) is None
     catalog.init(str(tmp_path / "catalog.duckdb"))
     module_rows.initialize_open_catalog()
-    detail = web.get(f"{_QUEUE}/nacos/leftover").raise_for_status().json()
+    detail = web.get(f"{_QUEUE}/leftover").raise_for_status().json()
     assert detail["state"] == "EXPIRED"
     assert detail["reason"] == "RESTART"
     assert detail["completed_at"] is not None
@@ -406,10 +409,10 @@ def test_restart_expires_leftover_review(service, tmp_path):
 
 
 def _assert_publish_decision(web, url, waiting, expected):
-    decision = web.post(f"{url}/approve").raise_for_status().json()
+    decision = web.post(f"{url}/decision", json={"action": "approve"}).raise_for_status().json()
     assert decision == expected
     assert waiting.result(timeout=5)["structuredContent"] == expected
-    assert web.post(f"{url}/approve").raise_for_status().json() == expected
+    assert web.post(f"{url}/decision", json={"action": "approve"}).raise_for_status().json() == expected
     completed = web.get(url).raise_for_status().json()
     assert completed["completed_at"] is not None
     assert completed["state"] == expected["state"]
@@ -481,7 +484,7 @@ def test_final_read_or_deployment_failure_sends_no_mutation(service, console, ch
                 "encrypted": {"encryptedDataKey": "key"},
                 "legacy-config-type": {"type": None},
             }[change])
-        _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
+        _assert_publish_decision(web, f"{_QUEUE}/{proposal['id']}", waiting, {
             "proposal_id": proposal["id"], "state": state, "reason": reason,
         })
     assert console.publishes == []
@@ -495,7 +498,7 @@ def test_publish_confirmation_and_stock_races(service, console, caplog, race):
     web, headers, connection, _ = service
     console.race = race
     with _pending(web, headers, connection) as (proposal, waiting):
-        url = f"{_QUEUE}/nacos/{proposal['id']}"
+        url = f"{_QUEUE}/{proposal['id']}"
         assert web.get(url).raise_for_status().json()["publish_available"] is True
         console.namespaces["public"] = "Refreshed label"
         web.patch(f"/api/connections/{connection['id']}", json={
@@ -526,7 +529,7 @@ def test_publish_result_is_persisted_after_one_attempt(service, console, respons
     web, headers, connection, _ = service
     console.publish_result = response
     with _pending(web, headers, connection) as (proposal, waiting):
-        _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
+        _assert_publish_decision(web, f"{_QUEUE}/{proposal['id']}", waiting, {
             "proposal_id": proposal["id"], "state": state, "reason": reason,
         })
     assert console.publishes == [{**_CONSOLE_TARGET, **_METADATA, "content": _REPLACEMENT}]
@@ -547,7 +550,7 @@ def test_publish_failure_before_send_is_persisted(service, console, monkeypatch,
 
     monkeypatch.setattr(httpx.MockTransport, "handle_async_request", fail_before_send)
     with _pending(web, headers, connection) as (proposal, waiting):
-        _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
+        _assert_publish_decision(web, f"{_QUEUE}/{proposal['id']}", waiting, {
             "proposal_id": proposal["id"], "state": "FAILED", "reason": "PUBLISH_NOT_SENT",
         })
 
@@ -561,7 +564,7 @@ def test_lost_publish_response_leaves_committed_write_unknown(service, console):
     console.race = "same-digest-replacement"
     console.publish_result = httpx.ReadError("Publish response lost after the write")
     with _pending(web, headers, connection) as (proposal, waiting):
-        _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
+        _assert_publish_decision(web, f"{_QUEUE}/{proposal['id']}", waiting, {
             "proposal_id": proposal["id"], "state": "OUTCOME_UNKNOWN", "reason": "PUBLISH_UNCONFIRMED",
         })
 
@@ -576,15 +579,15 @@ def test_claim_survives_an_inflight_target_edit_and_mcp_disconnect(service, cons
         monkeypatch.setattr(review, "WAIT_SECONDS", 0.5)
     with _pending(web, headers, connection, raw_response=disconnect) as (proposal, waiting):
         console.resume_read = threading.Event()
-        url = f"{_QUEUE}/nacos/{proposal['id']}"
+        url = f"{_QUEUE}/{proposal['id']}"
         with ThreadPoolExecutor(max_workers=1) as executor:
-            approving = executor.submit(web.post, f"{url}/approve")
+            approving = executor.submit(web.post, f"{url}/decision", json={"action": "approve"})
             try:
                 assert console.read_started.wait(5)
-                assert web.post(f"{url}/approve").raise_for_status().json() == {
+                assert web.post(f"{url}/decision", json={"action": "approve"}).raise_for_status().json() == {
                     "proposal_id": proposal["id"], "state": "PUBLISHING",
                 }
-                assert web.post(f"{url}/reject").status_code == 409
+                assert web.post(f"{url}/decision", json={"action": "reject"}).status_code == 409
                 detail = web.get(url).raise_for_status().json()
                 assert detail["state"] == "PUBLISHING"
                 assert "diff" not in detail
@@ -641,7 +644,7 @@ def test_approval_claim_rechecks_bindings_under_the_catalog_lock(service, consol
             }[change]
             catalog.execute(sql, [key])
 
-        _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
+        _assert_publish_decision(web, f"{_QUEUE}/{proposal['id']}", waiting, {
             "proposal_id": proposal["id"], "state": state, "reason": reason,
         })
     assert console.calls == calls_before_approval
@@ -664,8 +667,8 @@ def test_restart_records_unresolved_claim_as_unknown(service, console, tmp_path)
     assert credentials is not None
     catalog.init(str(tmp_path / "catalog.duckdb"))
     module_rows.initialize_open_catalog()
-    url = f"{_QUEUE}/nacos/unresolved"
-    assert web.post(f"{url}/approve").raise_for_status().json() == {
+    url = f"{_QUEUE}/unresolved"
+    assert web.post(f"{url}/decision", json={"action": "approve"}).raise_for_status().json() == {
         "proposal_id": "unresolved", "state": "OUTCOME_UNKNOWN", "reason": "RESTART",
     }
     detail = web.get(url).raise_for_status().json()
@@ -689,7 +692,7 @@ def test_transient_outcome_write_failure_retries_only_the_catalog(service, conso
 
     with _pending(web, headers, connection) as (proposal, waiting):
         monkeypatch.setattr(shared_proposals, "finish_claimed", fail_first_write)
-        _assert_publish_decision(web, f"{_QUEUE}/nacos/{proposal['id']}", waiting, {
+        _assert_publish_decision(web, f"{_QUEUE}/{proposal['id']}", waiting, {
             "proposal_id": proposal["id"], "state": "PUBLISHED",
         })
 
@@ -707,17 +710,17 @@ def test_persistent_outcome_write_failure_reports_error_and_preserves_claim(serv
         raise RuntimeError("catalog write failed")
 
     with _pending(web, headers, connection) as (proposal, waiting):
-        url = f"{_QUEUE}/nacos/{proposal['id']}"
+        url = f"{_QUEUE}/{proposal['id']}"
         with monkeypatch.context() as failure:
             failure.setattr(nacos_proposals, "finish_publishing", fail_write)
-            response = web.post(f"{url}/approve")
+            response = web.post(f"{url}/decision", json={"action": "approve"})
             assert response.status_code == 503
             message = "Could not save the Nacos publish outcome. The configuration may have changed."
             assert response.json() == {"detail": message}
             result = waiting.result(timeout=5)
             assert result["isError"] is True
             assert message in result["content"][0]["text"]
-            assert web.post(f"{url}/approve").raise_for_status().json() == {
+            assert web.post(f"{url}/decision", json={"action": "approve"}).raise_for_status().json() == {
                 "proposal_id": proposal["id"], "state": "PUBLISHING",
             }
         detail = web.get(url).raise_for_status().json()
@@ -727,7 +730,7 @@ def test_persistent_outcome_write_failure_reports_error_and_preserves_claim(serv
 
     assert writes == 2
     module_rows.initialize_open_catalog()
-    assert web.post(f"{url}/approve").raise_for_status().json() == {
+    assert web.post(f"{url}/decision", json={"action": "approve"}).raise_for_status().json() == {
         "proposal_id": proposal["id"], "state": "OUTCOME_UNKNOWN", "reason": "RESTART",
     }
     assert console.publishes == [{**_CONSOLE_TARGET, **_METADATA, "content": _REPLACEMENT}]

@@ -36,10 +36,11 @@ def create(
     return dict(zip(_COLUMNS, row))
 
 
-def get(db, proposal_id: str, connection_type: str) -> dict | None:
+def get(db, proposal_id: str, connection_type: str | None = None) -> dict | None:
     row = db.execute(f"""
-        SELECT {_SELECT} FROM duckdb_mcp.proposals WHERE id = ? AND connection_type = ?
-    """, [proposal_id, connection_type]).fetchone()
+        SELECT {_SELECT} FROM duckdb_mcp.proposals
+        WHERE id = ? AND (?::TEXT IS NULL OR connection_type = ?)
+    """, [proposal_id, connection_type, connection_type]).fetchone()
     return dict(zip(_COLUMNS, row)) if row is not None else None
 
 

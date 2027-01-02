@@ -3,14 +3,16 @@
 import secrets
 from typing import Union
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.routing import iter_route_contexts
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from starlette.routing import Mount
 
 from duckdb_mcp import catalog
 from duckdb_mcp.catalog import proposals
-from duckdb_mcp.connections import ConnectionModule, built_in_modules
+from duckdb_mcp.connections import (
+    ApprovalAction, ConnectionModule, ConnectionOperationError, DraftOperation, built_in_modules,
+)
 
 
 class LoginRequest(BaseModel):
@@ -34,6 +36,40 @@ class UpdateProjectRequest(BaseModel):
     path: str
 
 
+class ApprovalDecisionRequest(BaseModel):
+    action: ApprovalAction
+    reason: str | None = None
+
+
+def _draft_handler(connection_types: set[str], operations: dict[str, DraftOperation]):
+    by_request = {operation.request: operation for operation in operations.values()}
+    adapter = TypeAdapter(Union[tuple(by_request)]) if by_request else None
+
+    async def run(body: dict) -> dict | list[dict]:
+        connection_type = body.get("connection_type")
+        known_type = isinstance(connection_type, str) and connection_type in connection_types
+        if adapter is None or (known_type and connection_type not in operations):
+            raise HTTPException(status_code=400, detail="This connection type does not support this operation.")
+
+        try:
+            if known_type:
+                operation = operations[connection_type]
+                draft = operation.request.model_validate(body)
+            else:
+                draft = adapter.validate_python(body)
+                operation = by_request[type(draft)]
+        except ValidationError as exc:
+            errors = exc.errors(include_input=False, include_context=False, include_url=False)
+            raise HTTPException(status_code=422, detail=errors) from exc
+
+        try:
+            return await operation.run(draft)
+        except ConnectionOperationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    return run
+
+
 def create_api_router(
     ui_password: str,
     active_sessions: set[str],
@@ -48,6 +84,14 @@ def create_api_router(
     modules_by_create_request = {module.create_request: module for module in modules}
     CreateConnection = Union[tuple(modules_by_create_request)]
     UpdateConnection = Union[tuple(module.update_request for module in modules)]
+    connection_types = set(modules_by_type)
+    test_draft = _draft_handler(connection_types, {
+        module.connection_type: module.test_draft for module in modules if module.test_draft is not None
+    })
+    discover_draft = _draft_handler(connection_types, {
+        module.connection_type: module.discover_draft_resources
+        for module in modules if module.discover_draft_resources is not None
+    })
 
     router = APIRouter()
 
@@ -214,8 +258,17 @@ def create_api_router(
         if outcome == "missing":
             raise HTTPException(status_code=404, detail="Token not found")
 
-    for module in modules:
-        module.register_routes(router, _check_cookie)
+    @router.post("/connections/test")
+    async def test_connection(body: dict, request: Request):
+        """Test draft settings through the registered connection type."""
+        _check_cookie(request)
+        return await test_draft(body)
+
+    @router.post("/connections/resources")
+    async def discover_connection_resources(body: dict, request: Request):
+        """Discover selectable resources without saving the draft connection."""
+        _check_cookie(request)
+        return await discover_draft(body)
 
     @router.get("/connections")
     async def list_connections(request: Request):
@@ -242,7 +295,7 @@ def create_api_router(
         module = modules_by_create_request[type(body)]
         try:
             return await module.create_connection(body)
-        except catalog.CatalogError as exc:
+        except (catalog.CatalogError, ConnectionOperationError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
     @router.patch("/connections/{conn_id}")
@@ -264,7 +317,7 @@ def create_api_router(
 
         try:
             updated = await module.update_connection(conn_id, body)
-        except catalog.CatalogError as exc:
+        except (catalog.CatalogError, ConnectionOperationError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
         if updated is None:
@@ -308,5 +361,33 @@ def create_api_router(
 
         entries = catalog.transaction(read)
         return sorted(entries, key=lambda entry: entry["created_at"], reverse=True)
+
+    def approval_module(proposal_id: str) -> ConnectionModule:
+        proposal = catalog.transaction(lambda db: proposals.get(db, proposal_id))
+        module = modules_by_type.get(proposal["connection_type"]) if proposal is not None else None
+        if module is None:
+            raise HTTPException(status_code=404, detail="Proposal not found")
+        return module
+
+    @router.get("/approvals/{proposal_id}")
+    async def approval_detail(proposal_id: str, request: Request, response: Response):
+        """Get a proposal's type-specific review details from the shared queue."""
+        _check_cookie(request)
+        module = approval_module(proposal_id)
+        detail = module.approval_detail(proposal_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="Proposal not found")
+        response.headers["Cache-Control"] = "no-store"
+        return {**detail, "kind": module.connection_type}
+
+    @router.post("/approvals/{proposal_id}/decision")
+    async def decide_approval(proposal_id: str, body: ApprovalDecisionRequest, request: Request):
+        """Resolve the proposal's stored type, then apply the requested decision."""
+        _check_cookie(request)
+        module = approval_module(proposal_id)
+        try:
+            return await module.decide_approval(proposal_id, body.action, body.reason)
+        except ConnectionOperationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
     return router

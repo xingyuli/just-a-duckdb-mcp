@@ -90,7 +90,7 @@ CREATE TABLE duckdb_mcp.nacos_proposal_targets (
 );
 ```
 
-A module calls the catalog through a transaction helper that holds the catalog lock. It does not take the lock itself. The module registers its MCP tools, its resource description, and its detail and decision routes. Database decision routes stay on `/api/scripts`. Nacos decision routes stay on `/api/approvals/nacos/{id}`. The shared Approvals list reads `proposals` and asks the registered module for that type's summary.
+A module calls the catalog through a transaction helper that holds the catalog lock. It does not take the lock itself. The module registers its MCP tools, its resource description, and its browser operations. The host owns the shared Connections and Approvals routes. It resolves the registered type from the draft settings for connection tests and resource discovery, and from the saved catalog row for edits, deletes, proposal detail, and decisions. For both types, decisions use `POST /api/approvals/{id}/decision` with an action. The module supplies the proposal details, available actions, and decision behavior. Adding a connection type leaves the HTTP route table unchanged.
 
 ## Kubernetes is a seam check
 

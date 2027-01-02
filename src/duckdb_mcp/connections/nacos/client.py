@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from .. import ConnectionOperationError
+
 if TYPE_CHECKING:
     from .baseline import Baseline
 
@@ -22,12 +24,8 @@ _STATE_KEYS = ("version", "startup_mode", "datasource_platform", "auth_enabled",
 _CONFIG_TYPES = ("properties", "xml", "json", "text", "html", "yaml", "toml", "unset")
 
 
-class NacosError(Exception):
+class NacosError(ConnectionOperationError):
     """A safe message for the browser and MCP clients."""
-
-    def __init__(self, message: str, status_code: int = 400):
-        super().__init__(message)
-        self.status_code = status_code
 
 
 class ConfigMissing(NacosError):
